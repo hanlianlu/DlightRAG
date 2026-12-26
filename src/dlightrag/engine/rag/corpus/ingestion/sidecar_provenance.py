@@ -2,10 +2,39 @@
 """LightRAG sidecar provenance helpers shared by ingestion and retrieval."""
 
 import json
+import os
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_SIDECAR_INDEX_CACHE_MAX_ENTRIES = 128
+_SIDECAR_FILE_SUFFIXES = (".blocks.jsonl", ".tables.json", ".drawings.json", ".equations.json")
+type _SidecarCacheKey = tuple[str, int, int, tuple[tuple[str, int, int], ...]]
+_sidecar_index_cache_lock = threading.Lock()
+_sidecar_index_cache: OrderedDict[_SidecarCacheKey, SidecarArtifactIndex] = OrderedDict()
+
+
+def _sidecar_cache_key(root: Path) -> _SidecarCacheKey | None:
+    """Build an invalidation-safe cache key from dir inode/mtime plus sidecar file stats."""
+    try:
+        root_stat = root.stat()
+        entries: list[tuple[str, int, int]] = []
+        with os.scandir(root) as scanned:
+            for entry in scanned:
+                if not entry.name.endswith(_SIDECAR_FILE_SUFFIXES):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((entry.name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return None
+    entries.sort()
+    return (str(root), root_stat.st_ino, root_stat.st_mtime_ns, tuple(entries))
 
 
 @dataclass(frozen=True)
@@ -30,13 +59,43 @@ class SidecarArtifactIndex:
     drawing_candidates: dict[str, list[_DrawingCandidate]] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, artifact_dir: Path) -> SidecarArtifactIndex:
-        """Parse each supported sidecar file at most once."""
+    def load(cls, artifact_dir: Path, *, use_cache: bool = True) -> SidecarArtifactIndex:
+        """Parse each supported sidecar file at most once, with process-level LRU caching."""
         root = artifact_dir.resolve()
+        cache_key: _SidecarCacheKey | None = None
+        if use_cache:
+            cache_key = _sidecar_cache_key(root)
+            if cache_key is None:
+                return cls()
+            with _sidecar_index_cache_lock:
+                cached = _sidecar_index_cache.get(cache_key)
+                if cached is not None:
+                    _sidecar_index_cache.move_to_end(cache_key)
+                    return cached
+
         index = cls()
         index._load_blocks(root)
         index._load_multimodal_items(root)
+
+        if cache_key is not None:
+            with _sidecar_index_cache_lock:
+                _sidecar_index_cache[cache_key] = index
+                _sidecar_index_cache.move_to_end(cache_key)
+                while len(_sidecar_index_cache) > _SIDECAR_INDEX_CACHE_MAX_ENTRIES:
+                    _sidecar_index_cache.popitem(last=False)
         return index
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        """Clear the process-level sidecar artifact index LRU cache."""
+        with _sidecar_index_cache_lock:
+            _sidecar_index_cache.clear()
+
+    @classmethod
+    def cache_size(cls) -> int:
+        """Return the current number of entries in the process-level LRU cache."""
+        with _sidecar_index_cache_lock:
+            return len(_sidecar_index_cache)
 
     def block_ids_for_multimodal_item(self, sidecar: dict[str, Any]) -> list[str]:
         """Return the source block ids for one table, drawing, or equation item."""

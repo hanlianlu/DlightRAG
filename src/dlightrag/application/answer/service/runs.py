@@ -34,8 +34,8 @@ from dlightrag.application.answer.execution.input import (
     build_current_answer_resources,
     child_model_guidance,
     in_memory_attachment_loader,
-    model_reasoning_settings,
     new_resource_identity,
+    pin_model_profiles,
 )
 from dlightrag.application.answer.records.envelope import accepted_input_envelope
 from dlightrag.application.answer.records.routing import RoutingAcceptance
@@ -91,10 +91,10 @@ from dlightrag.engine.agent.run.resources.models import ResourceInput
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.ai.bindings import Bindings, BindingsSource
-from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
+from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION
 from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
 from dlightrag.engine.ai.reasoning import request_under_ceiling
-from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ChatModelSelector
+from dlightrag.engine.ai.tool_loading import can_load_tools
 from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from dlightrag.engine.rag.retrieval.models import MetadataFilter, RetrievalOptions
 from dlightrag.engine.rag.workspace.workspaces import require_canonical_workspace_id
@@ -275,6 +275,11 @@ class AnswerRuns:
             input_error=AnswerRequestError,
             scheduler=coordinator,
         )
+
+    @property
+    def modules(self) -> Registry:
+        """The capabilities this process accepts Runs with, in the order of their tools."""
+        return self._modules
 
     @staticmethod
     def _continuation_fingerprint(request: AnswerRequest) -> str:
@@ -982,7 +987,7 @@ class AnswerRuns:
             model_profiles["extract"] = models.extract
             model_profiles["query"] = models.query
             model_profiles["vlm"] = models.vlm
-            pinned_models = self._pin_model_profiles(bindings, model_profiles)
+            pinned_models = pin_model_profiles(bindings, model_profiles)
             web_search = resolved.web_sources is not None and resolved.web_sources.search_enabled
             # Each Module says whether the Run holds it, once, before the Run costs a model call:
             # a refusal spends none, and a retry after a stale binding reads no policy again. Only
@@ -1039,7 +1044,13 @@ class AnswerRuns:
                     memory_text=reserved_memory_text(enabled=memory_enabled(admitted.stored)),
                 )
 
-                composition = compose(self._modules, admitted.pins)
+                composition = compose(
+                    self._modules,
+                    admitted.pins,
+                    loading=can_load_tools(bindings.options("query")),
+                )
+                # The seed is measured with everything held declared, loaded or not: the Run may
+                # come to load any of it.
                 tools = composition.declarations
                 agent_run_plan = AgentRunPlan.from_tools(
                     tools,
@@ -1074,18 +1085,3 @@ class AnswerRuns:
         finally:
             if resolved.registry is not None:
                 await resolved.registry.aclose()
-
-    @staticmethod
-    def _pin_model_profiles(
-        bindings: Bindings,
-        profiles: Mapping[ChatModelSelector, ModelProfile],
-    ) -> tuple[PinnedModelProfile, ...]:
-        return tuple(
-            PinnedModelProfile(
-                role=role,
-                fingerprint=model_invocation_fingerprint(bindings.options(role)),
-                profile=profiles[role],
-                reasoning_settings=model_reasoning_settings(bindings.options(role)),
-            )
-            for role in CHAT_MODEL_SELECTORS
-        )

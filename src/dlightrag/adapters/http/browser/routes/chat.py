@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Web routes for the chat interface and durable answer runs."""
 
+import inspect
 import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -113,6 +114,7 @@ from dlightrag.application.web_conversations.service import (
     WebAnswerSubmission,
     WebConversationService,
 )
+from dlightrag.engine.agent.run.agent_browser.contracts import AgentBrowserError
 from dlightrag.engine.agent.run.errors import RunInputError
 from dlightrag.engine.ai.bindings import NoModelConfiguredError
 from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
@@ -139,6 +141,15 @@ class _WebChildControl(BaseModel):
     action: Literal["steer", "continue", "cancel"]
     content: str = Field(default="", max_length=20_000)
     reauthorize_user_cancelled: bool = False
+
+
+class _WebHumanResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    wait_id: str = Field(min_length=1, max_length=200)
+    action: Literal["reply", "hand_back"]
+    selected_option: str | None = Field(default=None, max_length=500)
+    text: str | None = Field(default=None, max_length=20_000)
 
 
 # An agent is `main` or a Child Session's id, which is the 36 characters of a UUID. A message's
@@ -567,6 +578,99 @@ async def retract_answer_feedback(
     )
 
 
+async def _release_live_browser_takeover(
+    application: Any,
+    *,
+    owner_id: str,
+    run_id: str,
+    seat: str | None = None,
+) -> bool:
+    """Release an active in-process Live Browser takeover seat for an owned Run."""
+    live_browser = getattr(application, "live_browser", None)
+    if live_browser is None:
+        return False
+    try:
+        live_session = await live_browser.open(owner_id=owner_id, run_id=run_id)
+    except AgentBrowserError:
+        return False
+    if getattr(live_session, "control", None) != "human":
+        return False
+    if seat is not None:
+        try:
+            await live_session.release_control(token=seat)
+        except AgentBrowserError:
+            return False
+        return True
+    owner_release = getattr(live_session, "force_release_control", None) or getattr(
+        live_session, "_release", None
+    )
+    if callable(owner_release):
+        released = owner_release()
+        if inspect.isawaitable(released):
+            await released
+        return True
+    active_token = getattr(live_session, "_seat", None) or getattr(live_session, "_token", None)
+    if isinstance(active_token, str) and active_token:
+        try:
+            await live_session.release_control(token=active_token)
+        except AgentBrowserError:
+            return False
+        return True
+    return False
+
+
+@router.post("/answer/{run_id}/human-response")
+async def respond_to_human_wait(
+    run_id: str,
+    body: _WebHumanResponse,
+    request: Request,
+    response: Response,
+    conversation_service: WebConversationService = Depends(get_web_conversation_service),
+    seat: Annotated[str | None, Header(alias="X-Live-Seat", min_length=1, max_length=128)] = None,
+) -> dict[str, Any]:
+    """Respond to or hand back one active durable ``WaitingForHuman`` pause (ADR 0136) or live browser takeover."""
+    response.headers["Cache-Control"] = "private, no-store"
+    user = getattr(request.state, "user_context", None)
+    if await conversation_service.turn_for_run(user, run_id) is None:
+        raise HTTPException(status_code=404, detail="Answer run not found")
+    owner_id = owner_id_from_user(user)
+    application = get_application(request)
+    try:
+        receipt = await application.answers.control.respond_human_wait(
+            owner_id=owner_id,
+            run_id=run_id,
+            wait_id=body.wait_id,
+            action=body.action,
+            selected_option=body.selected_option,
+            text=body.text,
+        )
+    except (ApplicationInputError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    if receipt is None:
+        raise HTTPException(status_code=404, detail="Answer run not found")
+    if receipt.status == "conflict":
+        if body.action == "hand_back" and await _release_live_browser_takeover(
+            application,
+            owner_id=owner_id,
+            run_id=run_id,
+            seat=seat,
+        ):
+            return {
+                "status": "resumed",
+                "run_id": run_id,
+                "wait_id": body.wait_id,
+            }
+        raise HTTPException(
+            status_code=409,
+            detail=receipt.detail or "Run is not waiting on this wait_id",
+        )
+    return {
+        "status": receipt.status,
+        "run_id": receipt.run_id,
+        "wait_id": receipt.wait_id,
+    }
+
+
 @router.post("/answer/{run_id}/children/{child_session_id}/control", status_code=202)
 async def control_answer_child(
     run_id: str,
@@ -919,8 +1023,9 @@ async def accepted_answer(
         run=submission.run,
         conversation_id=submission.conversation.conversation_id,
     )
+    reader = await request_reader(request)
     return AcceptedAnswer(
-        conversation=project_conversation_summary(submission.conversation),
+        conversation=project_conversation_summary(submission.conversation, reader=reader),
         turn=project_conversation_turn(
             linked,
             downloadable_workspaces=downloadable,
@@ -933,7 +1038,7 @@ async def accepted_answer(
                     getattr(request.state, "user_context", None), linked.run.run_id
                 ),
             ),
-            reader=await request_reader(request),
+            reader=reader,
         ),
     )
 

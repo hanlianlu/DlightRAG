@@ -62,11 +62,18 @@ For generated deliverables whose output format cannot embed its own generator (s
 - **Restoration**: declared paths persist with the attachment and in the published Artifact's Resource
   capabilities. `attach_artifact(resource_id=…)` restores each retained, non-protected source into `artifacts/`,
   keeping any file the current Run already has there, and carries the kit into re-publication.
+- **What was checked is what is published**: attach binds every file of the closure (the root, what it links to and
+  its sources, at any depth) to the bytes it read, and records each digest on the Run's `tool_progress` events (the
+  root's on its attachment row too), so whichever attempt settles holds the same files to them. Settlement refuses a
+  file that has changed, or that attach did not see, as `stale_attachment`, and the correction pass names it. A source
+  that cannot publish is no Artifact of the Answer: the Answer's Artifacts and outcome stand, and the Run's log and
+  trace record it. Where a refused file is one a sealed gate attested, the attestation is withdrawn and the answer
+  opens with the Skill's unsealed label ([ADR 0057 §4](0057-a-skill-names-what-a-run-must-read.md)).
 
 ## Consequences & Boundaries
 
 - Compiled reports and script-generated deliverables carry their source durably, independent of the Agentspace.
 - The `Dockerfile` builds a one-chart report with previews as `USER app`, so broken Node, ECharts, `resvg` or font
   dependencies fail the image build.
-- A report is about 1 MiB because ECharts is inlined. A declared source that changes after `attach_artifact`
-  returns and then fails settlement validation is left out; the deliverable publishes and reports the omission.
+- A report is about 1 MiB because ECharts is inlined.
+- An edit after `attach_artifact` returns reaches a reader only once the root is attached again.

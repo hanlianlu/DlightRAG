@@ -111,7 +111,7 @@ from dlightrag.engine.agent.skill_reads import (
     SkillRead,
     SkillRecord,
     activation_from_facts,
-    fact_values,
+    merge_tool_events,
     missing_required_reads,
     skill_read,
 )
@@ -424,57 +424,29 @@ def tool_calls_from_events(
 ) -> tuple[RecordedToolCall, ...]:
     """Merge one Run's durable Tool events into one record per call, in call order.
 
-    A call missing an event keeps what the events it has say: a ``tool_start`` with no subject is
-    a call whose arguments are not in the record, which ``derive_run_attestation`` reads as an
-    unknown rather than as an empty command line.
-
-    The same pass keeps a ``read`` call's read fact and a ``load_skill`` call's activation -- the keys
-    their settlements carry -- so the one scan over the events answers what ran, what was activated and
-    what was read. The first event to carry a key supplies it, the rule ``SkillRecord.record_run``
-    applies to the same records for the callers that have no use for the rest of the tool calls.
+    Delegates event merging to the single canonical ``merge_tool_events`` in
+    ``engine/agent/skill_reads.py`` so in-loop Skill restoration and post-hoc provenance share
+    one event-merge rule.
     """
-    order: dict[str, int] = {}
-    names: dict[str, str] = {}
-    subjects: dict[str, str] = {}
-    outcomes: dict[str, str] = {}
-    facts: dict[str, dict[str, Any]] = {}
-    for event_type, payload in events:
-        call_id = str(payload.get("call_id") or "")
-        if not call_id:
-            continue
-        if call_id not in order:
-            order[call_id] = len(order)
-        name = str(payload.get("tool_name") or "")
-        if name:
-            names.setdefault(call_id, name)
-        subject = str(payload.get("object_label") or "")
-        if subject:
-            subjects.setdefault(call_id, subject)
-        if event_type == "tool_end":
-            outcome = str(payload.get("outcome") or "")
-            if outcome:
-                outcomes[call_id] = outcome
-        for key, value in fact_values(payload).items():
-            facts.setdefault(call_id, {}).setdefault(key, value)
     return tuple(
         RecordedToolCall(
-            tool_name=names.get(call_id, ""),
-            call_id=call_id,
-            subject=subjects.get(call_id),
-            outcome=outcomes.get(call_id),
+            tool_name=call.tool_name,
+            call_id=call.call_id,
+            subject=call.subject,
+            outcome=call.outcome,
             read=(
-                skill_read(facts.get(call_id, {}))
-                if names.get(call_id) == READ_TOOL and outcomes.get(call_id) != "failed"
+                skill_read(call.facts)
+                if call.tool_name == READ_TOOL and call.outcome != "failed"
                 else None
             ),
             activation=(
-                activation_from_facts(facts.get(call_id, {}))
-                if names.get(call_id) == LOAD_SKILL_TOOL and outcomes.get(call_id) != "failed"
+                activation_from_facts(call.facts)
+                if call.tool_name == LOAD_SKILL_TOOL and call.outcome != "failed"
                 else None
             ),
-            child=bool(facts.get(call_id, {}).get(FACT_CHILD_SESSION)),
+            child=bool(call.facts.get(FACT_CHILD_SESSION)),
         )
-        for call_id in sorted(order, key=lambda value: order[value])
+        for call in merge_tool_events(events)
     )
 
 

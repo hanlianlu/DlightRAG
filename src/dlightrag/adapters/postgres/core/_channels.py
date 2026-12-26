@@ -9,6 +9,8 @@ authority: whoever it wakes re-reads the rows it names.
 RUN_ACTIVITY_CHANNEL = "dlightrag_run_activity"
 # The Run's wake digest; wakes every worker's cancel-pending rescan.
 RUN_CANCEL_CHANNEL = "dlightrag_run_cancel"
+# The Run's id; wakes cross-replica SSE subscribers when run events commit.
+RUN_EVENTS_CHANNEL = "dlightrag_run_events"
 # The Run's lane ("query" or "corpus_mutation"); wakes idle workers to claim queued Runs.
 RUN_QUEUED_CHANNEL = "dlightrag_run_queued"
 # The owner; wakes Connection refresh loops and in-flight dispatch watchers.
@@ -25,6 +27,7 @@ MODEL_CONNECTIONS_CHANNEL = "dlightrag_model_connections_changed"
 CHANNELS = (
     RUN_ACTIVITY_CHANNEL,
     RUN_CANCEL_CHANNEL,
+    RUN_EVENTS_CHANNEL,
     RUN_QUEUED_CHANNEL,
     CONNECTIONS_CHANGED_CHANNEL,
     CONNECTION_OAUTH_CHANNEL,
@@ -42,5 +45,6 @@ __all__ = [
     "MODEL_CONNECTIONS_CHANNEL",
     "RUN_ACTIVITY_CHANNEL",
     "RUN_CANCEL_CHANNEL",
+    "RUN_EVENTS_CHANNEL",
     "RUN_QUEUED_CHANNEL",
 ]

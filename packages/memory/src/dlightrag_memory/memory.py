@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
@@ -304,6 +305,85 @@ class Memory:
         records, _ = await self._store.list_standing(owner_id=owner_id, limit=limit, scopes=scopes)
         return records
 
+    async def facts(self, *, owner_id: str, limit: int = 40) -> tuple[MemoryRecord, ...]:
+        """Newest active ``fact`` records for ``owner_id``."""
+        list_facts = getattr(self._store, "list_facts", None)
+        if list_facts is not None:
+            return await list_facts(owner_id=owner_id, limit=limit)
+        cap = max(1, min(int(limit), 100))
+        found: list[MemoryRecord] = []
+        cursor: tuple[datetime, str] | None = None
+        for _ in range(_LOOKUP_RECENT_PAGES):
+            page, cursor = await self.browse(owner_id=owner_id, cursor=cursor, limit=100)
+            found.extend(record for record in page if record.kind == "fact")
+            if len(found) >= cap or cursor is None:
+                break
+        return tuple(found[:cap])
+
+    async def consolidation_counts(self, *, owner_id: str) -> tuple[int, int]:
+        """Return ``(active_count, unconsolidated_count)`` for durable profile consolidation."""
+        counts_fn = getattr(self._store, "consolidation_counts", None)
+        if counts_fn is not None:
+            return await counts_fn(owner_id=owner_id)
+        active = await self.count_active(owner_id=owner_id)
+        return active, active
+
+    async def consolidation_records(
+        self, *, owner_id: str, limit: int = 1000
+    ) -> tuple[tuple[MemoryRecord, ...], frozenset[str]]:
+        """Return active records ordered unconsolidated-first, plus the unconsolidated ids."""
+        list_fn = getattr(self._store, "list_consolidation_records", None)
+        if list_fn is not None:
+            return await list_fn(owner_id=owner_id, limit=limit)
+        records: list[MemoryRecord] = []
+        cursor: tuple[datetime, str] | None = None
+        while len(records) < limit:
+            page_limit = min(100, limit - len(records))
+            page, cursor = await self.browse(owner_id=owner_id, cursor=cursor, limit=page_limit)
+            records.extend(page)
+            if cursor is None or not page:
+                break
+        result = tuple(records)
+        return result, frozenset(record.memory_id for record in result)
+
+    async def mark_consolidated(self, *, owner_id: str, memory_ids: Collection[str]) -> int:
+        """Stamp ``consolidated_at`` on the given active records so they are not recounted."""
+        mark_fn = getattr(self._store, "mark_consolidated", None)
+        if mark_fn is None or not memory_ids:
+            return 0
+        return await mark_fn(owner_id=owner_id, memory_ids=memory_ids)
+
+    async def renew_consolidation_lease(
+        self, *, owner_id: str, holder: str, lease_seconds: float = 300.0
+    ) -> bool:
+        """Extend a live cross-process consolidation lease owned by ``holder``."""
+        renew_fn = getattr(self._store, "renew_consolidation_lease", None)
+        if renew_fn is None:
+            return True
+        return bool(await renew_fn(owner_id=owner_id, holder=holder, lease_seconds=lease_seconds))
+
+    @asynccontextmanager
+    async def consolidation_lock(
+        self,
+        *,
+        owner_id: str,
+        holder: str | None = None,
+        lease_seconds: float = 300.0,
+    ) -> AsyncIterator[bool]:
+        """Acquire a cross-process non-blocking lease for one owner's profile consolidation."""
+        lock_fn = getattr(self._store, "consolidation_lock", None)
+        if lock_fn is None:
+            yield True
+            return
+        if holder is not None or lease_seconds != 300.0:
+            async with lock_fn(
+                owner_id=owner_id, holder=holder, lease_seconds=lease_seconds
+            ) as acquired:
+                yield bool(acquired)
+            return
+        async with lock_fn(owner_id=owner_id) as acquired:
+            yield bool(acquired)
+
     async def session_records(
         self, *, owner_id: str, session_id: str, origin_kind: MemoryOriginKind
     ) -> tuple[MemoryRecord, ...]:
@@ -382,13 +462,19 @@ class Memory:
 
 
 def _fused(candidates: Sequence[SearchCandidate]) -> list[MemoryRecord]:
-    """Relevant records, best first: exact matches lead, then rank-only RRF across legs."""
+    """Relevant records, best first: exact matches lead, then rank-only RRF across legs.
+
+    Each candidate joins ``candidate.ranking`` when supplied (e.g. per-language
+    sparse partial indexes ``sparse:en`` and ``sparse:zh`` whose raw BM25 scales
+    differ), or ``candidate.leg`` otherwise.
+    """
     rankings: dict[str, list[str]] = {}
     records: dict[str, MemoryRecord] = {}
     exact_ids: set[str] = set()
     for candidate in candidates:
         memory_id = candidate.record.memory_id
-        ranking = rankings.setdefault(candidate.leg, [])
+        ranking_key = candidate.ranking or candidate.leg
+        ranking = rankings.setdefault(ranking_key, [])
         if memory_id not in ranking:
             ranking.append(memory_id)
         if candidate.leg == "exact":

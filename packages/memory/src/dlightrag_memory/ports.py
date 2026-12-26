@@ -137,14 +137,28 @@ SearchLeg = Literal["dense", "sparse", "exact"]
 
 
 class SearchCandidate:
-    """One matching record, the leg that matched it, and that leg's own score."""
+    """One matching record, the leg that matched it, and that leg's own score.
 
-    __slots__ = ("record", "leg", "score")
+    ``ranking`` optionally names a finer-grained ranking bucket inside ``leg``
+    (for example ``sparse:en`` vs ``sparse:zh`` across separate BM25 partial
+    indexes) so RRF fuses each index's rank order without comparing raw scores
+    across incompatible scales.
+    """
 
-    def __init__(self, *, record: MemoryRecord, leg: SearchLeg, score: float) -> None:
+    __slots__ = ("record", "leg", "score", "ranking")
+
+    def __init__(
+        self,
+        *,
+        record: MemoryRecord,
+        leg: SearchLeg,
+        score: float,
+        ranking: str | None = None,
+    ) -> None:
         self.record = record
         self.leg = leg
         self.score = score
+        self.ranking = ranking
 
 
 __all__ = [

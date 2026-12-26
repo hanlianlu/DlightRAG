@@ -19,6 +19,7 @@ from dlightrag.engine.ai.reasoning import ReasoningLevel
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ChatModelSelector
 from dlightrag.engine.ai.telemetry import Telemetry
+from dlightrag.engine.ai.tool_loading import can_load_tools
 from dlightrag.engine.ai.tool_model import ToolModel
 from dlightrag.engine.rag.workspace.lifecycle import await_shared_cleanup
 from dlightrag.engine.web_sources.service import WebChains, WebSourceService
@@ -40,8 +41,11 @@ class LiveToolModel:
     stream, so a rotated key reaches the next call, a revoked Connection fails it, and a client the
     cache lets go of is closed only after the call that uses it has ended (ADR 0127)."""
 
-    def __init__(self, lease: Callable[[], Lease[ToolModel]]) -> None:
+    def __init__(self, lease: Callable[[], Lease[ToolModel]], *, loads_tools: bool) -> None:
         self._lease = lease
+        #: Whether this model can load tools (ADR 0137). It is what the model is configured to, so
+        #: asking it takes no client and no key: a Child on a revoked role still composes.
+        self.loads_tools = loads_tools
 
     @property
     def fingerprint(self) -> ModelInvocationFingerprint:
@@ -153,7 +157,8 @@ class AnswerModelRuntime:
     ) -> LiveToolModel:
         """The tool model a Run holds across its turns: its client is leased for each call."""
         return LiveToolModel(
-            lambda: self.lease_tool_model(bindings, role, agentic_reasoning=agentic_reasoning)
+            lambda: self.lease_tool_model(bindings, role, agentic_reasoning=agentic_reasoning),
+            loads_tools=can_load_tools(bindings.options(role)),
         )
 
     def vlm_func(self, bindings: Bindings) -> Callable[..., Any]:

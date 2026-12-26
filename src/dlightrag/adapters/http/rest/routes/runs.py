@@ -331,6 +331,10 @@ def run_frame(
     elif event.event_type in FORGET_EVENT_TYPES:
         masker.reset()
         reasoning_masker.reset()
+    elif event.event_type == "human_wait":
+        prompt = payload.get("prompt")
+        if isinstance(prompt, Mapping):
+            payload["prompt"] = mask_reader_strings(dict(prompt), reader)
     elif event.event_type == "memory_operation_settled":
         body = payload.get("body")
         if isinstance(body, str):

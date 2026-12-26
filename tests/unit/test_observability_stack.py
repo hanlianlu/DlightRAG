@@ -1173,3 +1173,33 @@ def test_each_application_process_has_its_own_service_name() -> None:
     for service in ("dlightrag-api", "dlightrag-mcp", "dlightrag-reader"):
         environment = services[service]["environment"]
         assert environment["DLIGHTRAG_OBSERVABILITY__SERVICE_NAME"] == service
+
+
+def test_slow_answers_alert_targets_model_steps_not_long_deep_research_runs() -> None:
+    """Deep-research run-answer spans legitimately exceed 5 minutes; alert on slow model steps."""
+    document = json.loads(
+        (cli.stack_root() / "stack" / "alerts" / "slow-answers.json").read_text(encoding="utf-8")
+    )
+    query = document["chartConfig"]["sqlTemplate"]
+    assert "SpanName = 'run-answer'" not in query
+    assert "generate-agent-turn" in query
+    assert "generate-completion" in query
+    assert "compact-session" in query
+
+
+def test_standalone_collector_scrapes_otel_collector_internal_metrics() -> None:
+    """collector-ingestion.json reads otelcol_receiver_refused_* scraped from otel-collector:8888."""
+    import yaml
+
+    config = yaml.safe_load(
+        (cli.stack_root() / "stack" / "collector-standalone.yaml").read_text(encoding="utf-8")
+    )
+    scrape_configs = config["receivers"]["prometheus"]["config"]["scrape_configs"]
+    targets = {
+        target
+        for job in scrape_configs
+        for static in job.get("static_configs", ())
+        for target in static.get("targets", ())
+    }
+    assert "postgres-exporter:9187" in targets
+    assert "otel-collector:8888" in targets

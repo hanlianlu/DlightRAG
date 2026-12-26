@@ -47,6 +47,49 @@ def _repair_text(record: RuntimeRunRecord, key: str) -> str | None:
     return str(value)[:_MAX_REPAIR_TEXT_CHARS] if isinstance(value, str) and value else None
 
 
+@dataclass(frozen=True, slots=True)
+class HumanWaitView:
+    """Caller-facing view of an active durable human-wait pause (ADR 0136)."""
+
+    wait_id: str
+    wait_kind: Literal["ask_user", "browser_takeover"]
+    prompt: Mapping[str, Any]
+    expires_at: datetime.datetime | None = None
+
+
+def _human_wait_view(record: RuntimeRunRecord) -> HumanWaitView | None:
+    if (
+        record.terminal
+        or record.phase != "waiting_for_human"
+        or not isinstance(record.checkpoint, Mapping)
+    ):
+        return None
+    raw = record.checkpoint.get("human_wait")
+    if not isinstance(raw, Mapping):
+        return None
+    wait_id = str(raw.get("wait_id") or "")
+    wait_kind = str(raw.get("wait_kind") or "")
+    if not wait_id or wait_kind not in {"ask_user", "browser_takeover"}:
+        return None
+    prompt = dict(raw["prompt"]) if isinstance(raw.get("prompt"), Mapping) else {}
+    expires_raw = raw.get("expires_at")
+    expires_at: datetime.datetime | None = None
+    if isinstance(expires_raw, datetime.datetime):
+        expires_at = expires_raw
+    elif isinstance(expires_raw, str) and expires_raw:
+        try:
+            parsed = datetime.datetime.fromisoformat(expires_raw)
+            expires_at = parsed.replace(tzinfo=datetime.UTC) if parsed.tzinfo is None else parsed
+        except ValueError:
+            expires_at = None
+    return HumanWaitView(
+        wait_id=wait_id,
+        wait_kind=wait_kind,  # type: ignore[arg-type]
+        prompt=prompt,
+        expires_at=expires_at,
+    )
+
+
 class IdempotencyKeyConflict(ApplicationConflictError):
     """A caller reused a submission key with different normalized input.
 
@@ -110,6 +153,7 @@ class RunView:
     request: Mapping[str, Any]
     repair_reason: str | None = None
     repair_remedy: str | None = None
+    human_wait: HumanWaitView | None = None
 
     @classmethod
     def from_runtime(cls, record: RuntimeRunRecord) -> RunView:
@@ -136,6 +180,7 @@ class RunView:
             request=dict(record.request_input()),
             repair_reason=_repair_text(record, "repair_reason"),
             repair_remedy=_repair_text(record, "repair_remedy"),
+            human_wait=_human_wait_view(record),
         )
 
     def request_input(self) -> Mapping[str, Any]:
@@ -493,6 +538,7 @@ class RunService:
 
 
 __all__ = [
+    "HumanWaitView",
     "IdempotencyKeyConflict",
     "RunAccept",
     "RunAdmission",

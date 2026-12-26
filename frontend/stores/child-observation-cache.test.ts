@@ -108,7 +108,7 @@ test('a transcript page is kept too: the heavy read is what a reader comes back 
   assert.equal(reads['page:child-a'], 1);
 });
 
-test('a running agent newest transcript page is never cached, while older cursor pages and settled pages are kept', async () => {
+test('any transcript page with running === true is never cached, while settled pages are kept', async () => {
   let running = true;
   let headReads = 0;
   let olderReads = 0;
@@ -144,16 +144,19 @@ test('a running agent newest transcript page is never cached, while older cursor
   assert.equal(first.messages.length, 1);
   assert.equal(second.messages.length, 2);
 
-  // Older cursor pages are immutable and cached even while running.
+  // Pages with running === true are never cached even with a non-null cursor (live counts/running stay fresh).
   await source.activity(null, '10', signal);
   await source.activity(null, '10', signal);
-  assert.equal(olderReads, 1);
+  assert.equal(olderReads, 2, 'older page with running === true is not cached');
 
-  // Once settled, the final head page is cached cleanly.
+  // Once settled (running === false), both head and older cursor pages are cached cleanly.
   running = false;
   await source.activity(null, null, signal);
   await source.activity(null, null, signal);
   assert.equal(headReads, 3);
+  await source.activity(null, '10', signal);
+  await source.activity(null, '10', signal);
+  assert.equal(olderReads, 3);
 });
 
 test('the page on screen survives a budget a prefetch of another child blows', async () => {
@@ -231,4 +234,104 @@ test('a Run keeps one source however often its dock opens, and only the last few
   assert.equal(built, 4);
   assert.notEqual(kept.sourceFor('run-1', build), first, 'the oldest Run still held its source');
   assert.equal(built, 5);
+});
+
+test('activity forwards filter to the underlying source and caches each filter separately', async () => {
+  const calls: Array<{agent: string | null; cursor: string | null; filter: string | undefined}> = [];
+  const filteredSource = {
+    ...countingSource({}, 'succeeded'),
+    activity: async (agent: string | null, cursor: string | null, _signal: AbortSignal, filter?: string) => {
+      calls.push({agent, cursor, filter});
+      const label = filter && filter !== 'all' ? filter : 'all';
+      return {
+        messages: [{sequence: 1, role: 'assistant', content: `slice:${label}:${cursor ?? 'head'}`}],
+        nextCursor: null,
+        running: false,
+      } as unknown as ActivityPage;
+    },
+  } as unknown as TracesSource;
+  const source = cachedSource(filteredSource);
+
+  const allHead = await source.activity(null, null, signal);
+  const allExplicit = await source.activity(null, null, signal, 'all');
+  const failedHead = await source.activity(null, null, signal, 'failed');
+  const failedHeadAgain = await source.activity(null, null, signal, 'failed');
+  const toolsOlder = await source.activity(null, '40', signal, 'tools');
+  const failedOlder = await source.activity(null, '40', signal, 'failed');
+
+  assert.equal(allHead.messages[0]?.content, 'slice:all:head');
+  assert.equal(allExplicit.messages[0]?.content, 'slice:all:head');
+  assert.equal(failedHead.messages[0]?.content, 'slice:failed:head');
+  assert.equal(failedHeadAgain.messages[0]?.content, 'slice:failed:head');
+  assert.equal(toolsOlder.messages[0]?.content, 'slice:tools:40');
+  assert.equal(failedOlder.messages[0]?.content, 'slice:failed:40');
+
+  assert.deepEqual(calls, [
+    {agent: null, cursor: null, filter: undefined},
+    {agent: null, cursor: null, filter: 'failed'},
+    {agent: null, cursor: '40', filter: 'tools'},
+    {agent: null, cursor: '40', filter: 'failed'},
+  ]);
+});
+
+test('roster page showing a child running or with a changed operationId invalidates cached observation and pages', async () => {
+  const reads: Record<string, number> = {};
+  let childStatus = 'succeeded';
+  let childOp = 'op-1';
+  const base = {
+    ...countingSource(reads, 'succeeded'),
+    page: async () => ({
+      runId: 'run-1',
+      run: {status: 'running', startedAt: null, finishedAt: null},
+      children: [{childSessionId: 'child-a', status: childStatus, operationId: childOp}],
+      nextCursor: null,
+    }),
+    observe: async (childSessionId: string) => {
+      reads[childSessionId] = (reads[childSessionId] ?? 0) + 1;
+      return {
+        runId: 'run-1',
+        child: {childSessionId, status: 'succeeded', operationId: childOp},
+        controls: [],
+        questions: [],
+        result: null,
+      } as unknown as ChildObservation;
+    },
+    activity: async (agent: string | null) => {
+      const key = `page:${agent ?? 'main'}`;
+      reads[key] = (reads[key] ?? 0) + 1;
+      return {
+        messages: [{sequence: 1, role: 'assistant', content: `op:${childOp}`}],
+        nextCursor: null,
+        running: false,
+      } as unknown as ActivityPage;
+    },
+  } as unknown as TracesSource;
+  const source = cachedSource(base);
+
+  // Initial settled reads populate both observation and activity page caches.
+  await source.page(null, signal);
+  await source.observe('child-a', signal);
+  await source.activity('child-a', null, signal);
+  await source.observe('child-a', signal);
+  await source.activity('child-a', null, signal);
+  assert.equal(reads['child-a'], 1);
+  assert.equal(reads['page:child-a'], 1);
+
+  // Roster now reports child-a is running -> invalidates both observation and transcript page caches.
+  childStatus = 'running';
+  await source.page(null, signal);
+  await source.observe('child-a', signal);
+  await source.activity('child-a', null, signal);
+  assert.equal(reads['child-a'], 2);
+  assert.equal(reads['page:child-a'], 2);
+
+  // Child settles under a new operationId -> roster detects operationId change and invalidates again.
+  childStatus = 'succeeded';
+  childOp = 'op-2';
+  await source.page(null, signal);
+  const refreshed = await source.activity('child-a', null, signal);
+  await source.observe('child-a', signal);
+  assert.equal(reads['child-a'], 3);
+  assert.equal(reads['page:child-a'], 3);
+  assert.equal(refreshed.messages[0]?.content, 'op:op-2');
 });

@@ -25,8 +25,9 @@ from dlightrag.engine.agent.run.composer import bind, compose, restore_pins
 from dlightrag.engine.agent.run.contract import NO_FACTS, RunFacts
 from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
 from dlightrag.engine.agent.session.plan import AgentToolPlan
-from dlightrag.engine.agent.tools.contracts import ToolDeclaration, ToolResult, declaration_tokens
+from dlightrag.engine.agent.tools.contracts import ToolDeclaration, ToolResult
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
+from dlightrag.engine.ai.tokens import declaration_tokens
 from dlightrag.engine.evidence.ledger import EvidenceLedger
 from tests.support.modules import ACCEPTED, PORTLESS_MODULES, run_services
 from tests.support.tool_helpers import tool_runtime

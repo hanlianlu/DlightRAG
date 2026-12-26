@@ -34,6 +34,11 @@ from dlightrag.engine.rag.workspace.settings import RERANK_DEADLINE_SECONDS
 logger = logging.getLogger(__name__)
 
 _DEFAULT_BATCH_SIZE = 7
+_DEFAULT_ANCHOR_COUNT = 2
+_MIN_BATCH_SIZE_FOR_AUTO_ANCHORS = 3
+_CALIBRATION_SLOPE_MIN = 0.5
+_CALIBRATION_SLOPE_MAX = 2.0
+_CALIBRATION_EPS = 1e-4
 _DEFAULT_IMAGE_MAX_BYTES = 1_500_000
 _DEFAULT_IMAGE_MAX_TOTAL_BYTES = 8_000_000
 _DEFAULT_IMAGE_MAX_PX = 1280
@@ -151,6 +156,57 @@ def _parse_listwise_scores(text: str, expected: int) -> list[float]:
     return scores
 
 
+def _select_anchor_indices(batch_len: int, anchor_count: int) -> tuple[int, ...]:
+    """Select reference anchor positions within batch 0 for cross-batch calibration.
+
+    Batch 0 arrives in RRF-descending order, so pairing the first (highest-RRF)
+    and last (lower-RRF) passages spans a wider score dynamic range than two
+    adjacent top hits.
+    """
+    if anchor_count <= 0 or batch_len <= 0:
+        return ()
+    if anchor_count == 1 or batch_len == 1:
+        return (0,)
+    return (0, batch_len - 1)
+
+
+def _calibrate_batch_scores(
+    item_scores: list[float],
+    batch_anchor_scores: list[float],
+    ref_anchor_scores: list[float],
+) -> list[float]:
+    """Map one batch's raw scores onto batch 0's reference scale via shared anchors."""
+    if (
+        not item_scores
+        or not ref_anchor_scores
+        or len(batch_anchor_scores) != len(ref_anchor_scores)
+    ):
+        return list(item_scores)
+
+    if len(ref_anchor_scores) == 2:
+        r0, r1 = ref_anchor_scores
+        b0, b1 = batch_anchor_scores
+        r_diff = r1 - r0
+        b_diff = b1 - b0
+        if (
+            abs(r_diff) >= _CALIBRATION_EPS
+            and abs(b_diff) >= _CALIBRATION_EPS
+            and r_diff * b_diff > 0.0
+        ):
+            slope = max(
+                _CALIBRATION_SLOPE_MIN,
+                min(_CALIBRATION_SLOPE_MAX, r_diff / b_diff),
+            )
+            r_mid = 0.5 * (r0 + r1)
+            b_mid = 0.5 * (b0 + b1)
+            return [max(0.0, min(1.0, r_mid + (score - b_mid) * slope)) for score in item_scores]
+
+    delta = sum(
+        ref - local for ref, local in zip(ref_anchor_scores, batch_anchor_scores, strict=True)
+    ) / len(ref_anchor_scores)
+    return [max(0.0, min(1.0, score + delta)) for score in item_scores]
+
+
 async def _chat_llm_rerank(
     query: str,
     chunks: list[dict[str, Any]],
@@ -160,6 +216,7 @@ async def _chat_llm_rerank(
     max_concurrency: int = 4,
     score_threshold: float | None = None,
     batch_size: int = _DEFAULT_BATCH_SIZE,
+    anchor_count: int | None = None,
     multimodal: bool = True,
     image_max_bytes: int = _DEFAULT_IMAGE_MAX_BYTES,
     image_max_total_bytes: int = _DEFAULT_IMAGE_MAX_TOTAL_BYTES,
@@ -168,13 +225,15 @@ async def _chat_llm_rerank(
     image_quality: int = _DEFAULT_IMAGE_QUALITY,
     image_min_quality: int = _DEFAULT_IMAGE_MIN_QUALITY,
 ) -> list[dict[str, Any]]:
-    """Score chunks in bounded-concurrency listwise model batches."""
+    """Score chunks in bounded-concurrency listwise model batches with anchor calibration."""
 
     async def score_batch(
         batch_start: int,
-        batch: list[dict[str, Any]],
-    ) -> list[tuple[dict[str, Any], float]]:
-        system_prompt = LISTWISE_RERANK_SYSTEM_PROMPT.format(n=len(batch))
+        scored_items: list[dict[str, Any]],
+        *,
+        num_anchors: int = 0,
+    ) -> list[float]:
+        system_prompt = LISTWISE_RERANK_SYSTEM_PROMPT.format(n=len(scored_items))
 
         def build_content() -> list[dict[str, Any]]:
             content: list[dict[str, Any]] = [
@@ -192,7 +251,7 @@ async def _chat_llm_rerank(
                 quality=image_quality,
                 min_quality=image_min_quality,
             )
-            for index, chunk in enumerate(batch):
+            for index, chunk in enumerate(scored_items):
                 content.append(
                     {
                         "type": "text",
@@ -204,10 +263,12 @@ async def _chat_llm_rerank(
                     }
                 )
                 if multimodal and (image := chunk.get("image_data")):
-                    bounded = image_budget.add_base64(
-                        image,
-                        label=f"rerank:{batch_start + index}",
+                    label = (
+                        f"rerank:anchor:{batch_start}:{index}"
+                        if index < num_anchors
+                        else f"rerank:{batch_start + index - num_anchors}"
                     )
+                    bounded = image_budget.add_base64(image, label=label)
                     if bounded is not None:
                         content.append({"type": "image_url", "image_url": {"url": bounded[0]}})
             return content
@@ -218,20 +279,38 @@ async def _chat_llm_rerank(
             {"role": "user", "content": content},
         ]
         response = await scoring_func(messages=messages)
-        scores = _parse_listwise_scores(response, len(batch))
+        scores = _parse_listwise_scores(response, len(scored_items))
+        item_count = len(scored_items) - num_anchors
         logger.info(
-            "Rerank batch [%d..%d] (%d items): scores=%s",
+            "Rerank batch [%d..%d] (%d items%s): scores=%s",
             batch_start,
-            batch_start + len(batch) - 1,
-            len(batch),
+            batch_start + item_count - 1,
+            item_count,
+            f", {num_anchors} anchors" if num_anchors else "",
             [f"{score:.3f}" for score in scores],
         )
-        return list(zip(batch, scores, strict=True))
+        return scores
 
     batches = [
         (batch_start, chunks[batch_start : batch_start + batch_size])
         for batch_start in range(0, len(chunks), batch_size)
     ]
+    if len(batches) <= 1:
+        effective_anchors = 0
+    elif anchor_count is not None:
+        effective_anchors = max(0, min(anchor_count, len(batches[0][1])))
+    else:
+        effective_anchors = (
+            min(_DEFAULT_ANCHOR_COUNT, len(batches[0][1]))
+            if batch_size >= _MIN_BATCH_SIZE_FOR_AUTO_ANCHORS
+            else 0
+        )
+    anchor_indices = _select_anchor_indices(
+        len(batches[0][1]) if batches else 0,
+        effective_anchors,
+    )
+    anchors = [batches[0][1][idx] for idx in anchor_indices]
+
     logger.info(
         "Rerank listwise schedule: chunks=%d batch_size=%d batches=%d "
         "max_concurrency=%d active_batches=%d",
@@ -244,14 +323,24 @@ async def _chat_llm_rerank(
     semaphore = asyncio.Semaphore(max(1, max_concurrency))
 
     async def run_batch(
+        batch_index: int,
         batch_start: int,
         batch: list[dict[str, Any]],
-    ) -> list[tuple[dict[str, Any], float]]:
+    ) -> list[float]:
+        batch_anchors = anchors if batch_index > 0 and anchors else []
+        scored_items = [*batch_anchors, *batch]
         async with semaphore:
-            return await score_batch(batch_start, batch)
+            return await score_batch(
+                batch_start,
+                scored_items,
+                num_anchors=len(batch_anchors),
+            )
 
     batch_results = await asyncio.gather(
-        *(run_batch(batch_start, batch) for batch_start, batch in batches),
+        *(
+            run_batch(batch_index, batch_start, batch)
+            for batch_index, (batch_start, batch) in enumerate(batches)
+        ),
         return_exceptions=True,
     )
 
@@ -259,7 +348,7 @@ async def _chat_llm_rerank(
         if isinstance(result, BaseException) and not isinstance(result, Exception):
             raise result
 
-    all_results: list[tuple[dict[str, Any], float]] = []
+    raw_batch_scores: list[list[float]] = []
     for batch_index, result in enumerate(batch_results):
         if isinstance(result, BaseException):
             if not isinstance(result, Exception):
@@ -271,7 +360,28 @@ async def _chat_llm_rerank(
                 error_type=type(result).__name__,
             )
             raise error from result
-        all_results.extend(result)
+        raw_batch_scores.append(result)
+
+    ref_anchor_scores = (
+        [raw_batch_scores[0][idx] for idx in anchor_indices]
+        if raw_batch_scores and anchor_indices
+        else []
+    )
+    all_results: list[tuple[dict[str, Any], float]] = []
+    for batch_index, ((_batch_start, batch), scores) in enumerate(
+        zip(batches, raw_batch_scores, strict=True)
+    ):
+        if batch_index > 0 and ref_anchor_scores:
+            anchor_count_in_batch = len(ref_anchor_scores)
+            local_anchor_scores = scores[:anchor_count_in_batch]
+            calibrated = _calibrate_batch_scores(
+                scores[anchor_count_in_batch:],
+                local_anchor_scores,
+                ref_anchor_scores,
+            )
+            all_results.extend(zip(batch, calibrated, strict=True))
+        else:
+            all_results.extend(zip(batch, scores, strict=True))
 
     scored: list[dict[str, Any]] = []
     for chunk, score in all_results:

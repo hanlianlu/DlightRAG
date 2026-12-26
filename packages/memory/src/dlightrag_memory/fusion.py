@@ -20,7 +20,13 @@ def rrf_fuse(leg_rankings: Sequence[Sequence[str]], *, k: int = RRF_K) -> dict[s
         raise ValueError("RRF k must be positive")
     scores: dict[str, float] = {}
     for ranking in leg_rankings:
-        for rank, memory_id in enumerate(ranking, start=1):
+        seen: set[str] = set()
+        rank = 0
+        for memory_id in ranking:
+            if memory_id in seen:
+                continue
+            seen.add(memory_id)
+            rank += 1
             scores[memory_id] = scores.get(memory_id, 0.0) + 1.0 / (k + rank)
     return scores
 

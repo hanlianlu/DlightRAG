@@ -1388,6 +1388,8 @@ class WorkspaceRag:
         *,
         filter_source: str | None = None,
         bm25_query: str | None = None,
+        hl_keywords: Sequence[str] = (),
+        ll_keywords: Sequence[str] = (),
         rerank: Reranker | None,
         **kwargs: Any,
     ) -> RetrievalResult:
@@ -1401,6 +1403,8 @@ class WorkspaceRag:
         Args:
             filters: Optional MetadataFilter for structured metadata queries.
             filter_source: Whether filters are explicit or LLM-inferred.
+            hl_keywords: Optional high-level keywords forwarded to LightRAG KG leg.
+            ll_keywords: Optional low-level keywords forwarded to LightRAG KG leg.
             rerank: The reranker of the Model Bindings revision this call runs on, or ``None``
                 where that revision has none (ADR 0127): the workspace holds none of its own.
         """
@@ -1412,6 +1416,11 @@ class WorkspaceRag:
             # keyword-extraction model call to report its no-result "failure".
             return RetrievalResult(trace={"workspace": self.workspace_id, "workspace_empty": True})
 
+        orchestrator_kwargs = dict(kwargs)
+        if hl_keywords:
+            orchestrator_kwargs["hl_keywords"] = tuple(hl_keywords)
+        if ll_keywords:
+            orchestrator_kwargs["ll_keywords"] = tuple(ll_keywords)
         kg_result = await self._retrieval_orchestrator.aretrieve(
             query,
             metadata_filter=filters,
@@ -1419,7 +1428,7 @@ class WorkspaceRag:
             bm25_query=(bm25_query or "").strip() or None,
             top_k=top_k,
             chunk_top_k=chunk_top_k,
-            **kwargs,
+            **orchestrator_kwargs,
         )
 
         # --- Step 2.5: Hydrate provenance for the complete fused candidate set ---
@@ -1482,6 +1491,94 @@ class WorkspaceRag:
         kg_result.trace["workspace"] = self.workspace_id
 
         return kg_result
+
+    async def aread_passage(
+        self,
+        *,
+        chunk_id: str | None = None,
+        full_doc_id: str | None = None,
+        chunk_order_index: int | None = None,
+        window: int = 2,
+    ) -> RetrievalResult:
+        """Read a visibility-guarded window of adjacent chunks from one document.
+
+        Supports deep reading of surrounding pages, tables, or sections around a
+        chunk returned by ``aretrieve``, with full provenance hydration and
+        document metadata enrichment.
+        """
+        self._ensure_initialized()
+        if self._lightrag_stores is None or self._metadata_index is None:
+            raise RuntimeError("Corpus stores not initialized")
+        if not await self._metadata_index.has_visible_documents():
+            return RetrievalResult(
+                trace={
+                    "workspace": self.workspace_id,
+                    "workspaces": [self.workspace_id],
+                    "workspace_empty": True,
+                    "passage_read": True,
+                }
+            )
+
+        rows = await self._lightrag_stores.read_chunk_window(
+            chunk_id=chunk_id,
+            full_doc_id=full_doc_id,
+            chunk_order_index=chunk_order_index,
+            window=window,
+        )
+        chunks: list[dict[str, Any]] = []
+        for row in rows:
+            cid = row.get("id") or row.get("chunk_id")
+            if not cid:
+                continue
+            chunk: dict[str, Any] = {
+                "chunk_id": str(cid),
+                "reference_id": "",
+                "file_path": str(row.get("file_path") or ""),
+                "content": str(row.get("content") or ""),
+            }
+            if row.get("full_doc_id"):
+                chunk["full_doc_id"] = str(row["full_doc_id"])
+            if row.get("chunk_order_index") is not None:
+                chunk["chunk_order_index"] = int(row["chunk_order_index"])
+            for key in ("sidecar", "sidecar_location", "page_number"):
+                if row.get(key) is not None:
+                    chunk[key] = row[key]
+            chunks.append(chunk)
+
+        result = RetrievalResult(
+            contexts={"chunks": chunks, "entities": [], "relationships": []},
+            trace={
+                "workspace": self.workspace_id,
+                "workspaces": [self.workspace_id],
+                "passage_read": True,
+                "anchor_chunk_id": chunk_id,
+                "full_doc_id": full_doc_id or (chunks[0].get("full_doc_id") if chunks else None),
+                "chunk_order_index": chunk_order_index,
+                "window": window,
+                "returned_chunk_count": len(chunks),
+            },
+        )
+        if chunks:
+            from dlightrag.engine.rag.retrieval.provenance import (
+                ProvenanceCache,
+                hydrate_lightrag_chunk_provenance,
+            )
+            from dlightrag.engine.rag.retrieval.references import (
+                canonicalize_reference_ids,
+                tag_context_workspace,
+            )
+
+            await hydrate_lightrag_chunk_provenance(
+                self._lightrag_stores,
+                chunks,
+                include_image_data=True,
+                cache=ProvenanceCache(),
+            )
+            await self._enrich_chunks_with_metadata(result)
+            result.trace["metadata_enriched"] = True
+            result.contexts["chunks"] = canonicalize_reference_ids(result.contexts["chunks"])
+            tag_context_workspace(result.contexts, self.workspace_id)
+        return result
 
     async def _rerank_retrieval_chunks(
         self,

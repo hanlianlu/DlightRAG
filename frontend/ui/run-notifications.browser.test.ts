@@ -115,6 +115,8 @@ function summary(conversationId: string, title: string): ConversationSummary {
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   };
 }
 

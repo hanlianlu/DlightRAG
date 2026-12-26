@@ -283,6 +283,8 @@ class LiveUpdate:
     """
     at: float = 0.0
     ended: str = ""
+    url: str | None = None
+    """The current active page's URL (with filled passwords redacted), or None when detached."""
     """Why the session is over: ``expired``, ``closed``, ``unreachable``, ``detached`` or empty.
 
     Every value is a word the adapter that ends a session actually sets: ``expired`` is the

@@ -572,12 +572,13 @@ class WorkingContextProjection:
     directly because they have no durable Session Repository.
 
     After a compaction the projection opens with the summary that replaced the
-    covered prefix, kept apart from the exchanges so a reader knows where that
-    prefix ended.
+    covered prefix and whatever the harness puts back right after it, kept apart
+    from the exchanges so a reader knows where that prefix ended.
     """
 
     def __init__(self) -> None:
         self._summary: dict[str, Any] | None = None
+        self._put_back: list[dict[str, Any]] = []
         self._exchanges: list[list[dict[str, Any]]] = []
 
     @property
@@ -585,9 +586,15 @@ class WorkingContextProjection:
         """The compaction summary this projection opens with, if one is active."""
         return self._summary
 
-    def summarize(self, message: dict[str, Any]) -> None:
-        """Open the projection with the summary that replaced its covered prefix."""
+    @property
+    def opening(self) -> list[dict[str, Any]]:
+        """The summary and what follows it before the first exchange; empty without a summary."""
+        return [] if self._summary is None else [self._summary, *self._put_back]
+
+    def summarize(self, message: dict[str, Any], *put_back: dict[str, Any]) -> None:
+        """Open the projection with the summary that replaced its covered prefix, then ``put_back``."""
         self._summary = message
+        self._put_back = list(put_back)
 
     def record(self, exchange: list[dict[str, Any]]) -> None:
         self._exchanges.append(exchange)
@@ -599,6 +606,8 @@ class WorkingContextProjection:
         }
         if self._summary is not None:
             state["summary"] = dict(self._summary)
+        if self._put_back:
+            state["put_back"] = [dict(message) for message in self._put_back]
         return state
 
     @classmethod
@@ -611,6 +620,10 @@ class WorkingContextProjection:
         summary = state.get("summary")
         if isinstance(summary, Mapping):
             projection._summary = dict(cast(Mapping[str, Any], summary))
+        projection._put_back = [
+            dict(cast(Mapping[str, Any], message))
+            for message in cast(Sequence[Any], state.get("put_back") or ())
+        ]
         projection._exchanges = [
             [dict(cast(Mapping[str, Any], message)) for message in cast(Sequence[Any], exchange)]
             for exchange in exchanges
@@ -618,8 +631,8 @@ class WorkingContextProjection:
         return projection
 
     def messages(self) -> list[dict[str, Any]]:
-        """Return the summary and every exchange verbatim, provider-native state included."""
-        messages: list[dict[str, Any]] = [] if self._summary is None else [self._summary]
+        """Return the opening and every exchange verbatim, provider-native state included."""
+        messages = self.opening
         for exchange in self._exchanges:
             messages.extend(exchange)
         return messages

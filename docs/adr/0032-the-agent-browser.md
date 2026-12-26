@@ -41,6 +41,8 @@ appended beside the direct snapshot and persisted for replay), and interactive `
   calls as `outcome_unknown`.
 - **Context vs. citable Resources**: page observations are bounded, untrusted non-Evidence context; a capture or
   download becomes a Resource of its own, never rebinding a URL's direct snapshot.
+- **A screenshot is shown, not cited**: it is a Held Image ([ADR 0016](0016-one-run-resource-read-surface.md) §2),
+  so the owner who asks to see a page is shown it, and a claim still quotes the page's text.
 - **Anonymous and ephemeral**: contexts start empty and end with the Run; a CAPTCHA or human check stops the
   Agent, which never solves or outsources it.
 

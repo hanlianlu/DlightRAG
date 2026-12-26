@@ -14,12 +14,13 @@ import type {
 } from '../stores/conversation-store.ts';
 import conversationStyles from '../styles/conversations.module.css';
 import type {ConversationRouteController} from './conversation-route-controller.ts';
-import type {
-  ConversationIntentDetail,
-  ConversationRenameDetail,
-  ConversationRetryDetail,
-  ConversationToggleSelectDetail,
-  DlConversationList,
+import {
+  isAttentionGoalPhase,
+  type ConversationIntentDetail,
+  type ConversationRenameDetail,
+  type ConversationRetryDetail,
+  type ConversationToggleSelectDetail,
+  type DlConversationList,
 } from './conversation-list.ts';
 import type {DlNoticesDialog} from './notices-dialog.ts';
 import type {NoticesIntentDetail} from './notices-section.ts';
@@ -57,6 +58,7 @@ export class DlConversationSidebar extends LightElement {
     selectedConversationIds: {state: true},
     bulkDeleteConfirm: {state: true},
     searchQuery: {state: true},
+    goalsOnly: {state: true},
   };
 
   declare handles: AppHandles;
@@ -71,6 +73,7 @@ export class DlConversationSidebar extends LightElement {
   declare selectedConversationIds: ReadonlySet<string>;
   declare bulkDeleteConfirm: {count: number; discardsDraft: boolean} | null;
   declare searchQuery: string;
+  declare goalsOnly: boolean;
 
   #drawerReturnFocus: HTMLElement | null = null;
   readonly #desktop = new MediaController(this, DESKTOP_SHELL_MEDIA, () => { this.#breakpointCrossed(); });
@@ -89,6 +92,7 @@ export class DlConversationSidebar extends LightElement {
     this.selectedConversationIds = new Set();
     this.bulkDeleteConfirm = null;
     this.searchQuery = '';
+    this.goalsOnly = false;
     /** Store reads: conversations, activeConversationId, fallbackConversationId, mutationPending. */
     new StoreController(this, () => [this.handles.conversations]);
   }
@@ -416,13 +420,24 @@ export class DlConversationSidebar extends LightElement {
     this.selectedConversationIds = next;
   };
 
+  #attentionGoalCount(): number {
+    return this.handles.conversations.conversations.filter(
+      (conversation) => isAttentionGoalPhase(conversation.goalPhase),
+    ).length;
+  }
+
   #filteredConversations(): readonly import('../api/conversations.ts').ConversationSummary[] {
     const conversations = this.handles.conversations.conversations;
+    const goalsOnly = this.goalsOnly && this.#attentionGoalCount() > 0;
     const needle = this.searchQuery.trim().toLowerCase();
-    if (needle === '') return conversations;
-    return conversations.filter((conversation) => (
-      (conversation.title ?? '').toLowerCase().includes(needle)
-    ));
+    return conversations.filter((conversation) => {
+      if (goalsOnly && !isAttentionGoalPhase(conversation.goalPhase)) return false;
+      if (needle === '') return true;
+      return (
+        (conversation.title ?? '').toLowerCase().includes(needle)
+        || (conversation.goalObjective ?? '').toLowerCase().includes(needle)
+      );
+    });
   }
 
   #toggleSelectAll = (): void => {
@@ -642,6 +657,8 @@ export class DlConversationSidebar extends LightElement {
     const expanded = this.#expanded;
     const modal = this.enabled && !this.#desktop.matches && this.drawerOpen;
     const conversations = this.handles.conversations.conversations;
+    const attentionGoalCount = this.#attentionGoalCount();
+    const activeGoalsOnly = this.goalsOnly && attentionGoalCount > 0;
     const visibleConversations = this.#filteredConversations();
     const canSelect = conversations.length > 1;
     const selecting = this.selectMode && (canSelect || this.pendingLifecycleAction);
@@ -742,6 +759,27 @@ export class DlConversationSidebar extends LightElement {
             >${icon('close', {size: 'xs'})}</button>
           ` : nothing}
         </div>
+        ${attentionGoalCount > 0 && !selecting ? html`
+          <div class="dl-tabs conversation-goals-tabs" role="tablist"
+               aria-label=${msg('Filter conversations by goal status', {id: 'conversationSidebar.goalsFilterAria'})}>
+            <button
+              type="button"
+              class="dl-tab"
+              role="tab"
+              data-goals-filter="all"
+              aria-selected=${activeGoalsOnly ? 'false' : 'true'}
+              @click=${() => { this.goalsOnly = false; }}
+            >${msg('All', {id: 'conversationSidebar.filterAll'})}</button>
+            <button
+              type="button"
+              class="dl-tab"
+              role="tab"
+              data-goals-filter="goals"
+              aria-selected=${activeGoalsOnly ? 'true' : 'false'}
+              @click=${() => { this.goalsOnly = true; }}
+            >${msg(str`Goals (${attentionGoalCount})`, {id: 'conversationSidebar.filterGoals'})}</button>
+          </div>
+        ` : nothing}
         ${selecting ? html`
           <div class="dl-bulk-bar conversation-bulk-bar">
             <button
@@ -778,6 +816,7 @@ export class DlConversationSidebar extends LightElement {
           .selectMode=${selecting}
           .selectedIds=${selectedIds}
           .filterQuery=${this.searchQuery}
+          .goalsOnly=${activeGoalsOnly}
           @dl-conversation-select=${this.#selectConversation}
           @dl-conversation-delete=${this.#deleteConversation}
           @dl-conversation-rename=${this.#renameConversation}

@@ -65,6 +65,7 @@ export class ConversationStore extends Store {
   #listState: ConversationListState = 'loading';
   #viewState: ConversationViewState = 'new';
   #viewRevision = 0;
+  #listRevision = 0;
   #mutationPending = false;
   /** The read that fills the view; opening, closing, or deleting a conversation ends the one under way. */
   readonly #viewRead = new LatestRequest();
@@ -137,6 +138,13 @@ export class ConversationStore extends Store {
     return this.#viewRevision;
   }
 
+  /** Monotonic revision incremented whenever the sidebar conversation list changes (loadList,
+   *  loadOlder, rename, delete, deleteAll, upsertSummary) so views can refresh lineage/childForks
+   *  without triggering a full turn reset. */
+  get listRevision(): number {
+    return this.#listRevision;
+  }
+
   get mutationPending(): boolean {
     return this.#mutationPending;
   }
@@ -157,6 +165,7 @@ export class ConversationStore extends Store {
     this.#listState = 'loading';
     return this.#listPages.start((page) => {
       this.#conversations = this.#merge([], page.items);
+      this.#listRevision += 1;
       this.#listState = 'ready';
     }, () => {
       this.#listState = this.#conversations.length > 0 ? 'error' : 'empty-error';
@@ -166,6 +175,7 @@ export class ConversationStore extends Store {
   loadOlder(): Promise<void> {
     return this.#listPages.loadNext((page) => {
       this.#conversations = this.#merge(this.#conversations, page.items);
+      this.#listRevision += 1;
     });
   }
 
@@ -416,6 +426,7 @@ export class ConversationStore extends Store {
         return 'error';
       }
       this.#conversations = [];
+      this.#listRevision += 1;
       this.#historyCache.clear();
       this.#unloadedCommands.clear();
       this.openNew();
@@ -465,25 +476,33 @@ export class ConversationStore extends Store {
 
   #upsert(summary: ConversationSummary): void {
     this.#conversations = this.#merge(this.#conversations, [summary]);
+    this.#listRevision += 1;
   }
 
   /** A history page names its conversation by identity, title and times: it is a head, and says nothing of
    *  what a list row also shows (where the conversation was forked from, and the Schedule that wrote it), so
-   *  what the list last read of those stays. */
+   *  what the list last read of those stays. Goal fields (`goalPhase` / `goalObjective`) are authoritative
+   *  on every head response (explicitly `null` when cleared) and overwrite any stale row values. */
   #upsertHead(head: ConversationSummary): void {
     const row = this.#conversations.find((conversation) => conversation.conversationId === head.conversationId);
     this.#upsert(row === undefined ? head : {
       ...head,
-      forkedFromConversationId: row.forkedFromConversationId,
-      forkedFromTitle: row.forkedFromTitle,
-      schedule: row.schedule,
+      forkedFromConversationId: head.forkedFromConversationId ?? row.forkedFromConversationId,
+      forkedFromTitle: head.forkedFromTitle ?? row.forkedFromTitle,
+      schedule: head.schedule ?? row.schedule,
+      goalPhase: head.goalPhase !== undefined ? head.goalPhase : (row.goalPhase ?? null),
+      goalObjective: head.goalObjective !== undefined ? head.goalObjective : (row.goalObjective ?? null),
     });
   }
 
   #removeSummary(conversationId: string): void {
-    this.#conversations = this.#conversations.filter(
+    const next = this.#conversations.filter(
       (conversation) => conversation.conversationId !== conversationId,
     );
+    if (next.length !== this.#conversations.length) {
+      this.#conversations = next;
+      this.#listRevision += 1;
+    }
   }
 
   #merge(

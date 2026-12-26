@@ -32,6 +32,7 @@ from dlightrag_observability.privacy import (
 )
 
 from dlightrag.engine.ai.telemetry import SECRET_KEY_PATTERNS as APP_SECRET_KEY_PATTERNS
+from dlightrag.engine.ai.telemetry import hides_secret_value as _app_hides_secret_value
 from dlightrag.engine.ai.telemetry import is_secret_key as _app_is_secret_key
 
 
@@ -190,8 +191,10 @@ def test_a_private_placeholder_names_presence_and_size_not_content() -> None:
 
 
 def test_the_two_secret_lists_are_one_rule() -> None:
-    """The seam and the settings dump must hide the same names, or one leaks what the other keeps."""
-    assert tuple(SECRET_KEY_PATTERNS) == tuple(APP_SECRET_KEY_PATTERNS)
+    """The seam and the settings dump share one single source of truth, not copies."""
+    assert SECRET_KEY_PATTERNS is APP_SECRET_KEY_PATTERNS
+    assert is_secret_key is _app_is_secret_key
+    assert hides_secret_value is _app_hides_secret_value
     for name in ("api_key", "authorization", "sas_token", "max_tokens", "query", "model"):
         assert is_secret_key(name) is _app_is_secret_key(name)
 

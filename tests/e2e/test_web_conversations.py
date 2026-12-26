@@ -515,10 +515,14 @@ def test_browser_back_respects_the_shared_draft_guard(page: Page) -> None:
     page.get_by_role("textbox", name="Message").fill("saved per conversation")
     page.go_back()
     page.wait_for_url("**/web/")
+    page.wait_for_function("document.querySelector('.composer-input').value === ''")
     assert page.get_by_role("textbox", name="Message").input_value() == ""
 
     page.locator(f'[data-conversation-id="{conversation_id}"] .conversation-select').click()
     page.wait_for_url(f"**/web/conversations/{conversation_id}")
+    page.wait_for_function(
+        "document.querySelector('.composer-input').value === 'saved per conversation'"
+    )
     assert page.get_by_role("textbox", name="Message").input_value() == "saved per conversation"
 
     # Staged attachments cannot be persisted across navigation, so Back guards them.

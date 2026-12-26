@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from dlightrag.engine.agent.run.agentspace import RunAgentspace
+from dlightrag.engine.agent.run.children.persistence import InMemoryChildStore
 from dlightrag.engine.agent.run.children.runner import (
     _child_agent_plan,
     durable_child_usage,
@@ -242,7 +243,7 @@ async def test_concurrent_child_tool_cannot_overwrite_parent_dispatch_context():
     async def persist(**kw):
         captured.append(kw)
 
-    host.persist = persist
+    host.store = InMemoryChildStore(on_persist=persist)
     host.prepare_dispatch = lambda *args: {}
     host.run_child = AsyncMock(return_value=ChildOutcome(status="succeeded", summary="fake runner"))
     parent_prepared = orchestrator.prepare_run("parent")
@@ -361,8 +362,10 @@ async def test_user_continuation_status_and_cancel_ignore_stale_task():
     request_cancel = AsyncMock(side_effect=cancel_current)
     host = SubagentHost(
         tasks={child.value: task},
-        load_child=load_child,
-        request_cancel=request_cancel,
+        store=InMemoryChildStore(
+            on_load_child=load_child,
+            on_request_cancel=request_cancel,
+        ),
     )
     tools = {tool.name: tool for tool in subagent_tools_of(host)}
     assert "subagent_status" not in tools
@@ -386,12 +389,14 @@ async def test_wait_reads_durable_terminal_before_waiting_on_stale_task() -> Non
     old_task = asyncio.create_task(asyncio.sleep(60, result=outcome))
     host = SubagentHost(
         tasks={child.value: old_task},
-        load_child=AsyncMock(
-            return_value={
-                "status": "succeeded",
-                "operation_id": outcome.operation_id,
-                "host_state": {"terminal_outcome": outcome.durable_payload()},
-            }
+        store=InMemoryChildStore(
+            on_load_child=AsyncMock(
+                return_value={
+                    "status": "succeeded",
+                    "operation_id": outcome.operation_id,
+                    "host_state": {"terminal_outcome": outcome.durable_payload()},
+                }
+            ),
         ),
     )
     try:

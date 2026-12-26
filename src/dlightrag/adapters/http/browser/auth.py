@@ -323,6 +323,36 @@ def authenticate_web_socket(connection: HTTPConnection, cfg: DlightragConfig) ->
         raise WebSocketHandshakeRefused("unauthenticated", str(exc.detail)) from None
 
 
+async def authenticate_web_socket_async(
+    connection: HTTPConnection, cfg: DlightragConfig
+) -> UserContext:
+    """Resolve the Web caller of a WebSocket upgrade asynchronously, or refuse the handshake.
+
+    Uses ``authenticate_edge_async`` / ``verify_bearer_token_async`` so OIDC/JWKS key fetches
+    never block the asyncio event loop during a WebSocket upgrade.
+    """
+    if not _has_exact_same_origin(connection):
+        raise WebSocketHandshakeRefused("cross_origin", "Origin is not this application's")
+    if cfg.access.auth_mode == "none":
+        return UserContext(user_id="anonymous", auth_mode="none")
+    if cfg.access.web_identity.edge is not None:
+        try:
+            return await authenticate_edge_async(
+                connection, edge=cfg.access.web_identity.edge, settings=web_identity_settings(cfg)
+            )
+        except EdgeIdentityError as exc:
+            raise WebSocketHandshakeRefused("unauthenticated", str(exc)) from None
+    raw_token = _token_from_request(connection)
+    if not raw_token:
+        raise WebSocketHandshakeRefused("unauthenticated", "Authentication required")
+    try:
+        return await _authenticate_bearer_async(
+            raw_token, cfg, default_user_id=connection.headers.get("X-User-Id", "anonymous")
+        )
+    except HTTPException as exc:
+        raise WebSocketHandshakeRefused("unauthenticated", str(exc.detail)) from None
+
+
 class WebAuthMiddleware(BaseHTTPMiddleware):
     """Protect `/web/*` with the same auth mode used by REST/MCP."""
 
@@ -469,5 +499,6 @@ __all__ = [
     "WebAuthMiddleware",
     "WebSocketHandshakeRefused",
     "authenticate_web_socket",
+    "authenticate_web_socket_async",
     "router",
 ]

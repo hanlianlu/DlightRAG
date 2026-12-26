@@ -277,11 +277,19 @@ def _runtime(
     events: list[AgentSessionEvent] | None = None,
     controls: Any = None,
     delivery_check: Any = None,
+    completion_gate: Any = None,
 ) -> AgentSessionRuntime[dict[str, Any]]:
+    from dlightrag.engine.agent.run.effects import _DeliveryCompletionGate
+
     async def collect(event: AgentSessionEvent) -> None:
         if events is not None:
             events.append(event)
 
+    gate = (
+        completion_gate
+        if completion_gate is not None
+        else (_DeliveryCompletionGate(delivery_check) if delivery_check is not None else None)
+    )
     return AgentSessionRuntime(
         repository=store,
         effects=effects,
@@ -290,7 +298,7 @@ def _runtime(
         holder="run",
         event_sink=collect,
         controls=controls,
-        delivery_check=delivery_check,
+        completion_gate=gate,
     )
 
 
@@ -1561,7 +1569,9 @@ async def test_runtime_cache_decodes_thousand_entry_history_once_across_many_reg
 
     assert isinstance(final.state, ProviderRequestPending)
     assert repository.load_calls == 1
-    assert repository.refresh_calls == 102
+    # One refresh on drive() entry plus the explicit final restore(); locally projected
+    # commits inside drive() eliminate the 100 redundant per-attempt refreshes.
+    assert repository.refresh_calls == 2
     assert repository.decoded_rows == 1000
     assert repository.refresh_allocations == 0
     initial = repository.loaded_snapshots[0]
@@ -1576,7 +1586,7 @@ async def test_runtime_cache_decodes_thousand_entry_history_once_across_many_reg
 
     # The former full-load callback would have decoded all 1,001 rows per refresh.
     legacy_decoded_rows = 1000 + repository.refresh_calls * 1001
-    assert legacy_decoded_rows == 103_102
+    assert legacy_decoded_rows == 3_002
 
 
 async def test_acceptance_cursors_bound_three_linked_operations_without_history_reloads() -> None:
@@ -1673,7 +1683,9 @@ async def test_acceptance_cursors_bound_three_linked_operations_without_history_
     assert final_entry_counts == [1002, 1004, 1006]
     assert observed_usage == expected_usage
     assert repository.load_calls == 1
-    assert repository.refresh_calls == 18
+    # 1 refresh per subsequent accept() (2 + 1 replay) + 1 refresh on each drive() entry (3);
+    # locally projected commits eliminate the 12 redundant intra-drive refreshes.
+    assert repository.refresh_calls == 6
     assert repository.decoded_rows == 1000
     assert repository.refresh_allocations == 0
     initial = repository.loaded_snapshots[0]
@@ -3322,21 +3334,21 @@ async def test_call_runtime_provider_forwards_a_reasoning_callback_to_a_streamin
 
 
 def test_the_label_is_prefixed_once_and_the_body_is_never_rewritten() -> None:
-    from dlightrag.engine.agent.session.runtime import _label_unsealed
+    from dlightrag.engine.agent.session.runtime import label_unsealed
 
     body = "The case is not sealed. Appendix: this is sealed-bid data. 已封存?"
-    labelled = _label_unsealed(body, (_LABEL,))
+    labelled = label_unsealed(body, (_LABEL,))
 
     assert labelled == f"**{_LABEL}**\n\n{body}"
-    assert _label_unsealed(labelled, (_LABEL,)) == labelled  # a revised answer adds nothing
+    assert label_unsealed(labelled, (_LABEL,)) == labelled  # a revised answer adds nothing
     own = f"{_LABEL}\n\n{body}"  # a model that opened with the label itself is left alone
-    assert _label_unsealed(own, (_LABEL,)) == own
+    assert label_unsealed(own, (_LABEL,)) == own
     heading = f"\n## > **{_LABEL}**\n\n{body}"  # whatever markup it wore
-    assert _label_unsealed(heading, (_LABEL,)) == heading
-    assert _label_unsealed(body, ()) == body
-    assert _label_unsealed("  \n", (_LABEL,)) == "  \n"  # an empty answer is still empty
+    assert label_unsealed(heading, (_LABEL,)) == heading
+    assert label_unsealed(body, ()) == body
+    assert label_unsealed("  \n", (_LABEL,)) == "  \n"  # an empty answer is still empty
     deeper = f"Summary first.\n\n{_LABEL}\n\n{body}"  # the label further down is prose
-    assert _label_unsealed(deeper, (_LABEL,)) == f"**{_LABEL}**\n\n{deeper}"
+    assert label_unsealed(deeper, (_LABEL,)) == f"**{_LABEL}**\n\n{deeper}"
 
 
 @pytest.mark.asyncio

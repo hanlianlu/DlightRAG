@@ -35,6 +35,8 @@ it('keeps a busy conversation\'s Delete in reach but inert', async () => {
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   const list = document.createElement('dl-conversation-list') as DlConversationList;
   document.body.appendChild(list);
@@ -74,6 +76,8 @@ it('marks a conversation a Schedule wrote with a clock before its title, named f
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule,
+    goalPhase: null,
+    goalObjective: null,
   });
   conversations.upsertSummary(summary('scheduled', {scheduleId: 'schedule-1', name: 'Weekly review'}));
   conversations.upsertSummary(summary('typed', null));
@@ -103,6 +107,8 @@ it('renders accessible checkbox labels without nested buttons in select mode', a
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   handles.conversations.upsertSummary({
     conversationId: 'c-2',
@@ -112,6 +118,8 @@ it('renders accessible checkbox labels without nested buttons in select mode', a
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   const list = document.createElement('dl-conversation-list') as DlConversationList;
   list.handles = handles;
@@ -139,4 +147,66 @@ it('renders accessible checkbox labels without nested buttons in select mode', a
   checkboxes[1]!.click();
   expect(toggled).to.deep.equal([{conversationId: 'c-2', selected: true}]);
   expect(selectedEvents).to.deep.equal([]);
+});
+
+it('navigates directly to parent conversations on fork lineage click, shows fork counts, and renders Goal indicators', async () => {
+  const handles = createAppHandles();
+  handles.conversations.upsertSummary({
+    conversationId: 'parent-1',
+    title: 'Primary Research',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-03T00:00:00Z',
+    forkedFromConversationId: null,
+    forkedFromTitle: null,
+    schedule: null,
+    goalPhase: 'active',
+    goalObjective: 'Track quarterly filing updates',
+  });
+  handles.conversations.upsertSummary({
+    conversationId: 'child-1',
+    title: 'Sensitivity Check',
+    createdAt: '2026-01-02T00:00:00Z',
+    updatedAt: '2026-01-02T00:00:00Z',
+    forkedFromConversationId: 'parent-1',
+    forkedFromTitle: 'Primary Research',
+    schedule: null,
+    goalPhase: 'paused',
+    goalObjective: 'Wait for Q4 guidance',
+  });
+  handles.conversations.upsertSummary({
+    conversationId: 'plain-1',
+    title: 'Quick question',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    forkedFromConversationId: null,
+    forkedFromTitle: null,
+    schedule: null,
+    goalPhase: null,
+    goalObjective: null,
+  });
+
+  const list = document.createElement('dl-conversation-list') as DlConversationList;
+  list.handles = handles;
+  document.body.appendChild(list);
+  await list.updateComplete;
+
+  // Parent displays fork count badge and active goal indicator.
+  const parentRow = list.querySelector<HTMLElement>('[data-conversation-id="parent-1"]')!;
+  expect(parentRow.querySelector('[data-fork-count="1"]')?.textContent?.trim()).to.equal('1 fork');
+  expect(parentRow.querySelector('[data-goal-phase="active"]')?.textContent).to.contain('Active goal');
+  expect(parentRow.querySelector('[data-goal-phase="active"]')?.textContent).to.contain('Track quarterly filing updates');
+
+  // Clicking "Forked from Primary Research" on child selects parent-1 without selecting child-1.
+  const selected: string[] = [];
+  list.addEventListener('dl-conversation-select', (event) => { selected.push(event.detail.conversationId); });
+  const parentLink = list.querySelector<HTMLButtonElement>('[data-conversation-id="child-1"] [data-fork-parent="parent-1"]')!;
+  parentLink.click();
+  expect(selected).to.deep.equal(['parent-1']);
+
+  // Filtering to goalsOnly hides plain conversations without active/paused/failed goals.
+  list.goalsOnly = true;
+  await list.updateComplete;
+  expect(list.querySelector('[data-conversation-id="parent-1"]') !== null).to.equal(true);
+  expect(list.querySelector('[data-conversation-id="child-1"]') !== null).to.equal(true);
+  expect(list.querySelector('[data-conversation-id="plain-1"]') === null).to.equal(true);
 });

@@ -286,7 +286,7 @@ the last column says where it is.
 | Web Search | `search_web`, when Exa, Tavily or DeepSeek is configured | [Web Search](#web-search) |
 | Resources | `read_resource`, `view` | [Resource reading](resource-reading.md) |
 | Agent Browser | `browser`, when the deployment configures an [Agent Browser](architecture.md#agent-browser), with `login`, `inbox` and, where the Run may register, `register` among its actions | [Agent Browser](#agent-browser), [Agent Accounts](#agent-accounts-and-the-agent-mailbox) |
-| Connections | every enabled [Personal MCP Connection](personal-mcp-connections.md)'s published tools, declared whole and pinned; `mcp_list_resources`, `mcp_list_resource_templates`, `mcp_read_resource` when at least one enabled Connection has a published catalogue (and, where it names one, an active Grant) | [MCP Resources](#mcp-resources), [Server Instructions](#server-instructions) |
+| Connections | every enabled [Personal MCP Connection](personal-mcp-connections.md)'s published tools, pinned, and declared whole or [loaded when wanted](#tools-loaded-when-wanted); `mcp_list_resources`, `mcp_list_resource_templates`, `mcp_read_resource` when at least one enabled Connection has a published catalogue (and, where it names one, an active Grant) | [MCP Resources](#mcp-resources), [Server Instructions](#server-instructions) |
 | Environment | `read`, `write`, `edit`, `grep`, `find`, `bash` when execution is enabled, and [`materialize`](resource-reading.md#materialize) | [Architecture](architecture.md#where-the-agents-code-runs) |
 | Conversations | `read_conversation`, `copy_from_conversation` (Children too); `send_to_conversation` (parent only) | [Goals, Schedules And Other Conversations](#goals-schedules-and-other-conversations) |
 | Artifacts | `attach_artifact`, parent only | [How A Run Ends, And Artifacts](#how-a-run-ends-and-artifacts) |
@@ -296,6 +296,22 @@ the last column says where it is.
 | Schedules | `list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule` on a turn a person started; `flag_for_owner` and the Fire's own `update_schedule` on a Run a Schedule's Fire started; never Children | [Goals, Schedules And Other Conversations](#goals-schedules-and-other-conversations) |
 | Skills | `load_skill`, which activates a Skill into the workspace, `materialize_skill` for a Skill with a kit; `publish_skill`, `delete_skill`, `set_skill_enabled` (parent) | [Domain Language](domain-language.md) |
 
+
+### Tools Loaded When Wanted
+
+A request declares every tool the Run holds, but for the seldom-used ones where the Run's model can
+load tools ([ADR 0137](adr/0137-seldom-used-tools-are-listed-by-name-and-loaded-when-wanted.md)):
+the tools of every Connection, the four Schedule tools of a turn a person started, and `browser`.
+Those are listed by name in a reference message before the transcript, a line for each built-in
+group and, for each Connection, a block marked as external data with each tool's name and the first
+sentence its server says of it, cut at 150 characters. `load_tools(names)` gives the model the
+definitions of the ones it asks for, after the history. It takes exact names from the list, or a
+Connection tool's own short name where one tool alone has it (a name that is exactly a declared
+tool's is that tool), and does not search or rank. A call to a tool whose definition the model was
+not sent is not made: it settles as invalid arguments and says to load the tool first. Permissions,
+effects and traces go by a tool's own name either way. A Child is declared the tools its parent
+named, whole; the others it holds follow the same rule where its own model can load, and a parent
+that names `load_tools` among them gives it the other tools that are loaded when wanted.
 
 ### Child Sessions
 
@@ -477,10 +493,14 @@ form, filter, button pagination or download control. The tool's description teac
   still loading ([Configuration](configuration.md#agent-browser)). While a person holds the seat
   every call is refused, and the first call after says a person drove it.
 - **Captures and screenshots.** `capture` admits the page as a citable Web Resource and returns its
-  first window as `read_resource` would. A screenshot attaches pixels against the Run's image
-  budget (`answer.generation.max_images` and its byte and pixel limits, shared with `view`); it is
-  context, never evidence. All page text, snapshots and screenshots are untrusted; only captures
-  and downloads are citable.
+  first window as `read_resource` would. A `screenshot` is for looking at a page and for showing it
+  to the reader: it attaches the page's pixels against the Run's image budget
+  (`answer.generation.max_images` and its byte and pixel limits, shared with `view`), and its result
+  names the reference that [places them in the Answer](#citation-and-presentation-finalization). The
+  reader sees the picture the model was given, so a long page taken whole (`full_page`) is scaled
+  down for both, and the result says from what size to what. It is no source: a claim quotes the
+  page's text. All page text, snapshots and screenshots are untrusted; only captures and downloads
+  are citable.
 - **Failures.** A failed call is one fixed sentence per reason: no page, page closed, page lost on
   disconnect, no element with the ref, not clickable within the action timeout, unknown key, no
   earlier page, not a file input, wait timed out, page did not load, egress proxy refused, pool
@@ -668,8 +688,9 @@ Session fold only appends, and admitted Evidence text is frozen into its Tool re
 in order:
 
 1. the system prompt;
-2. outside text held as reference: the Skill catalog, the Connections' guidance and the messages the
-   owner's other conversations sent to this one;
+2. text held as reference: the Skill catalog, the list of
+   [tools loaded when wanted](#tools-loaded-when-wanted), the Connections' guidance and the messages
+   the owner's other conversations sent to this one;
 3. history a stateless caller sent, until the Session holds turns of its own;
 4. the transcript. The question is the Run's own user turn, and one `<run_context>` block is folded
    into it: the Session notes, the question's Resource manifest and attached images, the memory
@@ -680,8 +701,9 @@ Everything before 5 is byte-stable. The `<run_context>` block is stored with the
 Runs replay it as it was, while a reader sees the question without it. Memory that a Skill unlocks
 is appended to its `load_skill` result ([Session Memory Pass](#session-memory-pass)). Tool usage
 text travels in Tool definitions, and a replayed call's arguments are serialized with sorted keys,
-so the same bytes are sent from memory or PostgreSQL. A follow-up's first request is the previous
-Run's last plus new material.
+so the same bytes are sent from memory or PostgreSQL. A tool load is appended to the transcript with
+the definitions it asked for, so it extends the prefix and changes no Tool definition ahead of it. A
+follow-up's first request is the previous Run's last plus new material.
 
 No system message states the time, which would forfeit the cache: the instant the Run row began
 (kept across takeover and restart) is stated once in `<run_context>`, to the minute, in UTC, and
@@ -704,7 +726,8 @@ A compaction cuts at a turn's question or a tool exchange, never between a call 
 the projection cannot advance (the retained tail is the newest unit and the uncovered prefix holds
 no complete turn) is declined, recorded on the operation state so the same turn does not ask again,
 and the request goes with the projection it has. A tail that keeps the whole history asks the
-summarizer for nothing and is tried again shorter.
+summarizer for nothing and is tried again shorter. Where a load the summary covers brought in tools,
+the harness [loads](#tools-loaded-when-wanted) them again right after the summary, called or not.
 
 A conversation that cannot be made to fit ends the Run by name:
 
@@ -859,13 +882,14 @@ only what the reader wants to open, but nothing deletes prose for it
 Finalization derives `evidence_images`, and each reader projection derives the ordered `parts` from
 the stored Markdown. A placement names a server-derived identity, never a model-written URL: an
 Artifact by `artifact:` id, an image by the `evidence:` id of a cited visual chunk or of a Resource
-the Run holds (a picture viewed on a fetched page). A held image is placed only where the Answer
-names it, and admitted only if the Run's tools attached it and the run-resource route serves it, so
-a placed id always opens; an unknown id gets no record and one warning, and the reader sees the alt
-text. The transport composes addresses, so nothing a model writes becomes something the browser
-follows. Each published Markdown Artifact is citation-finalized against the same context and keeps
-its own sources. Streaming may show tokens first, but the `done` result holds the normalized text and
-authoritative metadata.
+the Run holds (a picture viewed on a fetched page, a browser screenshot). A held image is placed
+only where the Answer names it, and admitted only if the Run's tools attached it, or an earlier turn
+of the Session held it and this Run now [adopts it](resource-reading.md#earlier-runs); the
+run-resource route then serves it for as long as the Answer is kept. An unknown id gets no record
+and one warning, and the reader sees the alt text. The transport composes addresses, so nothing a
+model writes becomes something the browser follows. Each published Markdown Artifact is
+citation-finalized against the same context and keeps its own sources. Streaming may show tokens
+first, but the `done` result holds the normalized text and authoritative metadata.
 
 The result also records `source_access`: one entry per public source the Session reached, cited or
 not, with its listed address, Resource (null if never registered), other addresses and `access`

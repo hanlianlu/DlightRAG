@@ -13,9 +13,11 @@ import {
   forkAnswerRun,
   postConversationCommand,
 } from '../api/conversations.ts';
+import {submitHumanResponse} from '../api/human-wait.ts';
 import type {MemoryOperationEvent} from '../api/memory.ts';
 import {runActive} from '../api/run-activity.ts';
 import {AnswerSubmissionError} from '../api/web-command-error.ts';
+import {ApiError} from '../api/wire.ts';
 import type {AgentEffortOffer} from '../lib/agent-effort.ts';
 import {EMPTY_AGENT_EFFORT_OFFER} from '../lib/agent-effort.ts';
 import type {AttachmentPolicy} from '../lib/attachment-policy.ts';
@@ -50,11 +52,14 @@ import type {
 import './chat-composer.ts';
 import './goal-bar.ts';
 import type {DlGoalBar} from './goal-bar.ts';
+import './human-wait-card.ts';
+import type {HumanWaitResolvedDetail} from './human-wait-card.ts';
 import './queue-strip.ts';
 import type {DlQueueStrip} from './queue-strip.ts';
 import {
   ANSWER_RECONNECT_COPY,
   answerReconnectState,
+  type ChatOpenConversationDetail,
   type ChatReconnectDetail,
   type ChatRetryTurnDetail,
   type ChatView,
@@ -137,17 +142,32 @@ export interface ChatRunSettledDetail {
 }
 
 /** A turn as history states it again. While neither has it finished, what its Run has shown on this page,
- *  and the position it was read to, stay: history holds only the turn's identity and metadata. */
-function restatedTurn(stored: ChatTurnView, shown: ChatTurnView | undefined): ChatTurnView {
-  if (!shown || isTerminalTurnState(shown.state) || isTerminalTurnState(stored.state)) return stored;
+ *  and the position it was read to, stay: history holds only the turn's identity and metadata.
+ *  Authoritative history clears any expired/remote-resolved humanWait (when absent/null), while locally
+ *  resolved `waitId`s are suppressed so an in-flight stale history read cannot resurrect an answered card. */
+function restatedTurn(
+  stored: ChatTurnView,
+  shown: ChatTurnView | undefined,
+  resolvedWaitIds: ReadonlySet<string>,
+): ChatTurnView {
+  const authoritativeWait = stored.humanWait && resolvedWaitIds.has(stored.humanWait.waitId)
+    ? null
+    : (stored.humanWait ?? null);
+  const cleanStored = authoritativeWait === (stored.humanWait ?? null)
+    ? stored
+    : {...stored, humanWait: authoritativeWait};
+  if (!shown || isTerminalTurnState(shown.state) || isTerminalTurnState(cleanStored.state)) {
+    return cleanStored;
+  }
   const {
     lastEventSequence, state, streamText, processEntries, presentation, usage, error, activity,
     cancelRequested, steeringMessages, toolRows,
   } = shown;
   return {
-    ...stored,
+    ...cleanStored,
     lastEventSequence, state, streamText, processEntries, presentation, usage, error, activity,
     cancelRequested, steeringMessages, toolRows,
+    humanWait: authoritativeWait,
   };
 }
 
@@ -252,6 +272,9 @@ export class DlChatFeature extends LightElement {
   #attachRequested = false;
   /** Per-turn skill and effort recorded at submission time so retrying a failed turn preserves them. */
   readonly #turnMeta = new Map<string, {requestedSkill: string | null; effort: AgentEffort | null}>();
+  /** Locally resolved human-wait ids so stale in-flight history refreshes or SSE replays never
+   *  resurrect an already-answered wait card. */
+  readonly #resolvedWaitIds = new Set<string>();
 
   constructor() {
     super();
@@ -437,8 +460,22 @@ export class DlChatFeature extends LightElement {
   protected override willUpdate(changed: PropertyValues<this>): void {
     if (!changed.has('view')) return;
     const previous = changed.get('view') as ChatView | undefined;
+    // Sidebar list mutations (e.g. renaming/deleting/loading forks) can update `lineage` or
+    // `childForks` on the active view without changing the loaded history; skip turn reset so
+    // live streaming state and memoized turn DOM stay untouched.
+    if (
+      previous?.kind === 'ready'
+      && this.view.kind === 'ready'
+      && previous.conversationId === this.view.conversationId
+      && previous.history === this.view.history
+      && previous.independent === this.view.independent
+      && previous.olderMessages === this.view.olderMessages
+    ) {
+      return;
+    }
     if (previous !== undefined && conversationKey(previous) !== conversationKey(this.view)) {
       this.independentChoice = false;
+      this.#resolvedWaitIds.clear();
     }
     this.#pendingResume = null;
     const routeConversationId = this.view.kind === 'ready' ? this.view.conversationId : null;
@@ -459,7 +496,7 @@ export class DlChatFeature extends LightElement {
       // By Run, whichever view drew the turn: the first answer of a new conversation is on show before the
       // conversation has a view of its own.
       const shown = new Map(this.turns.map((turn) => [turn.runId, turn]));
-      const stored = history.map((turn) => restatedTurn(turn, shown.get(turn.runId)));
+      const stored = history.map((turn) => restatedTurn(turn, shown.get(turn.runId), this.#resolvedWaitIds));
       const previousView = changed.get('view') as ChatView | undefined;
       if (
         previousView?.kind === 'ready'
@@ -532,6 +569,7 @@ export class DlChatFeature extends LightElement {
         .interactionLocked=${this.interactionLocked}
         @dl-chat-reconnect=${this.#reconnect}
         @dl-chat-retry-turn=${this.#retryTurn}
+        @dl-chat-open-conversation=${this.#openConversation}
         @dl-chat-load-older=${this.#loadOlderMessages}></dl-chat-message-list>
       ${this.#submissionFailureControls()}
       <dl-goal-bar .conversationId=${this.handles.conversations.activeConversationId}
@@ -539,6 +577,7 @@ export class DlChatFeature extends LightElement {
         @dl-goal-resumed=${this.#goalResumed}></dl-goal-bar>
       <dl-queue-strip
         .conversationId=${this.handles.conversations.activeConversationId}></dl-queue-strip>
+      ${this.#humanWaitCard()}
       <dl-chat-composer
         .handles=${this.handles}
         .conversationId=${this.view.kind === 'ready'
@@ -556,6 +595,72 @@ export class DlChatFeature extends LightElement {
         @dl-composer-cancel=${this.#cancel}
       ></dl-chat-composer>
     `;
+  }
+
+  #humanWaitCard(): TemplateResult {
+    const waitingTurn = [...this.turns].reverse().find(
+      (turn) => !isTerminalTurnState(turn.state) && turn.humanWait != null,
+    );
+    if (!waitingTurn?.humanWait) return html``;
+    return html`
+      <dl-human-wait-card
+        .runId=${waitingTurn.runId}
+        .wait=${waitingTurn.humanWait}
+        @dl-human-wait-resolved=${this.#humanWaitResolved}
+        @dl-human-wait-stale=${this.#humanWaitStale}
+      ></dl-human-wait-card>
+    `;
+  }
+
+  #humanWaitResolved = (event: CustomEvent<HumanWaitResolvedDetail>): void => {
+    event.stopPropagation();
+    const {runId, waitId} = event.detail;
+    this.#markWaitResolvedAndResume(runId, waitId);
+  };
+
+  #humanWaitStale = (event: CustomEvent<HumanWaitResolvedDetail>): void => {
+    event.stopPropagation();
+    const {runId, waitId} = event.detail;
+    this.#resolvedWaitIds.add(waitId);
+    const turn = this.#turnOfRun(runId);
+    if (turn && (!turn.humanWait || turn.humanWait.waitId === waitId)) {
+      this.#setTurn(turn.id, {humanWait: null});
+    }
+    void this.handles.conversations.refreshActive();
+  };
+
+  #markWaitResolvedAndResume(runId: string, waitId: string): void {
+    this.#resolvedWaitIds.add(waitId);
+    const turn = this.#turnOfRun(runId);
+    if (!turn) return;
+    if (!turn.humanWait || turn.humanWait.waitId === waitId) {
+      this.#setTurn(turn.id, {humanWait: null});
+    }
+    if (
+      !isTerminalTurnState(turn.state)
+      && (!this.#runController.active || this.#runController.runId !== runId)
+    ) {
+      const updated = this.#turnOfRun(runId);
+      if (updated) this.#resume(updated, updated.cancelRequested);
+    }
+  }
+
+  /** Coordinate a Live Browser dock hand-back with any pending `browser_takeover` human wait on
+   *  the same Run so handing back from the dock always resumes the paused agent cleanly. */
+  async handleLiveControlReleased(runId: string): Promise<void> {
+    const turn = this.#turnOfRun(runId);
+    const wait = turn && !isTerminalTurnState(turn.state) ? turn.humanWait : null;
+    if (!turn || !wait || wait.waitKind !== 'browser_takeover') return;
+    const waitId = wait.waitId;
+    try {
+      await submitHumanResponse(runId, {waitId, action: 'hand_back'}, this.lifetime);
+    } catch (error) {
+      if (this.lifetime.aborted) return;
+      // 409 means the live-control hand-back already resolved the wait server-side.
+      if (!(error instanceof ApiError && error.status === 409)) return;
+    }
+    if (!this.isConnected) return;
+    this.#markWaitResolvedAndResume(runId, waitId);
   }
 
   #submissionFailureControls(): TemplateResult {
@@ -583,6 +688,11 @@ export class DlChatFeature extends LightElement {
   #loadOlderMessages = (event: Event): void => {
     event.stopPropagation();
     void this.handles.conversations.loadOlderMessages();
+  };
+
+  #openConversation = (event: CustomEvent<ChatOpenConversationDetail>): void => {
+    event.stopPropagation();
+    void webRouter.navigate(conversationRoute(event.detail.conversationId));
   };
 
   #submissionTurnForRoute(): ChatTurnView | null {
@@ -1202,14 +1312,20 @@ export class DlChatFeature extends LightElement {
           && this.handles.memoryNotices.noteOperation(turn.runId, event.operation)) {
         raise(this, 'dl-chat-memory-operation', event.operation);
       }
+      if (event.kind === 'human_wait_resolved') {
+        this.#resolvedWaitIds.add(event.resolved.waitId);
+      }
     }
     // One observation time per batch: every row this batch starts is stamped from
     // the same instant, and the view owns the ticking that follows.
     const now = performance.now();
-    const projected = events.reduce(
+    let projected = events.reduce(
       (view, event) => applyAnswerEvent(view, event, now),
       turn,
     );
+    if (projected.humanWait && this.#resolvedWaitIds.has(projected.humanWait.waitId)) {
+      projected = {...projected, humanWait: null};
+    }
     // The position moves in the same update that projects the batch, so it never runs ahead of the view.
     const nextTurns = [...this.turns];
     nextTurns[turnIndex] = {...projected, lastEventSequence: lastSequence};

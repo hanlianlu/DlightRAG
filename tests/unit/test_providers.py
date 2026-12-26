@@ -3669,3 +3669,64 @@ class TestOpenAIResponseStatelessOptimizations:
         op_fields = set(EditOperation.model_fields)
         assert {"old_text", "new_text", "symbol", "start_marker", "end_marker"} <= op_fields
         assert "patch" not in op_fields and "patch" not in set(EditArgs.model_fields)
+
+
+def test_openrouter_explicit_cache_keeps_tool_and_tool_call_messages_wire_compatible() -> None:
+    from dlightrag.engine.ai.providers.openai_compatible import _apply_openrouter_explicit_cache
+
+    messages = [
+        {"role": "system", "content": "System prompt"},
+        {"role": "user", "content": "Turn 1 user prompt"},
+        {
+            "role": "assistant",
+            "content": "Calling search now.",
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-1", "content": "Large tool result from turn 1"},
+        {"role": "assistant", "content": "Intermediate non-tool summary"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call-2",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-2", "content": "Large tool result from turn 2"},
+        # Volatile trailing message (e.g. visual lane / repair prompt) after stable_prefix=7
+        {"role": "user", "content": "Volatile repair instruction"},
+    ]
+
+    call_kwargs: dict[str, Any] = {"messages": messages}
+    _apply_openrouter_explicit_cache(call_kwargs, stable_prefix=7)
+    updated = call_kwargs["messages"]
+
+    # role == "tool" and assistant-with-tool_calls MUST stay plain strings on the wire.
+    assert isinstance(updated[2]["content"], str)
+    assert isinstance(updated[3]["content"], str)
+    assert isinstance(updated[5]["content"], str)
+    assert isinstance(updated[6]["content"], str)
+    # Breakpoint lands on the last wire-safe message (index 4: tool-call-free assistant).
+    assert isinstance(updated[4]["content"], list)
+    assert updated[4]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert isinstance(updated[1]["content"], str)
+    # Trailing volatile message stays unmarked and top-level auto-cache is omitted.
+    assert isinstance(updated[7]["content"], str)
+    assert "cache_control" not in (call_kwargs.get("extra_body") or {})
+
+    # When stable_prefix covers all messages (no volatile tail), top-level cache_control is set
+    # and tool messages still remain plain strings.
+    full_kwargs: dict[str, Any] = {"messages": messages[:7]}
+    _apply_openrouter_explicit_cache(full_kwargs, stable_prefix=7)
+    assert full_kwargs["extra_body"]["cache_control"] == {"type": "ephemeral"}
+    assert isinstance(full_kwargs["messages"][3]["content"], str)
+    assert isinstance(full_kwargs["messages"][6]["content"], str)

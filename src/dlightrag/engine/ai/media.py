@@ -171,6 +171,12 @@ def detect_image_mime_type(path: str | Path) -> str:
     return guessed if guessed and guessed.startswith("image/") else "image/png"
 
 
+def image_size(raw: bytes) -> tuple[int, int]:
+    """The width and height an image's own header states."""
+    with Image.open(io.BytesIO(raw)) as image:
+        return image.size
+
+
 def image_bytes_to_data_uri(raw: bytes, *, fallback_mime: str | None = None) -> str:
     """Return a model-safe data URI from image bytes."""
     try:
@@ -501,6 +507,7 @@ __all__ = [
     "flatten_image_to_rgb",
     "image_bytes_to_data_uri",
     "image_data_uri",
+    "image_size",
     "image_url_block",
     "split_data_uri",
     "thumbnail_bytes",

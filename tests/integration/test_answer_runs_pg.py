@@ -42,7 +42,7 @@ from dlightrag.adapters.postgres.runtime.run_store import (
     RUN_SCHEMA_TABLES,
     PGRunStore,
 )
-from dlightrag.engine.agent.run.children.runner import check_child_write
+from dlightrag.engine.agent.run.children.persistence import FencedChildStore
 from dlightrag.engine.agent.run.children.subagents import SubagentHost
 from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.runtime.agentspace import (
@@ -593,6 +593,7 @@ class TestSchema:
             "reclaims_without_progress",
             "next_event_sequence",
             "events_trimmed_at",
+            "evidence_compacted_at",
             "result_json",
             "error_kind",
             "error_message",
@@ -4638,6 +4639,29 @@ async def test_run_timeline_reads_state_the_run_and_its_page_entries(store: Any,
     assert tool_row["failed"] is False and tool_row["degraded"] is False
     assert user_row["entry_type"] == "user_message"
     assert answer_row["tool_calls"] == 0 and answer_row["has_content"] is True
+    delta = await store.load_run_timeline_steps_delta(
+        owner_id=_OWNER,
+        run_id=run_id,
+        after_sequences={session: 2},
+        through_sequences={session: 4},
+    )
+    assert delta == steps[2:]
+    bounded = await store.load_run_timeline_steps_delta(
+        owner_id=_OWNER,
+        run_id=run_id,
+        after_sequences={session: 1},
+        through_sequences={session: 3},
+    )
+    assert [step["sequence"] for step in bounded] == [2, 3]
+    assert (
+        await store.load_run_timeline_steps_delta(
+            owner_id=_OWNER,
+            run_id=run_id,
+            after_sequences={session: 4},
+            through_sequences={session: 4},
+        )
+        == ()
+    )
     assert await store.load_run_timeline_steps(owner_id=_OTHER_OWNER, run_id=run_id) == ()
     assert await store.load_run_timeline_steps(owner_id=_OWNER, run_id=str(uuid.uuid7())) == ()
 
@@ -4984,18 +5008,15 @@ class TestChildToolRefusals:
         )
         assert guidance is not None
         parent_id = str(guidance["parent_session_id"])
-        fence = {"worker_id": _WORKER, "fencing_epoch": live.fencing_epoch}
         host = SubagentHost(
             parent_session_id=SessionId(parent_id),
             run_id=live.run_id,
             owner_id=_OWNER,
-            load_child=store.load_child_session,
-            list_children=store.list_child_sessions,
-            load_guidance=store.load_child_guidance,
-            list_guidance=store.list_pending_child_guidance,
-            steer_child=check_child_write(partial(store.enqueue_child_control, **fence)),
-            continue_child=check_child_write(partial(store.continue_child_session, **fence)),
-            reply_guidance=check_child_write(partial(store.reply_child_guidance, **fence)),
+            store=FencedChildStore(
+                store,
+                worker_id=_WORKER,
+                fencing_epoch=live.fencing_epoch,
+            ),
         )
         return {tool.name: tool for tool in subagent_tools_of(host)}, parent_id
 
@@ -5627,3 +5648,397 @@ async def test_a_completed_goals_workspace_archive_is_published_as_a_resource(
     )
     assert str(row["safe_name"]).endswith(".tar.gz")
     assert int(row["byte_size"]) == len(archive)
+
+
+async def test_pg_defer_refuses_cancelled_run_and_wakes_if_human_wait_resolved(
+    store: FingerprintingRunStore, pool: Any
+) -> None:
+    """defer() locks FOR UPDATE first: refuses cancel_requested runs and catches prior human replies."""
+    from datetime import UTC, datetime, timedelta
+
+    # 1) Cancel race: cancel_requested_at set before defer() -> defer() returns False without mutating.
+    c1 = await store.create_run(owner_id=_OWNER, request=_request("cancel-race"))
+    claim1 = await _claimed(store)
+    assert claim1.run.run_id == c1.run.run_id
+    await store.request_cancellation(owner_id=_OWNER, run_id=c1.run.run_id)
+    deferred_cancelled = await store.defer(
+        owner_id=_OWNER,
+        run_id=c1.run.run_id,
+        worker_id=_WORKER,
+        fencing_epoch=claim1.run.fencing_epoch,
+        checkpoint={"human_wait": {"wait_id": "w-cancel"}},
+        next_attempt_at=datetime.now(UTC) + timedelta(hours=1),
+        phase="waiting_for_human",
+    )
+    assert deferred_cancelled is False
+    after_cancel = await store.get_run(owner_id=_OWNER, run_id=c1.run.run_id)
+    assert after_cancel is not None
+    assert after_cancel.status == "running"
+    assert after_cancel.phase != "waiting_for_human"
+    assert after_cancel.checkpoint is None
+    await store.finish_cancelled(
+        owner_id=_OWNER,
+        run_id=c1.run.run_id,
+        worker_id=_WORKER,
+        fencing_epoch=claim1.run.fencing_epoch,
+    )
+
+    # 2) Fast-reply race: human_wait_resolved already committed before defer() -> requeues working now.
+    c2 = await store.create_run(owner_id=_OWNER, request=_request("reply-race"))
+    claim2 = await _claimed(store)
+    assert claim2.run.run_id == c2.run.run_id
+    await store.append_event(
+        owner_id=_OWNER,
+        run_id=c2.run.run_id,
+        worker_id=_WORKER,
+        fencing_epoch=claim2.run.fencing_epoch,
+        event_type="human_wait_resolved",
+        payload={"wait_id": "w-fast", "wait_kind": "ask_user", "action": "reply"},
+        phase=None,
+    )
+    deferred_fast = await store.defer(
+        owner_id=_OWNER,
+        run_id=c2.run.run_id,
+        worker_id=_WORKER,
+        fencing_epoch=claim2.run.fencing_epoch,
+        checkpoint={"human_wait": {"wait_id": "w-fast"}},
+        next_attempt_at=datetime.now(UTC) + timedelta(hours=1),
+        phase="waiting_for_human",
+    )
+    assert deferred_fast is True
+    after_fast = await store.get_run(owner_id=_OWNER, run_id=c2.run.run_id)
+    assert after_fast is not None
+    assert after_fast.status == "queued"
+    assert after_fast.phase == "working"
+    assert after_fast.checkpoint is None
+    assert after_fast.next_attempt_at is None
+
+
+async def test_pg_resolve_human_wait_succeeds_after_shutdown_requeue_between_suspend_and_defer(
+    store: FingerprintingRunStore, pool: Any
+) -> None:
+    """Event trigger permits tool_end & human_wait_resolved on a queued Run even if phase != waiting_for_human."""
+    from datetime import UTC, datetime, timedelta
+
+    from dlightrag.engine.agent.session.entries import AssistantMessageEntry, UserMessageEntry
+    from dlightrag.engine.agent.session.ids import (
+        AttemptId,
+        EntryId,
+        IntentId,
+        LaneId,
+        OperationId,
+        SessionId,
+    )
+    from dlightrag.engine.agent.session.operation import (
+        OperationMeta,
+        ToolBatchItem,
+        ToolBatchPlan,
+        WaitingForHuman,
+    )
+    from dlightrag.engine.agent.session.registers import (
+        LaneHead,
+        LaneState,
+        OperationMetaRegister,
+        OperationStateRegister,
+    )
+    from dlightrag.engine.agent.session.transactions import (
+        RegisterExpectation,
+        SessionTransaction,
+        SetRegister,
+    )
+    from dlightrag.engine.ai.messages import ToolCall
+
+    creation = await store.create_run(
+        owner_id=_OWNER,
+        request=_request("shutdown-requeue-wait"),
+    )
+    routing = await store.load_routing(owner_id=_OWNER, run_id=creation.run.run_id)
+    assert routing is not None
+    session_id = SessionId(routing.agent_session_id)
+    claim = await _claimed(store)
+    repo = claim.execution.session_repository
+    op_id = OperationId.new()
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=datetime.now(UTC),
+        content="hi",
+    )
+    a1 = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=datetime.now(UTC),
+        parent_entry_id=u1.entry_id,
+        content="",
+        tool_calls=(ToolCall(id="call-ask", name="ask_user", arguments={"question": "Scope?"}),),
+        stop_reason="tool_use",
+    )
+    item = ToolBatchItem(
+        source_index=0,
+        call_id="call-ask",
+        tool_name="ask_user",
+        disposition="executable",
+        result_entry_id=EntryId.new(),
+        intent_id=IntentId.new(),
+        replay_policy="never",
+        contract_version=1,
+        input_schema_digest="a" * 64,
+        effective_input_digest="b" * 64,
+    )
+    waiting = WaitingForHuman(
+        operation_id=op_id,
+        turn_number=1,
+        batch=ToolBatchPlan(assistant_entry_id=a1.entry_id, items=(item,)),
+        source_index=0,
+        wait_id="wait-shutdown-1",
+        wait_kind="ask_user",
+        prompt_payload={"question": "Scope?", "options": ["US"], "allow_free_text": True},
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        attempt_id=AttemptId.new(),
+    )
+    meta = OperationMeta(
+        operation_id=op_id,
+        lane_id=LaneId.main(),
+        idempotency_key=f"answer-run:{creation.run.run_id}",
+        acceptance_digest="c" * 64,
+        plan_json="{}",
+        plan_digest="d" * 64,
+    )
+    await repo.transact(
+        session_id=session_id,
+        fencing_epoch=claim.run.fencing_epoch,
+        transaction=SessionTransaction.from_parts(
+            entries=[u1, a1],
+            register_writes=[
+                SetRegister(LaneHead(LaneId.main(), a1.entry_id)),
+                SetRegister(
+                    LaneState(
+                        LaneId.main(), active_operation_id=op_id.value, holder=creation.run.run_id
+                    )
+                ),
+                SetRegister(OperationMetaRegister(meta)),
+                SetRegister(OperationStateRegister(waiting)),
+            ],
+            expectations=[
+                RegisterExpectation(LaneHead(LaneId.main(), a1.entry_id).ref, None),
+                RegisterExpectation(LaneState(LaneId.main()).ref, None),
+                RegisterExpectation(OperationMetaRegister(meta).ref, None),
+                RegisterExpectation(OperationStateRegister(waiting).ref, None),
+            ],
+        ),
+    )
+
+    # Simulate graceful shutdown between suspend and defer: status='queued', phase='working'!
+    await store.append_event(
+        owner_id=_OWNER,
+        run_id=creation.run.run_id,
+        worker_id=_WORKER,
+        fencing_epoch=claim.run.fencing_epoch,
+        event_type="phase",
+        payload={"phase": "working"},
+        phase="working",
+    )
+    assert (
+        await store.release_for_shutdown(
+            owner_id=_OWNER,
+            run_id=creation.run.run_id,
+            worker_id=_WORKER,
+            fencing_epoch=claim.run.fencing_epoch,
+        )
+        == "requeued"
+    )
+    requeued = await store.get_run(owner_id=_OWNER, run_id=creation.run.run_id)
+    assert requeued is not None and requeued.status == "queued" and requeued.phase == "working"
+
+    # Owner reply MUST settle cleanly without hitting the run-event trigger error!
+    outcome = await store.resolve_human_wait(
+        owner_id=_OWNER,
+        run_id=creation.run.run_id,
+        wait_id="wait-shutdown-1",
+        action="reply",
+        selected_option="US",
+    )
+    assert outcome["status"] == "resumed"
+
+
+async def test_pg_sweep_once_resolves_open_waiting_for_human_notices(
+    store: FingerprintingRunStore, pool: Any
+) -> None:
+    """sweep_once() resolves open RUN_WAITING_FOR_HUMAN notices for cancelled and abandoned runs."""
+    from dlightrag.adapters.postgres.notices import PGNoticeStore
+    from dlightrag.application.notices.core_types import RUN_WAITING_FOR_HUMAN
+    from dlightrag.engine.runtime.policy import MAX_RECLAIMS_WITHOUT_PROGRESS
+
+    notice_store = PGNoticeStore(pool=pool)
+    await notice_store.initialize(validate_only=False)
+
+    # 1) Running cancel-pending run with an expired lease and an open human-wait notice
+    c1 = await store.create_run(owner_id=_OWNER, request=_request("sweep-cancel-notice"))
+    claim1 = await _claimed(store)
+    assert claim1.run.run_id == c1.run.run_id
+    await store.request_cancellation(owner_id=_OWNER, run_id=c1.run.run_id)
+
+    # 2) Abandoned run with an open human-wait notice
+    c2 = await store.create_run(owner_id=_OWNER, request=_request("sweep-abandon-notice"))
+    claim2 = await _claimed(store)
+    assert claim2.run.run_id == c2.run.run_id
+
+    async with pool.acquire() as conn:
+        for run_id, wait_kind in (
+            (c1.run.run_id, "ask_user"),
+            (c2.run.run_id, "browser_takeover"),
+        ):
+            await conn.execute(
+                "INSERT INTO dlightrag_notices"
+                " (notice_id, audience, owner_id, type, key, severity, params,"
+                "  opened_seq, opened_at, first_raised_at, last_raised_at)"
+                " VALUES ($1, 'owner', $2, $3, $4, 'action', $5::jsonb,"
+                "         nextval('dlightrag_notices_opened_seq'), NOW(), NOW(), NOW())",
+                uuid.uuid4(),
+                _OWNER,
+                RUN_WAITING_FOR_HUMAN.name,
+                RUN_WAITING_FOR_HUMAN.key(run_id),
+                json.dumps({"wait_kind": wait_kind}),
+            )
+        await conn.execute(
+            "UPDATE dlightrag_runs"
+            " SET lease_expires_at = NOW() - INTERVAL '1 minute'"
+            " WHERE owner_id = $1 AND run_id = $2",
+            _OWNER,
+            uuid.UUID(c1.run.run_id),
+        )
+        await conn.execute(
+            "UPDATE dlightrag_runs"
+            " SET lease_expires_at = NOW() - INTERVAL '1 minute',"
+            "     reclaims_without_progress = $3"
+            " WHERE owner_id = $1 AND run_id = $2",
+            _OWNER,
+            uuid.UUID(c2.run.run_id),
+            MAX_RECLAIMS_WITHOUT_PROGRESS,
+        )
+
+    outcome = await store.sweep_once()
+    assert outcome.cancelled >= 1
+    assert outcome.abandoned >= 1
+
+    async with pool.acquire() as conn:
+        open_count = await conn.fetchval(
+            "SELECT count(*) FROM dlightrag_notices"
+            " WHERE owner_id = $1 AND key = ANY($2::text[]) AND resolved_at IS NULL",
+            _OWNER,
+            [RUN_WAITING_FOR_HUMAN.key(c1.run.run_id), RUN_WAITING_FOR_HUMAN.key(c2.run.run_id)],
+        )
+    assert open_count == 0
+
+
+async def test_pg_finish_child_session_bumps_durable_progress_without_concurrent_deadlock(
+    store: FingerprintingRunStore, pool: Any
+) -> None:
+    """Concurrent finish_child_session calls advance durable_progress_version cleanly without deadlock."""
+    from dlightrag.engine.agent.session.ids import IntentId, SessionId
+
+    creation = await store.create_run(owner_id=_OWNER, request=_request("child-progress-fanout"))
+    claim = await _claimed(store)
+    run_id = creation.run.run_id
+    epoch = claim.run.fencing_epoch
+    parent_sid = SessionId.new()
+    child_ids = [SessionId.new() for _ in range(4)]
+
+    for idx, cid in enumerate(child_ids):
+        assert await store.upsert_child_session(
+            owner_id=_OWNER,
+            run_id=run_id,
+            child_session_id=cid.value,
+            parent_session_id=parent_sid.value,
+            parent_call_id=f"call-{idx}",
+            parent_intent_id=IntentId.new().value,
+            worker_id=_WORKER,
+            fencing_epoch=epoch,
+            objective=f"task {idx}",
+            context_mode="isolated",
+            model_role="query",
+            context_snapshot={},
+            plan={"schema_version": 4},
+            budget={},
+            host_state={"wake": "all"},
+        )
+
+    before = await store.get_run(owner_id=_OWNER, run_id=run_id)
+    assert before is not None
+    results = await asyncio.gather(
+        *(
+            store.finish_child_session(
+                owner_id=_OWNER,
+                run_id=run_id,
+                child_session_id=cid.value,
+                status="succeeded",
+                summary="done",
+                outcome={"status": "succeeded", "summary": "done"},
+                worker_id=_WORKER,
+                fencing_epoch=epoch,
+            )
+            for cid in child_ids
+        )
+    )
+    assert all(results)
+    after = await store.get_run(owner_id=_OWNER, run_id=run_id)
+    assert after is not None
+    assert after.durable_progress_version == before.durable_progress_version + len(child_ids)
+
+
+async def test_pg_incremental_runs_migration_upgrades_legacy_baseline_database(
+    store: FingerprintingRunStore, pool: Any
+) -> None:
+    """Upgrading a production DB that only recorded ('runs', 'baseline') applies the new column,
+    all 5 new indexes, and rebuilds the 2 changed indexes cleanly."""
+    async with pool.acquire() as conn:
+        # Simulate pre-upgrade DB: only ('runs', 'baseline') recorded, missing the 6 new objects,
+        # and holding the old definitions of idx_dlightrag_runs_claim and cancel_pending.
+        await conn.execute(
+            "DELETE FROM dlightrag_schema_migrations"
+            " WHERE scope = 'runs' AND version = '20261227_control_plane_scaling_and_human_wait'"
+        )
+        await conn.execute("DROP INDEX IF EXISTS idx_dlightrag_runs_evidence_compaction")
+        await conn.execute("ALTER TABLE dlightrag_runs DROP COLUMN IF EXISTS evidence_compacted_at")
+        await conn.execute("DROP INDEX IF EXISTS idx_dlightrag_answer_child_sessions_child")
+        await conn.execute("DROP INDEX IF EXISTS idx_dlightrag_answer_child_sessions_working_state")
+        await conn.execute(
+            "DROP INDEX IF EXISTS idx_dlightrag_answer_child_operations_working_state"
+        )
+        await conn.execute("DROP INDEX IF EXISTS idx_dlightrag_answer_goals_live_phase")
+        await conn.execute("DROP INDEX IF EXISTS idx_dlightrag_runs_claim")
+        await conn.execute(
+            "CREATE INDEX idx_dlightrag_runs_claim"
+            " ON dlightrag_runs (lane, next_attempt_at, created_at, run_id)"
+            " WHERE status IN ('queued', 'running')"
+        )
+        await conn.execute("DROP INDEX IF EXISTS idx_dlightrag_runs_cancel_pending")
+        await conn.execute(
+            "CREATE INDEX idx_dlightrag_runs_cancel_pending"
+            " ON dlightrag_runs (lease_owner, created_at, run_id)"
+            " WHERE cancel_requested_at IS NOT NULL AND status = 'running'"
+        )
+
+    # Fresh writer applies incremental migration cleanly and fresh reader validates every object.
+    writer = PGRunStore(pool=pool)
+    await writer.initialize(validate_only=False)
+    reader = PGRunStore(pool=pool)
+    await reader.initialize(validate_only=True)
+    # Re-running apply_migrations on an already-upgraded DB is completely idempotent.
+    writer_again = PGRunStore(pool=pool)
+    await writer_again.initialize(validate_only=False)
+
+    async with pool.acquire() as conn:
+        claim_def = str(
+            await conn.fetchval(
+                "SELECT pg_catalog.pg_get_indexdef(to_regclass('idx_dlightrag_runs_claim'))"
+            )
+        )
+        cancel_def = str(
+            await conn.fetchval(
+                "SELECT pg_catalog.pg_get_indexdef(to_regclass('idx_dlightrag_runs_cancel_pending'))"
+            )
+        )
+    assert "(lane, created_at, run_id)" in claim_def
+    assert "next_attempt_at" not in claim_def
+    assert "queued" in cancel_def

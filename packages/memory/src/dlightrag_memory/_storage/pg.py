@@ -39,12 +39,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
+
+import asyncpg
 
 from dlightrag_memory._storage.pg_bm25 import (
     bm25_query_text,
@@ -92,6 +96,10 @@ _QUERY_EMBEDDING_DEADLINE_SECONDS = 2.0
 # Stored fingerprints one restating statement rewrites: a few thousand rows take seconds, since an
 # HNSW entry is written for each.
 _RESTATE_BATCH_ROWS = 2000
+#: Default TTL for one owner's PostgreSQL profile-consolidation lease row.
+DEFAULT_CONSOLIDATION_LEASE_SECONDS = 300.0
+_DENSE_INDEX_NAME = "idx_dlightrag_memory_records_dense"
+_DENSE_NEXT_INDEX_NAME = "idx_dlightrag_memory_records_dense_next"
 
 
 class PGConnection(Protocol):
@@ -146,6 +154,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_memory_records (
     last_change_id       UUID,
     quote                TEXT,
     scope                TEXT,
+    consolidated_at      TIMESTAMPTZ,
     PRIMARY KEY (owner_id, memory_id),
     CONSTRAINT dlightrag_memory_records_kind_check
         CHECK (kind IN ({_KIND_VALUES})),
@@ -198,6 +207,10 @@ _RECORD_INDEXES = (
     # What one Run's writers left: only records a Run wrote carry the id, so the index holds those.
     "CREATE INDEX IF NOT EXISTS idx_dlightrag_memory_records_run "
     "ON dlightrag_memory_records (owner_id, run_id) WHERE run_id IS NOT NULL",
+    # Unconsolidated active records for durable cross-process profile consolidation triggers.
+    "CREATE INDEX IF NOT EXISTS idx_dlightrag_memory_records_unconsolidated "
+    "ON dlightrag_memory_records (owner_id) "
+    "WHERE status = 'active' AND consolidated_at IS NULL",
 )
 
 _RECORD_COLUMNS = """
@@ -211,6 +224,14 @@ _OPERATION_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_dlightrag_memory_operations_retention "
     "ON dlightrag_memory_operations (created_at)",
 )
+
+_CONSOLIDATION_LEASES_TABLE = """
+CREATE TABLE IF NOT EXISTS dlightrag_memory_consolidation_leases (
+    owner_id         TEXT        PRIMARY KEY,
+    holder           TEXT        NOT NULL,
+    lease_expires_at TIMESTAMPTZ NOT NULL
+)
+"""
 
 
 def _vector_text(vector: Vector) -> str:
@@ -235,6 +256,17 @@ class _Embedded:
 
     space: str
     vector: Vector
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingRebuildStats:
+    """Outcome of one offline Memory vector column migration and active-record backfill."""
+
+    previous_dim: int | None
+    current_dim: int
+    embedding_fingerprint: str
+    migrated: bool
+    backfilled: int
 
 
 class PostgresMemoryStore:
@@ -268,6 +300,7 @@ class PostgresMemoryStore:
         self._following: set[asyncio.Task[None]] = set()
         self._follow_lock = asyncio.Lock()
         self._bm25_languages: frozenset[str] = frozenset()
+        self._iterative_scan_supported: bool | None = None
         self._initialized = False
         if isinstance(embedder, ChangingEmbedder):
             embedder.on_change(self._embedder_changed)
@@ -287,8 +320,6 @@ class PostgresMemoryStore:
             if self._pool_factory is not None:
                 self._pool = await self._pool_factory()
             else:
-                import asyncpg
-
                 if self._owned_pool is None:
                     self._owned_pool = await asyncpg.create_pool(self._dsn)
                 self._pool = self._owned_pool
@@ -303,13 +334,17 @@ class PostgresMemoryStore:
             await conn.execute(_LOCK_SCHEMA)
             try:
                 await conn.execute(_RECORDS_TABLE)
+                await conn.execute(_ALTER_CONSOLIDATED_AT)
                 await conn.execute(_OPERATIONS_TABLE)
+                await conn.execute(_CONSOLIDATION_LEASES_TABLE)
                 for statement in (*_RECORD_INDEXES, *_OPERATION_INDEXES):
                     await conn.execute(statement)
                 await install_text_search(conn)
                 await ensure_bm25_indexes(conn, self._languages.text_configs)
                 if (dim := int(self._embedder.dim)) > 0:
                     await _create_dense_schema(conn, dim)
+                elif await embedding_column_dim(conn) is not None:
+                    await _ensure_dense_index(conn)
             finally:
                 await conn.execute(_UNLOCK_SCHEMA)
 
@@ -382,13 +417,18 @@ class PostgresMemoryStore:
         """Validate the writer's schema and load search-index facts, no DDL."""
 
         async def operation(conn: PGConnection) -> None:
+            expected_tables = [
+                "dlightrag_memory_records",
+                "dlightrag_memory_operations",
+                "dlightrag_memory_consolidation_leases",
+            ]
             rows = await conn.fetch(
                 "SELECT table_name FROM information_schema.tables "
-                "WHERE table_name = ANY($1::text[])",
-                ["dlightrag_memory_records", "dlightrag_memory_operations"],
+                "WHERE table_schema = current_schema() AND table_name = ANY($1::text[])",
+                expected_tables,
             )
             found = {str(row["table_name"]) for row in rows}
-            missing = {"dlightrag_memory_records", "dlightrag_memory_operations"} - found
+            missing = set(expected_tables) - found
             if missing:
                 raise RuntimeError(
                     f"Memory schema is missing {', '.join(sorted(missing))}; "
@@ -396,8 +436,8 @@ class PostgresMemoryStore:
                 )
             columns = await conn.fetch(
                 "SELECT table_name, column_name FROM information_schema.columns "
-                "WHERE table_name = ANY($1::text[])",
-                ["dlightrag_memory_records", "dlightrag_memory_operations"],
+                "WHERE table_schema = current_schema() AND table_name = ANY($1::text[])",
+                expected_tables,
             )
             by_table: dict[str, set[str]] = {}
             for row in columns:
@@ -411,6 +451,7 @@ class PostgresMemoryStore:
                     "last_change_id",
                     "quote",
                     "scope",
+                    "consolidated_at",
                 },
                 "dlightrag_memory_operations": {
                     "change_id",
@@ -418,6 +459,11 @@ class PostgresMemoryStore:
                     "receipt",
                     "before_records",
                     "undone_by",
+                },
+                "dlightrag_memory_consolidation_leases": {
+                    "owner_id",
+                    "holder",
+                    "lease_expires_at",
                 },
             }
             for table, names in required.items():
@@ -1156,6 +1202,7 @@ class PostgresMemoryStore:
                 await conn.fetchval(_LOCK_OWNER, owner_id)
                 if guard is not None:
                     await guard(conn)
+                await conn.execute(_CLEAR_CONSOLIDATION_LEASE, owner_id)
                 await conn.execute(_CLEAR_OPERATIONS, owner_id)
                 records = await conn.execute(_CLEAR_RECORDS, owner_id)
                 return _command_count(records)
@@ -1210,6 +1257,253 @@ class PostgresMemoryStore:
                 return _command_count(operations) + _command_count(records)
 
         return await self._write(operation)
+
+    async def rebuild_embeddings(self, *, batch_size: int = 64) -> EmbeddingRebuildStats:
+        """Migrate the dense vector column if needed and backfill all active records.
+
+        Intended for offline rebuilds (``dlightrag-rebuild-vdb``) when changing embedding
+        dimensions or upgrading to a new model at the same dimension:
+
+        - When ``embedding`` is absent, creates ``halfvec(dim)`` and the partial active HNSW index.
+        - When ``embedding`` holds a different dimension, atomically drops the HNSW index, alters
+          the column to ``halfvec(dim) USING NULL``, clears stale fingerprints, and recreates the
+          partial active HNSW index ``WHERE status = 'active'``.
+        - When ``embedding`` already holds ``dim``, ensures the partial active HNSW index is in
+          place and backfills every active record whose vector is missing or carries another
+          ``embedding_fingerprint``.
+        """
+        dim = int(self._embedder.dim)
+        if dim < 1:
+            raise ValueError("rebuild_embeddings requires an embedder with dim >= 1")
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        space = self._embedder.embedding_fingerprint
+        if not space or space == "none":
+            raise ValueError("rebuild_embeddings requires a concrete embedding_fingerprint")
+
+        async def migrate(conn: PGConnection) -> tuple[bool, int | None, bool]:
+            if await conn.fetchval("SELECT to_regclass('dlightrag_memory_records')") is None:
+                return False, None, False
+            await conn.execute(_LOCK_SCHEMA)
+            try:
+                previous = await embedding_column_dim(conn)
+                if previous is None:
+                    await _create_dense_schema(conn, dim)
+                    return True, None, True
+                if previous != dim:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "DROP INDEX IF EXISTS idx_dlightrag_memory_records_dense"
+                        )
+                        await conn.execute(_alter_embedding_column_sql(dim))
+                        await conn.execute(
+                            "UPDATE dlightrag_memory_records "
+                            "SET embedding_fingerprint = NULL "
+                            "WHERE embedding_fingerprint IS NOT NULL"
+                        )
+                        await conn.execute(_embedding_index_sql())
+                    return True, previous, True
+                await _ensure_dense_index(conn)
+                return True, previous, False
+            finally:
+                await conn.execute(_UNLOCK_SCHEMA)
+
+        exists, previous_dim, migrated = await self._write(migrate)
+        if not exists:
+            return EmbeddingRebuildStats(
+                previous_dim=None,
+                current_dim=dim,
+                embedding_fingerprint=space,
+                migrated=False,
+                backfilled=0,
+            )
+        self._column_dim = dim
+
+        backfilled = 0
+        last: tuple[str, uuid.UUID] = _FIRST_ROW
+        while True:
+
+            async def fetch_batch(
+                conn: PGConnection, cursor: tuple[str, uuid.UUID] = last
+            ) -> list[Any]:
+                return await conn.fetch(_SELECT_BACKFILL_BATCH, *cursor, space, int(batch_size))
+
+            rows = await self._read(fetch_batch)
+            if not rows:
+                break
+            bodies = [str(row["body"]) for row in rows]
+            vectors = await self._embedder.embed_documents(bodies)
+            if len(vectors) != len(rows):
+                raise RuntimeError(
+                    f"Embedder returned {len(vectors)} vector(s) for {len(rows)} memory record(s)"
+                )
+            vector_texts: list[str] = []
+            for vector in vectors:
+                if len(vector) != dim:
+                    raise ValueError(f"Embedder returned {len(vector)} dimensions, expected {dim}")
+                vector_texts.append(_vector_text(vector))
+            owner_ids = [str(row["owner_id"]) for row in rows]
+            memory_ids = [row["memory_id"] for row in rows]
+
+            async def write_batch(
+                conn: PGConnection,
+                owners: list[str] = owner_ids,
+                ids: list[Any] = memory_ids,
+                encoded: list[str] = vector_texts,
+            ) -> None:
+                async with conn.transaction():
+                    await conn.execute(_UPDATE_BACKFILL_BATCH, space, owners, ids, encoded)
+
+            await self._write(write_batch)
+            backfilled += len(rows)
+            last = (str(rows[-1]["owner_id"]), rows[-1]["memory_id"])
+
+        return EmbeddingRebuildStats(
+            previous_dim=previous_dim,
+            current_dim=dim,
+            embedding_fingerprint=space,
+            migrated=migrated,
+            backfilled=backfilled,
+        )
+
+    async def list_facts(self, *, owner_id: str, limit: int = 40) -> tuple[MemoryRecord, ...]:
+        """The newest active ``fact`` records for ``owner_id``."""
+        cap = max(1, min(int(limit), 100))
+
+        async def operation(conn: PGConnection) -> tuple[MemoryRecord, ...]:
+            rows = await conn.fetch(_SELECT_FACTS, owner_id, cap)
+            return tuple(_row(row) for row in rows)
+
+        return await self._read(operation)
+
+    async def consolidation_counts(self, *, owner_id: str) -> tuple[int, int]:
+        """Return ``(active_count, unconsolidated_count)`` for durable profile consolidation."""
+
+        async def operation(conn: PGConnection) -> tuple[int, int]:
+            row = await conn.fetchrow(_CONSOLIDATION_COUNTS, owner_id)
+            if row is None:
+                return 0, 0
+            return int(row["active_count"] or 0), int(row["unconsolidated_count"] or 0)
+
+        return await self._read(operation)
+
+    async def mark_consolidated(self, *, owner_id: str, memory_ids: Collection[str]) -> int:
+        """Mark active records as consolidated without altering ``updated_at``."""
+        ids = [_uuid(memory_id, label="memory_id") for memory_id in dict.fromkeys(memory_ids)]
+        if not ids:
+            return 0
+
+        async def operation(conn: PGConnection) -> int:
+            tag = await conn.execute(_MARK_CONSOLIDATED, owner_id, ids)
+            return _command_count(tag)
+
+        return await self._write(operation)
+
+    async def list_consolidation_records(
+        self, *, owner_id: str, limit: int = 1000
+    ) -> tuple[tuple[MemoryRecord, ...], frozenset[str]]:
+        """Active records ordered unconsolidated-first, newest-first within each group.
+
+        Prioritizing ``consolidated_at IS NULL`` rows first guarantees that tail unconsolidated
+        records beyond the single-pass batch cap are always reached and stamped on subsequent
+        passes rather than looping over already-consolidated newer records.
+        """
+        cap = max(1, min(int(limit), 1000))
+
+        async def operation(
+            conn: PGConnection,
+        ) -> tuple[tuple[MemoryRecord, ...], frozenset[str]]:
+            unconsolidated_rows = await conn.fetch(_SELECT_UNCONSOLIDATED_ACTIVE, owner_id, cap)
+            unconsolidated = tuple(_row(row) for row in unconsolidated_rows)
+            unconsolidated_ids = frozenset(record.memory_id for record in unconsolidated)
+            remaining = cap - len(unconsolidated)
+            if remaining <= 0:
+                return unconsolidated, unconsolidated_ids
+            consolidated_rows = await conn.fetch(_SELECT_CONSOLIDATED_ACTIVE, owner_id, remaining)
+            consolidated = tuple(_row(row) for row in consolidated_rows)
+            return (*unconsolidated, *consolidated), unconsolidated_ids
+
+        return await self._read(operation)
+
+    async def acquire_consolidation_lease(
+        self,
+        *,
+        owner_id: str,
+        holder: str,
+        lease_seconds: float = DEFAULT_CONSOLIDATION_LEASE_SECONDS,
+    ) -> bool:
+        """Acquire or take over an expired PostgreSQL lease row in one brief transaction."""
+
+        async def operation(conn: PGConnection) -> bool:
+            async with conn.transaction():
+                acquired = await conn.fetchval(
+                    _ACQUIRE_CONSOLIDATION_LEASE, owner_id, holder, float(lease_seconds)
+                )
+            return acquired is not None
+
+        return await self._write(operation)
+
+    async def renew_consolidation_lease(
+        self,
+        *,
+        owner_id: str,
+        holder: str,
+        lease_seconds: float = DEFAULT_CONSOLIDATION_LEASE_SECONDS,
+    ) -> bool:
+        """Extend a live consolidation lease owned by ``holder`` in one brief transaction."""
+
+        async def operation(conn: PGConnection) -> bool:
+            async with conn.transaction():
+                tag = await conn.execute(
+                    _RENEW_CONSOLIDATION_LEASE, owner_id, holder, float(lease_seconds)
+                )
+            return _command_count(tag) > 0
+
+        return await self._write(operation)
+
+    async def release_consolidation_lease(self, *, owner_id: str, holder: str) -> None:
+        """Delete ``holder``'s consolidation lease row in one brief transaction."""
+
+        async def operation(conn: PGConnection) -> None:
+            async with conn.transaction():
+                await conn.execute(_RELEASE_CONSOLIDATION_LEASE, owner_id, holder)
+
+        await self._write(operation)
+
+    @asynccontextmanager
+    async def consolidation_lock(
+        self,
+        *,
+        owner_id: str,
+        holder: str | None = None,
+        lease_seconds: float = DEFAULT_CONSOLIDATION_LEASE_SECONDS,
+    ) -> AsyncIterator[bool]:
+        """Acquire a short-lived PostgreSQL lease row for profile consolidation.
+
+        Acquires and releases the row in brief transactions so ZERO database connections are held
+        open across long-running LLM calls, preventing operational pool starvation and self-deadlock.
+        """
+        lease_holder = holder or uuid.uuid4().hex
+        acquired = await self.acquire_consolidation_lease(
+            owner_id=owner_id,
+            holder=lease_holder,
+            lease_seconds=lease_seconds,
+        )
+        if not acquired:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                await asyncio.shield(
+                    self.release_consolidation_lease(owner_id=owner_id, holder=lease_holder)
+                )
+            except Exception:
+                _logger.warning(
+                    "Profile Memory could not release consolidation lease row",
+                    exc_info=True,
+                )
 
     async def list_standing(
         self, *, owner_id: str, limit: int, scopes: Collection[str] | None = None
@@ -1268,26 +1562,23 @@ class PostgresMemoryStore:
         Only records in ``scopes`` are candidates: every leg filters before its limit, so a
         record out of scope can neither be returned nor crowd one in scope out.
 
-        Exact matches restate the query. Sparse keeps records sharing a content
-        word with it (BM25 score above zero). Dense keeps records at or above the
-        embedder's relevance floor. The query is embedded before a connection
-        is held, under its own deadline. The façade fuses the legs.
+        Sparse keeps records sharing a content word with the query (BM25 score above zero),
+        tagging each language's partial index as its own ranking leg so RRF never compares raw
+        BM25 scores across separate language corpus scales. Dense keeps records at or above the
+        embedder's relevance floor using ``SET LOCAL hnsw.iterative_scan = 'relaxed_order'`` so
+        multi-owner/scope filtering never collapses recall. Query embedding runs concurrently with
+        the sparse SQL leg without holding a database connection open across the HTTP call.
         """
         cap = max(1, min(int(limit), 100))
-        key = normalized_body(query)
         floor = self._embedder.relevance_floor if self._dense else None
-        queried = None if floor is None else await self._bounded_query_embedding(query)
         in_scope = _scope_param(scopes)
+        text = bm25_query_text(query)
 
-        async def operation(conn: PGConnection) -> tuple[SearchCandidate, ...]:
-            candidates = [
-                SearchCandidate(record=_row(row), leg="exact", score=2.0)
-                for row in await conn.fetch(_SEARCH_EXACT, owner_id, key, cap, in_scope)
-            ]
-            # Each language the owner writes in, under its own analyzer: a
-            # Chinese question naming Python still meets an English fact.
+        async def sparse_operation(conn: PGConnection) -> list[SearchCandidate]:
+            # Each language the owner writes in, under its own analyzer: a Chinese question
+            # naming Python still meets an English fact. Each language keeps its own rank order
+            # (ranking="sparse:<lang>") so RRF fuses ranks without mixing cross-index BM25 scales.
             sparse: list[SearchCandidate] = []
-            text = bm25_query_text(query)
             for row in await conn.fetch(_OWNER_LANGUAGES, owner_id):
                 language = str(row["bm25_language"])
                 if language not in self._bm25_languages:
@@ -1295,28 +1586,78 @@ class PostgresMemoryStore:
                 for hit in await conn.fetch(
                     build_bm25_sql(language=language, limit=cap), text, owner_id, in_scope
                 ):
-                    score = float(hit["score"])
-                    if score <= 0:
-                        break
-                    sparse.append(SearchCandidate(record=_row(hit), leg="sparse", score=score))
-            candidates.extend(sorted(sparse, key=lambda c: c.score, reverse=True)[:cap])
-            if floor is not None and queried is not None:
+                    raw_score = hit["score"]
+                    if raw_score is None:
+                        continue
+                    score = float(raw_score)
+                    if not math.isfinite(score) or score <= 0.0:
+                        continue
+                    sparse.append(
+                        SearchCandidate(
+                            record=_row(hit),
+                            leg="sparse",
+                            score=score,
+                            ranking=f"sparse:{language}",
+                        )
+                    )
+            return sparse
+
+        async def dense_operation(
+            conn: PGConnection, embedded: _Embedded, min_score: float
+        ) -> list[SearchCandidate]:
+            async with conn.transaction():
+                if self._iterative_scan_supported is not False:
+                    try:
+                        async with conn.transaction():
+                            await conn.execute("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
+                        self._iterative_scan_supported = True
+                    except asyncpg.UndefinedObjectError:
+                        self._iterative_scan_supported = False
+                        _logger.warning(
+                            "pgvector does not support hnsw.iterative_scan; "
+                            "falling back to default HNSW scan"
+                        )
                 dense_rows = await conn.fetch(
                     _SEARCH_DENSE,
                     owner_id,
-                    queried.space,
-                    _vector_text(queried.vector),
+                    embedded.space,
+                    _vector_text(embedded.vector),
                     cap,
                     in_scope,
                 )
-                candidates.extend(
-                    SearchCandidate(record=_row(row), leg="dense", score=float(row["score"]))
-                    for row in dense_rows
-                    if float(row["score"]) >= floor
-                )
-            return tuple(candidates)
+            dense_candidates: list[SearchCandidate] = []
+            for row in dense_rows:
+                raw_score = row["score"]
+                if raw_score is None:
+                    continue
+                score = float(raw_score)
+                if not math.isfinite(score) or score < min_score:
+                    continue
+                dense_candidates.append(SearchCandidate(record=_row(row), leg="dense", score=score))
+            # ``relaxed_order`` iterative scan can return results slightly out of exact distance
+            # order; re-sorting the bounded candidate list restores strict rank order for RRF.
+            dense_candidates.sort(key=lambda candidate: candidate.score, reverse=True)
+            return dense_candidates
 
-        return await self._read(operation)
+        if floor is None:
+            return tuple(await self._read(sparse_operation))
+
+        min_score = floor
+        embed_task = asyncio.create_task(self._bounded_query_embedding(query))
+        try:
+            candidates = await self._read(sparse_operation)
+            queried = await embed_task
+        except BaseException:
+            if not embed_task.done():
+                embed_task.cancel()
+                await asyncio.gather(embed_task, return_exceptions=True)
+            raise
+
+        if queried is not None:
+            candidates.extend(
+                await self._read(lambda conn: dense_operation(conn, queried, min_score))
+            )
+        return tuple(candidates)
 
     async def _bounded_query_embedding(self, query: str) -> _Embedded | None:
         """The query vector, or None when the embedding call outlasts its deadline.
@@ -1602,6 +1943,36 @@ def _embedding_column_sql(dim: int) -> str:  # noqa: S608 - dim is a validated i
     return f"ALTER TABLE dlightrag_memory_records ADD COLUMN IF NOT EXISTS embedding halfvec({dim})"
 
 
+def _alter_embedding_column_sql(dim: int) -> str:  # noqa: S608 - dim is a validated int
+    return (
+        f"ALTER TABLE dlightrag_memory_records "
+        f"ALTER COLUMN embedding TYPE halfvec({dim}) USING NULL"
+    )
+
+
+_ALTER_CONSOLIDATED_AT = (
+    "ALTER TABLE dlightrag_memory_records ADD COLUMN IF NOT EXISTS consolidated_at TIMESTAMPTZ"
+)
+
+_DENSE_INDEX_DEF = """
+SELECT indexdef FROM pg_indexes
+WHERE schemaname = current_schema()
+  AND tablename = 'dlightrag_memory_records'
+  AND indexname = 'idx_dlightrag_memory_records_dense'
+"""
+
+_INDEX_STATUS = """
+SELECT pg_get_indexdef(c.oid) AS indexdef, i.indisvalid AS is_valid
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_index i ON i.indexrelid = c.oid
+JOIN pg_class t ON t.oid = i.indrelid
+WHERE n.nspname = current_schema()
+  AND t.relname = 'dlightrag_memory_records'
+  AND c.relname = $1
+"""
+
+
 _EMBEDDING_COLUMN_TYPE = """
 SELECT format_type(atttypid, atttypmod) FROM pg_attribute
 WHERE attrelid = to_regclass('dlightrag_memory_records')
@@ -1646,16 +2017,90 @@ async def _restate_in_batches(conn: PGConnection, stored: str, restated: str, ro
         last = None if done is None else (done["owner_id"], done["memory_id"])
 
 
+def _dense_index_matches(indexdef: str | None) -> bool:
+    if not indexdef:
+        return False
+    normalized = re.sub(r"[\s'\"()]+", "", indexdef.lower()).replace("::text", "")
+    return (
+        "usinghnswembeddinghalfvec_cosine_ops" in normalized and "wherestatus=active" in normalized
+    )
+
+
+async def _ensure_dense_index(conn: PGConnection) -> None:
+    """Create or upgrade the partial HNSW index ``WHERE status = 'active'`` non-blockingly.
+
+    Executes outside any transaction using ``CREATE INDEX CONCURRENTLY`` /
+    ``DROP INDEX CONCURRENTLY`` + ``ALTER INDEX ... RENAME TO`` so live memory writes and
+    searches never suffer an ``ACCESS EXCLUSIVE`` outage during HNSW index upgrades.
+    """
+    indexdef = await conn.fetchval(_DENSE_INDEX_DEF)
+    main_row = await conn.fetchrow(_INDEX_STATUS, _DENSE_INDEX_NAME)
+    next_row = await conn.fetchrow(_INDEX_STATUS, _DENSE_NEXT_INDEX_NAME)
+    main_valid = bool(main_row["is_valid"]) if main_row is not None else False
+    if indexdef is not None and main_valid and _dense_index_matches(str(indexdef)):
+        if next_row is not None:
+            await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_DENSE_NEXT_INDEX_NAME}")
+        return
+
+    next_usable = (
+        next_row is not None
+        and bool(next_row["is_valid"])
+        and _dense_index_matches(
+            None if next_row["indexdef"] is None else str(next_row["indexdef"])
+        )
+    )
+    if next_row is not None and not next_usable:
+        # Clean up any invalid or mismatched `_next` index left behind by an aborted prior attempt.
+        await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_DENSE_NEXT_INDEX_NAME}")
+
+    if indexdef is None:
+        if next_usable:
+            await conn.execute(
+                f"ALTER INDEX {_DENSE_NEXT_INDEX_NAME} RENAME TO {_DENSE_INDEX_NAME}"
+            )
+            return
+        await conn.execute(_embedding_index_sql(concurrently=True))
+        return
+
+    if not next_usable:
+        await conn.execute(_embedding_index_sql(name=_DENSE_NEXT_INDEX_NAME, concurrently=True))
+    await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_DENSE_INDEX_NAME}")
+    await conn.execute(f"ALTER INDEX {_DENSE_NEXT_INDEX_NAME} RENAME TO {_DENSE_INDEX_NAME}")
+
+
 async def _create_dense_schema(conn: PGConnection, dim: int) -> None:
     await conn.execute(_embedding_column_sql(dim))
-    await conn.execute(_embedding_index_sql())
+    await _ensure_dense_index(conn)
 
 
-def _embedding_index_sql() -> str:
+def _embedding_index_sql(*, name: str = _DENSE_INDEX_NAME, concurrently: bool = False) -> str:
+    mode = "CONCURRENTLY " if concurrently else ""
     return (
-        "CREATE INDEX IF NOT EXISTS idx_dlightrag_memory_records_dense "
-        "ON dlightrag_memory_records USING hnsw (embedding halfvec_cosine_ops)"
+        f"CREATE INDEX {mode}IF NOT EXISTS {name} "
+        "ON dlightrag_memory_records USING hnsw (embedding halfvec_cosine_ops) "
+        "WHERE status = 'active'"
     )
+
+
+_SELECT_BACKFILL_BATCH = """
+SELECT owner_id, memory_id, body
+FROM dlightrag_memory_records
+WHERE (owner_id, memory_id) > ($1::text, $2::uuid)
+  AND status = 'active'
+  AND (embedding IS NULL OR embedding_fingerprint IS DISTINCT FROM $3)
+ORDER BY owner_id, memory_id
+LIMIT $4
+"""
+
+_UPDATE_BACKFILL_BATCH = """
+UPDATE dlightrag_memory_records AS records
+SET embedding_fingerprint = $1,
+    embedding = batch.vec::halfvec
+FROM unnest($2::text[], $3::uuid[], $4::text[]) AS batch(owner_id, memory_id, vec)
+WHERE records.owner_id = batch.owner_id
+  AND records.memory_id = batch.memory_id
+  AND records.status = 'active'
+"""
 
 
 _OWNER_LANGUAGES = """
@@ -1690,6 +2135,29 @@ RETURNING memory_id
 _LOCK_OWNER = "SELECT pg_advisory_xact_lock(hashtext($1))"
 _LOCK_SCHEMA = "SELECT pg_advisory_lock(hashtext('dlightrag-memory-schema'))"
 _UNLOCK_SCHEMA = "SELECT pg_advisory_unlock(hashtext('dlightrag-memory-schema'))"
+
+_ACQUIRE_CONSOLIDATION_LEASE = """
+INSERT INTO dlightrag_memory_consolidation_leases (owner_id, holder, lease_expires_at)
+VALUES ($1, $2, NOW() + make_interval(secs => $3))
+ON CONFLICT (owner_id) DO UPDATE
+SET holder = EXCLUDED.holder,
+    lease_expires_at = EXCLUDED.lease_expires_at
+WHERE dlightrag_memory_consolidation_leases.lease_expires_at <= NOW()
+RETURNING holder
+"""
+
+_RENEW_CONSOLIDATION_LEASE = """
+UPDATE dlightrag_memory_consolidation_leases
+SET lease_expires_at = NOW() + make_interval(secs => $3)
+WHERE owner_id = $1 AND holder = $2 AND lease_expires_at > NOW()
+"""
+
+_RELEASE_CONSOLIDATION_LEASE = """
+DELETE FROM dlightrag_memory_consolidation_leases
+WHERE owner_id = $1 AND holder = $2
+"""
+
+_CLEAR_CONSOLIDATION_LEASE = "DELETE FROM dlightrag_memory_consolidation_leases WHERE owner_id = $1"
 
 _SELECT_OPERATION = """
 SELECT request_fingerprint, receipt, before_records, undone_by
@@ -1943,13 +2411,46 @@ WHERE owner_id = $1 AND status = 'active' AND session_id = $2 AND origin_kind = 
 ORDER BY updated_at DESC, memory_id DESC
 """  # noqa: S608 - interpolates only the trusted _RECORD_COLUMNS constant
 
-_SEARCH_EXACT = f"""
+_SELECT_FACTS = f"""
 SELECT {_RECORD_COLUMNS}
 FROM dlightrag_memory_records
-WHERE owner_id = $1 AND status = 'active' AND normalized_body = $2
-  AND {_in_scope(4)}
-LIMIT $3
+WHERE owner_id = $1 AND status = 'active' AND kind = 'fact'
+ORDER BY updated_at DESC, memory_id DESC
+LIMIT $2
 """  # noqa: S608 - interpolates only the trusted _RECORD_COLUMNS constant
+
+_SELECT_UNCONSOLIDATED_ACTIVE = f"""
+SELECT {_RECORD_COLUMNS}
+FROM dlightrag_memory_records
+WHERE owner_id = $1 AND status = 'active' AND consolidated_at IS NULL
+ORDER BY updated_at DESC, memory_id DESC
+LIMIT $2
+"""  # noqa: S608 - interpolates only the trusted _RECORD_COLUMNS constant
+
+_SELECT_CONSOLIDATED_ACTIVE = f"""
+SELECT {_RECORD_COLUMNS}
+FROM dlightrag_memory_records
+WHERE owner_id = $1 AND status = 'active' AND consolidated_at IS NOT NULL
+ORDER BY updated_at DESC, memory_id DESC
+LIMIT $2
+"""  # noqa: S608 - interpolates only the trusted _RECORD_COLUMNS constant
+
+_CONSOLIDATION_COUNTS = """
+SELECT
+    COUNT(*) AS active_count,
+    COUNT(*) FILTER (WHERE consolidated_at IS NULL) AS unconsolidated_count
+FROM dlightrag_memory_records
+WHERE owner_id = $1 AND status = 'active'
+"""
+
+_MARK_CONSOLIDATED = """
+UPDATE dlightrag_memory_records
+SET consolidated_at = NOW()
+WHERE owner_id = $1
+  AND status = 'active'
+  AND memory_id = ANY($2::uuid[])
+  AND consolidated_at IS NULL
+"""
 
 _SEARCH_DENSE = f"""
 SELECT {_RECORD_COLUMNS}, 1 - (embedding <=> $3::halfvec) AS score
@@ -1991,4 +2492,4 @@ def _row(row: Any) -> MemoryRecord:
     )
 
 
-__all__ = ["PostgresMemoryStore"]
+__all__ = ["EmbeddingRebuildStats", "PostgresMemoryStore"]

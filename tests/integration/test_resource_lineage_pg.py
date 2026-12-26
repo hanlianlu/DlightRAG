@@ -6,16 +6,22 @@ import json
 import uuid
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
+from dlightrag.adapters.postgres.answer.session_repository import write_fetched_resources
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore, write_blob_content
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.agent_modules.resources.tools import make_resource_reader, make_resource_viewer
 from dlightrag.engine.agent.environment.access import AccessScheduler
 from dlightrag.engine.agent.run.execution.lineage import RetainedResourceLoader
-from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
+from dlightrag.engine.agent.run.execution.restore import (
+    hold_placed_images,
+    restore_registry_fetches,
+)
+from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
 from dlightrag.engine.agent.run.resources.lineage import (
     ASSET_KIND,
     LINEAGE_ADOPTION_KIND,
@@ -32,7 +38,7 @@ from dlightrag.engine.agent.tools.contracts import (
 )
 from dlightrag.engine.agent.tools.files import read_resource_tool, view_tool
 from dlightrag.engine.documents.converters import ExtractedVisual
-from dlightrag.engine.runtime.coordinator import LeaseLostError
+from dlightrag.engine.runtime.coordinator import LeaseLostError, RunSession
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime, run_envelope
 from tests.support.pg import delete_runs
 from tests.support.resources import printed_handle
@@ -580,6 +586,66 @@ async def test_an_adoption_outlives_the_run_it_came_from() -> None:
             assert EARLIER_TEXT in text.content
         finally:
             await resumed.aclose()
+
+
+async def test_an_image_an_earlier_turn_took_is_shown_by_every_later_answer_that_places_it() -> (
+    None
+):
+    """A Run whose Answer places the image holds it, so it outlives the turn that took it.
+
+    The conversation is what decides: a Run of another Session, or of another owner, gets nothing
+    for the same id.
+    """
+    shot = "res-shot-of-an-earlier-turn"
+    async with isolated_run_runtime("resource_lineage_image") as (_, db):
+        store = await _store(db)
+        blobs = PGRunBlobStore(pool=db)
+        session_id, first_run = await _seed_origin_run(db, store)
+        taken = attached_resource_update(
+            ResourceAttachmentBytes(
+                resource_id=shot,
+                filename="screenshot",
+                mime_type="image/png",
+                source_locator="shop.example/",
+                content=PAGE,
+            ),
+            session_id=session_id,
+            intent_id=str(uuid.uuid7()),
+        )
+        async with db.acquire() as conn, conn.transaction():
+            await write_fetched_resources(
+                conn, owner_id=OWNER, run_id=uuid.UUID(first_run), updates=(taken,)
+            )
+
+        async def shows(claim: _Claim, session: str, owner_id: str = OWNER) -> bool:
+            run = cast(RunSession, SimpleNamespace(owner_id=owner_id, run_id=claim.run_id))
+            lineage = _loader(store, db, session, claim, owner_id=owner_id)
+            return await hold_placed_images(store, run, {shot}, lineage=lineage) == {shot}
+
+        async def served(claim: _Claim) -> bytes:
+            row = await store.read_run_resource_row(
+                owner_id=OWNER, run_id=claim.run_id, resource_id=shot
+            )
+            assert row is not None and row.mime_type == "image/png"
+            return b"".join(
+                [piece async for piece in blobs.stream(owner_id=OWNER, digest=row.digest)]
+            )
+
+        second = await _claimed_run(store)
+        assert not await shows(second, str(uuid.uuid4()))
+        assert not await shows(second, session_id, owner_id="another-owner")
+        assert await _run_rows(db, second.run_id) == []
+
+        assert await shows(second, session_id)
+        assert [_kind(row) for row in await _run_rows(db, second.run_id)] == [LINEAGE_ADOPTION_KIND]
+
+        # The turn that took it is purged; the one that showed it again serves it still, and a
+        # third turn takes it from there.
+        await delete_runs(db, store, owner_id=OWNER, run_ids=[first_run])
+        assert await served(second) == PAGE
+        third = await _claimed_run(store)
+        assert await shows(third, session_id)
+        assert await served(third) == PAGE
 
 
 async def test_a_purge_of_the_origin_during_the_adoption_write_keeps_the_blobs(

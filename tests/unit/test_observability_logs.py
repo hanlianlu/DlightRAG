@@ -278,3 +278,28 @@ def test_the_export_is_an_additional_handler_not_a_replacement() -> None:
 
     assert not (set(root.handlers) & added)
     assert existing not in root.handlers
+
+
+async def test_request_logs_outside_a_span_join_validated_incoming_traceparent(
+    otlp_export: OtlpExport, start_otlp_logs: Callable[..., OtlpLogs]
+) -> None:
+    """Logs emitted outside a span join browser traceparent; logs inside a span keep the local trace."""
+    logs = start_otlp_logs()
+    trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736"
+    span_hex = "00f067aa0ba902b7"
+    header = f"00-{trace_hex}-{span_hex}-01"
+
+    with otlp_module.incoming_traceparent(header):
+        _log("application.http", "request failed before run")
+        async with otlp_export.telemetry.observe("run-answer"):
+            _log("application.answer", "inside local span")
+
+    records = logs.records()
+    outside = next(r for r in records if logs.body(r) == "request failed before run")
+    inside = next(r for r in records if logs.body(r) == "inside local span")
+    assert logs.trace_id(outside) == trace_hex
+    assert logs.span_id(outside) == span_hex
+    (local_span,) = otlp_export.spans()
+    assert local_span.context is not None
+    assert logs.trace_id(inside) == format(local_span.context.trace_id, "032x")
+    assert logs.trace_id(inside) != trace_hex

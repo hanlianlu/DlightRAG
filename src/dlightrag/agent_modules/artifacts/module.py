@@ -13,6 +13,7 @@ from dlightrag.agent_modules.artifacts.tools import (
 from dlightrag.engine.agent.run.contract import (
     ARTIFACTS,
     ENVIRONMENT,
+    EVERY_REQUEST,
     NO_FACTS,
     Accepted,
     Admission,
@@ -68,7 +69,9 @@ class ArtifactsModule:
         declaration = attach_artifact_declaration()
         # A published file is the workspace's, so there is nothing to attach without one.
         tools = (
-            (DeclaredTool(declaration),) if ENVIRONMENT in shape.held and not shape.child else ()
+            (DeclaredTool(declaration, EVERY_REQUEST),)
+            if ENVIRONMENT in shape.held and not shape.child
+            else ()
         )
         return Declared(
             tools,

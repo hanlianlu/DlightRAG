@@ -46,6 +46,8 @@ import type {DlImageLightbox, ImageLightboxStateDetail, ImageOpenDetail} from '.
 import './image-lightbox.ts';
 import type {DlInspector, InspectorKind, InspectorStateDetail} from './inspector.ts';
 import type {AgentspaceRunOpenDetail} from './inspector-agentspace.ts';
+import type {LiveControlReleasedDetail} from './inspector-live.ts';
+import type {HumanWaitHandBackDetail} from './human-wait-card.ts';
 import './inspector.ts';
 import type {ModalStateDetail} from './modal.ts';
 import type {DlSettingsDialog} from './settings.ts';
@@ -382,6 +384,8 @@ export class DlApp extends LightElement {
         @dl-artifact-canvas-state-change=${this.#canvasStateChanged}
         @dl-composer-workspace-drop=${this.#workspaceDrop}
         @dl-agentspace-open-run=${this.#openAgentspaceRun}
+        @dl-human-wait-hand-back=${this.#humanWaitHandBack}
+        @dl-live-control-released=${this.#liveControlReleased}
         aria-busy=${ready ? 'false' : 'true'}
         ?inert=${!ready || this.lightboxOpen}
       >
@@ -813,6 +817,16 @@ export class DlApp extends LightElement {
   #runSettled(): void {
     this.#inspector()?.refreshAgentspace();
   }
+
+  #humanWaitHandBack = (event: CustomEvent<HumanWaitHandBackDetail>): void => {
+    const releasing = this.#inspector()?.releaseLiveControl(event.detail.runId) ?? null;
+    if (releasing !== null) event.detail.waitUntil(releasing);
+  };
+
+  #liveControlReleased = (event: CustomEvent<LiveControlReleasedDetail>): void => {
+    const chat = this.querySelector<DlChatFeature>('dl-chat-feature');
+    if (chat) void chat.handleLiveControlReleased(event.detail.runId);
+  };
 
   #continuationResult(event: CustomEvent<ContinuationResult>): void {
     const runId = this.#pendingFork;

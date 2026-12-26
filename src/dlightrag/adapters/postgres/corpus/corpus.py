@@ -613,9 +613,9 @@ def build_pg_corpus_backend(config: DlightragConfig) -> WorkspaceCorpusBackend:
 def _build_promotion_worker(config: DlightragConfig) -> PGPromotionWorker | None:
     """Build the promotion worker for writer roles; readers never claim DDL.
 
-    The worker runs even while both thresholds are disabled: it reclaims
-    expired leases and finishes reconciliations, but nothing enqueues new
-    jobs in that configuration.
+    The worker skips its background claim loop when both promotion thresholds
+    are ``None``, avoiding unconditional 5-second PostgreSQL polling while
+    keeping explicit ``run_once`` reconciliation available.
     """
     if config.is_reader:
         return None
@@ -626,6 +626,8 @@ def _build_promotion_worker(config: DlightragConfig) -> PGPromotionWorker | None
         lease_seconds=promotion.lease_seconds,
         retry_backoff_seconds=promotion.retry_backoff_seconds,
         claim_poll_seconds=promotion.claim_poll_seconds,
+        doc_threshold=promotion.doc_threshold,
+        chunk_threshold=promotion.chunk_threshold,
     )
 
 

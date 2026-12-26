@@ -267,8 +267,16 @@ def _is_openrouter_explicit_cache_model(model: str) -> bool:
 
 def _mark_openai_message_cache_control(message: dict[str, Any]) -> dict[str, Any] | None:
     """Attach ``cache_control: {"type": "ephemeral"}`` to the last non-empty text block of a
-    ``system``/``user``/``assistant`` message, or return ``None`` if no block can carry one."""
-    if message.get("role") not in {"system", "user", "assistant"}:
+    message whose OpenAI Chat Completions wire schema safely accepts content-block arrays
+    (``system``, ``user``, or ``assistant`` without ``tool_calls``).
+
+    ``role == "tool"`` messages and ``assistant`` turns with ``tool_calls`` are never converted
+    to content-block arrays because OpenRouter's ``ToolResponseMessage`` / Anthropic / Qwen /
+    Bedrock / Vertex schemas reject array-typed tool contents."""
+    role = message.get("role")
+    if role not in {"system", "user", "assistant"}:
+        return None
+    if role == "assistant" and message.get("tool_calls"):
         return None
     content = message.get("content")
     if isinstance(content, str):
@@ -309,8 +317,9 @@ def _apply_openrouter_explicit_cache(
       messages), also sets top-level ``cache_control: {"type": "ephemeral"}`` in ``extra_body``
       so OpenRouter automatically anchors the final cacheable block (including tool results).
     - When a volatile suffix trails (visual lane or ephemeral repair envelope), omits top-level
-      ``cache_control`` and instead marks the last markable non-tool message inside the stable
-      prefix so the volatile suffix is never cached.
+      ``cache_control`` and instead marks the last wire-safe message (``user``, or ``assistant``
+      without ``tool_calls`` — never ``tool`` messages) inside ``stable_prefix`` so the volatile
+      suffix is never cached and OpenRouter's ``ToolResponseMessage`` schema stays valid.
     """
     messages = call_kwargs.get("messages")
     if not isinstance(messages, list) or not messages:

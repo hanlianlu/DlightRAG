@@ -192,7 +192,8 @@ async def test_attach_artifact_reports_its_path_as_the_live_subject(tmp_path: Pa
         recording_tool_runtime(updates, tool_name="attach_artifact"),
     )
 
-    assert [update.subject for update in updates] == ["analysis.md"]
+    # The first update names the file; what follows records the files the check accepted.
+    assert [update.subject for update in updates] == ["analysis.md", None]
 
 
 def test_the_description_states_that_an_earlier_turns_artifact_is_attached_again() -> None:
@@ -746,12 +747,16 @@ async def test_a_gate_attested_attach_lifts_the_unsealed_label(tmp_path: Path) -
     assert preview.unsealed_labels == ()
 
 
+@pytest.mark.parametrize("target", ["case.json", artifact_resource_id("case.json")])
 @pytest.mark.asyncio
-async def test_a_sealed_case_linked_from_an_ordinary_page_is_gated_too(tmp_path: Path) -> None:
-    """A rejected sealed case cannot reach the reader as a dependency of a page that attaches."""
+async def test_a_sealed_case_linked_from_an_ordinary_page_is_gated_too(
+    tmp_path: Path, target: str
+) -> None:
+    """A rejected sealed case cannot reach the reader as a dependency of a page that attaches,
+    whether the page links it by its path or by its resource id."""
     root = tmp_path / "artifacts"
     root.mkdir()
-    (root / "notes.md").write_text("[the case](artifact:case.json)", encoding="utf-8")
+    (root / "notes.md").write_text(f"[the case](artifact:{target})", encoding="utf-8")
     (root / "case.json").write_text(
         '{"delivery": {"case_seal": {"algorithm": "jcs-sha256", "digest": "x"}}}', encoding="utf-8"
     )
@@ -792,6 +797,50 @@ async def test_a_sealed_case_declared_as_an_ordinary_pages_source_is_gated_too(
 
     assert result.is_error is True
     assert "refused case.json" in result.text_content
+
+
+@pytest.mark.asyncio
+async def test_an_attach_records_the_digest_of_every_file_of_its_closure(tmp_path: Path) -> None:
+    """The record settlement holds the published bytes to: the root, what it links and its
+    sources, each with the Skill whose gate attested it."""
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    (root / "page.md").write_text("[numbers](artifact:numbers.csv)", encoding="utf-8")
+    (root / "numbers.csv").write_text("a\n1\n", encoding="utf-8")
+    (root / "case.json").write_text('{"delivery": {"case_seal": {}}}', encoding="utf-8")
+    ledger = DeliveryLedger()
+    ledger.record_load(
+        skill="sealed-report",
+        verifier="scripts/validate_model.py",
+        required_reads=(),
+        sealed_artifact=_SEALED_DECLARATION,
+    )
+    tool = attach_artifact_tool(
+        root,
+        scheduler=AccessScheduler(),
+        limits=PublicationLimits(),
+        delivery_ledger=ledger,
+        sealed_artifacts=(_case_contract(tmp_path),),
+    )
+    updates: list[ToolResult] = []
+
+    result = await tool.execute(
+        AttachArtifactArgs(path="page.md", sources=["case.json"]),
+        recording_tool_runtime(updates, tool_name="attach_artifact"),
+    )
+
+    assert result.is_error is False, result.text_content
+    recorded = [update.progress_facts for update in updates if update.progress_facts]
+    assert recorded == [
+        {
+            "attached_file": artifact_resource_id(name),
+            "attached_digest": hashlib.sha256((root / name).read_bytes()).hexdigest(),
+            **({"sealed_skill": "sealed-report"} if name == "case.json" else {}),
+        }
+        for name in ("page.md", "case.json", "numbers.csv")
+    ]
+    # The source the gate attested is the one that must publish: refusing it takes the label back.
+    assert ledger.withdraw_attestations({artifact_resource_id("case.json")}) == ("Unsealed memo",)
 
 
 @pytest.mark.asyncio

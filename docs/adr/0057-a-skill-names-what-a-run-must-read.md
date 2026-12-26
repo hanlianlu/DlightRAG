@@ -86,8 +86,9 @@ required_reads:
   environment and a 120 s limit. The gate answers `sealed`, `unsealed` or `none` (an ordinary file, such as a draft);
   `unsealed`, a timeout and a malformed answer refuse the attach. It judges bytes, so a later turn re-attaches a sealed
   file. Only a built-in may declare it, because the server itself runs the script.
-- **Without a sealed artifact**, a Run that loaded such a Skill cannot mark its goal complete, and its answer is
-  prefixed with the `unsealed_label`; the body is not rewritten. A file of the declared name is exempt from the scan
+- **Without a sealed artifact**, one attested and then refused at settlement included
+  ([ADR 0038 §4](0038-an-interactive-report-is-built-by-a-toolkit.md)), a Run that loaded such a Skill cannot mark its
+  goal complete, and its answer is prefixed with the `unsealed_label`; the body is not rewritten. A file of the declared name is exempt from the scan
   for reproduced Skill prose ([ADR 0046](0046-a-skills-documents-are-its-authors-to-publish.md)), not from the
   exact-document check.
 

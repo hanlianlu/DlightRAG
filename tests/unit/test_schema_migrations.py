@@ -196,12 +196,16 @@ def _every_scope_migrations() -> dict[str, tuple[Migration, ...]]:
     }
 
 
-def test_every_scope_declares_exactly_one_baseline() -> None:
-    """There is no upgrade path: a scope is its whole current schema, and an old database resets."""
+def test_every_scope_declares_baseline_first_and_runs_incremental_upgrade() -> None:
+    """Every scope starts at ``baseline``; ``runs`` carries its idempotent incremental upgrade."""
+    expected: dict[str, tuple[str, ...]] = {
+        scope: ("baseline",) for scope in _every_scope_migrations()
+    }
+    expected["runs"] = ("baseline", "20261227_control_plane_scaling_and_human_wait")
     assert {
         scope: tuple(migration.version for migration in migrations)
         for scope, migrations in _every_scope_migrations().items()
-    } == {scope: ("baseline",) for scope in _every_scope_migrations()}
+    } == expected
 
 
 async def test_apply_migrations_does_not_record_failed_versions() -> None:

@@ -10,6 +10,7 @@ from dlightrag.agent_modules.web_search.tools import (
     web_search_tool,
 )
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     NO_FACTS,
     Accepted,
     Admission,
@@ -49,7 +50,7 @@ class WebSearchModule:
     def declare(self, pin: NoFacts, shape: Shape) -> Declared:
         declaration = web_search_declaration()
         return Declared(
-            (DeclaredTool(declaration),),
+            (DeclaredTool(declaration, EVERY_REQUEST),),
             (PromptSection(WEB_SEARCH_GUIDANCE, frozenset({declaration.name}), order=10),),
         )
 
@@ -65,8 +66,10 @@ class WebSearchModule:
                         run.registry.register_discovered_link if run.registry is not None else None
                     ),
                     # A Run that can drive a browser can still search when every hosted provider
-                    # is out, so the failure it reads says so.
+                    # is out, so the failure it reads says so, and to load it first where the
+                    # Session does not declare it.
                     browser_available=run.browser_available,
+                    browser_on_demand="browser" in shape.on_demand,
                 )
             }
         )

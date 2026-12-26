@@ -36,6 +36,7 @@ from dlightrag.agent_modules.schedules.tools import (
     schedule_tools_pinned,
 )
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     Accepted,
     Admission,
     Bound,
@@ -45,10 +46,17 @@ from dlightrag.engine.agent.run.contract import (
     Door,
     RunServices,
     Shape,
+    ToolGroup,
 )
 from dlightrag.engine.agent.tools.contracts import AgentTool
 
 logger = logging.getLogger(__name__)
+
+#: The line the Schedule tools of a person's turn are listed under where they are loaded when wanted
+#: (ADR 0137). A run a Fire started paces or ends itself with its own, which stays declared.
+_SCHEDULE_GROUP = ToolGroup(
+    "Scheduled tasks (do something later or regularly, see what is scheduled, change it, stop it)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,15 +143,17 @@ class SchedulesModule:
         # marks its result for the owner, and a Child never does either.
         if shape.child:
             return Declared()
-        return Declared(
-            tuple(
-                DeclaredTool(tool)
-                for tool in (
-                    *(schedule_tool_declarations() if pin.manage else ()),
-                    *((flag_for_owner_declaration(), own_update_declaration()) if pin.flag else ()),
-                )
+        managing = tuple(
+            DeclaredTool(tool, _SCHEDULE_GROUP)
+            for tool in (schedule_tool_declarations() if pin.manage else ())
+        )
+        fired = tuple(
+            DeclaredTool(tool, EVERY_REQUEST)
+            for tool in (
+                (flag_for_owner_declaration(), own_update_declaration()) if pin.flag else ()
             )
         )
+        return Declared((*managing, *fired))
 
     def bind(self, pin: SchedulePin, shape: Shape, run: RunServices) -> Bound:
         if shape.child:

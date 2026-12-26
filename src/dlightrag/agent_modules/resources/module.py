@@ -8,6 +8,7 @@ from typing import cast
 from dlightrag.engine.agent.run.contract import (
     ARTIFACTS,
     BROWSER,
+    EVERY_REQUEST,
     NO_FACTS,
     RESOURCES,
     Accepted,
@@ -68,9 +69,11 @@ class ResourcesModule:
             (
                 # Kept under the ``read`` label it had before the split (ADR 0016), so an item
                 # an earlier round recorded and the same text read again are one identity.
-                DeclaredTool(read, ToolTraits(evidence=EvidenceBacking("read"))),
+                DeclaredTool(read, EVERY_REQUEST, ToolTraits(evidence=EvidenceBacking("read"))),
                 DeclaredTool(
-                    view_declaration(), ToolTraits(evidence=EvidenceBacking("view", visual=True))
+                    view_declaration(),
+                    EVERY_REQUEST,
+                    ToolTraits(evidence=EvidenceBacking("view", visual=True)),
                 ),
             )
         )

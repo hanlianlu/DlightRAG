@@ -275,6 +275,7 @@ async def test_a_frame_arrives_as_bytes_and_its_state_as_text(
             "driver": "viewer-1",
             "attached": True,
             "ended": "",
+            "url": None,
             "sequence": 0,
             "at": 1.0,
             "frames_per_second": None,
@@ -286,6 +287,7 @@ async def test_a_frame_arrives_as_bytes_and_its_state_as_text(
             "driver": "viewer-1",
             "attached": True,
             "ended": "",
+            "url": None,
             "sequence": 1,
             "at": 2.0,
             "frames_per_second": None,
@@ -806,3 +808,121 @@ async def test_a_run_that_kept_no_screenshot_answers_404(
     response = await client.get(f"/web/api/runs/{RUN}/browser/live/screenshot")
 
     assert response.status_code == 404
+
+
+async def test_state_message_includes_active_page_url(application: Any) -> None:
+    session = FakeSession(
+        [
+            LiveUpdate(
+                control="human",
+                attached=True,
+                driver="viewer-1",
+                url="https://login.example.com/2fa",
+                at=1.0,
+            ),
+        ]
+    )
+    application.live_browser.open.return_value = session
+    socket = _socket(application.config, application)
+
+    await live_browser_frames(socket, RUN, application.live_browser)
+
+    assert socket.updates[0]["url"] == "https://login.example.com/2fa"
+
+
+async def test_websocket_auth_uses_async_edge_and_bearer_verifiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from dlightrag.adapters.http.browser import auth as browser_auth
+    from tests.support.callers import signed_in
+
+    expected = signed_in("alice")
+    edge_async = AsyncMock(return_value=expected)
+    bearer_async = AsyncMock(return_value=expected)
+    monkeypatch.setattr(browser_auth, "authenticate_edge_async", edge_async)
+    monkeypatch.setattr(browser_auth, "_authenticate_bearer_async", bearer_async)
+    monkeypatch.setattr(
+        browser_auth,
+        "authenticate_edge",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("sync edge called")),
+    )
+    monkeypatch.setattr(
+        browser_auth,
+        "_authenticate_bearer",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("sync bearer called")),
+    )
+
+    edge_cfg = DlightragConfig(
+        access={
+            "auth_mode": "jwt",
+            "jwt_issuer": "https://issuer.example.com",
+            "jwt_audience": "aud-123",
+            "web_identity": {
+                "edge": "cloudflare",
+                "issuer": "https://example.cloudflareaccess.com",
+                "audience": "aud-123",
+            },
+        }
+    )
+    edge_socket = FakeSocket(SimpleNamespace())
+    principal = await browser_auth.authenticate_web_socket_async(edge_socket, edge_cfg)
+    assert principal == expected
+    edge_async.assert_awaited_once()
+
+    # Bearer mode also runs through _authenticate_bearer_async (never blocking the loop).
+    bearer_cfg = DlightragConfig(
+        access={
+            "auth_mode": "jwt",
+            "jwt_issuer": "https://issuer.example.com",
+            "jwt_audience": "aud-123",
+        }
+    )
+    bearer_socket = FakeSocket(
+        SimpleNamespace(), cookie=browser_auth._encode_cookie_token("tok-123")
+    )
+    bearer_principal = await browser_auth.authenticate_web_socket_async(bearer_socket, bearer_cfg)
+    assert bearer_principal == expected
+    bearer_async.assert_awaited_once()
+
+
+async def test_live_input_preserves_spacebar_and_text_whitespace_while_stripping_url(
+    route_client: tuple[AsyncClient, Any],
+) -> None:
+    """Spacebar (' ') and leading/trailing spaces or newlines in text are never stripped; only url is."""
+    client, application = route_client
+    session = FakeSession()
+    await session.take_control()
+    application.live_browser.open.return_value = session
+
+    # Spacebar key press
+    r_space = await client.post(
+        f"/web/api/runs/{RUN}/browser/live/input",
+        json={"type": "key", "action": "press", "key": " ", "sequence": 1},
+        headers={"X-Live-Seat": SEAT_TOKEN, "Idempotency-Key": "k-space"},
+    )
+    assert r_space.status_code == 204
+    # Typed / pasted / IME text with leading & trailing spaces and newline
+    r_text = await client.post(
+        f"/web/api/runs/{RUN}/browser/live/input",
+        json={"type": "key", "action": "type", "text": "  hello world \n", "sequence": 2},
+        headers={"X-Live-Seat": SEAT_TOKEN, "Idempotency-Key": "k-text"},
+    )
+    assert r_text.status_code == 204
+    # Navigate URL still trims surrounding whitespace
+    r_nav = await client.post(
+        f"/web/api/runs/{RUN}/browser/live/input",
+        json={
+            "type": "navigate",
+            "action": "go",
+            "url": "  https://example.com/path  ",
+            "sequence": 3,
+        },
+        headers={"X-Live-Seat": SEAT_TOKEN, "Idempotency-Key": "k-nav"},
+    )
+    assert r_nav.status_code == 204
+
+    assert [event.key for event, _, _ in session.sent[:1]] == [" "]
+    assert [event.text for event, _, _ in session.sent[1:2]] == ["  hello world \n"]
+    assert [event.url for event, _, _ in session.sent[2:3]] == ["https://example.com/path"]

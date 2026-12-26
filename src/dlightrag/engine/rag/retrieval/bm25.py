@@ -1,7 +1,9 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Language-aware BM25 profile routing and result fusion."""
 
+import asyncio
 import logging
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -13,6 +15,7 @@ from dlightrag.engine.rag.retrieval.fusion import (
     rrf_fuse,
 )
 from dlightrag.engine.rag.retrieval.language import (
+    BM25_FALLBACK_LANGUAGE,
     BM25LanguageClassifier,
     normalize_language_code,
 )
@@ -25,6 +28,9 @@ from dlightrag.engine.rag.retrieval.ports import BM25ProfileSearch
 logger = logging.getLogger(__name__)
 _PROFILE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LANGUAGE_CODE_RE = re.compile(r"[a-z]{2,8}")
+_CJK_SPAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+_LATIN_SPAN_RE = re.compile(r"[A-Za-z]{2,}")
+_MAX_PROFILES_PER_QUERY = 6
 
 
 @dataclass(frozen=True)
@@ -88,8 +94,28 @@ def profile_languages(profiles: Iterable[BM25Profile]) -> tuple[str, ...]:
     )
 
 
+def _positive_bm25_rows(rows: list[ContextRow]) -> list[ContextRow]:
+    """Drop non-positive, NULL, or non-finite score rows so misses never pollute RRF."""
+    kept: list[ContextRow] = []
+    for row in rows:
+        if "score" not in row:
+            kept.append(row)
+            continue
+        score = row.get("score")
+        if (
+            score is None
+            or isinstance(score, bool)
+            or not isinstance(score, int | float)
+            or not math.isfinite(float(score))
+            or float(score) <= 0.0
+        ):
+            continue
+        kept.append(row)
+    return kept
+
+
 class ProfiledBM25Search:
-    """Select configured language profiles and fuse their adapter results."""
+    """Select multilingual language profiles and fuse per-index rankings via RRF."""
 
     def __init__(
         self,
@@ -98,14 +124,33 @@ class ProfiledBM25Search:
         workspace: str,
         profiles: tuple[BM25Profile, ...],
         top_k: int = 40,
+        max_profiles: int = _MAX_PROFILES_PER_QUERY,
     ) -> None:
         if not any(profile.fallback for profile in profiles):
             raise ValueError("At least one BM25 profile must be marked fallback")
+        if max_profiles < 1:
+            raise ValueError("max_profiles must be positive")
         self._searcher = searcher
         self._workspace = workspace
         self._profiles = profiles
         self._top_k = top_k
+        self._max_profiles = max_profiles
         self._language_classifier = BM25LanguageClassifier(profile_languages(profiles))
+
+    async def _discover_active_languages(self) -> tuple[str, ...]:
+        finder = getattr(self._searcher, "active_languages", None)
+        if finder is None:
+            return ()
+        try:
+            languages = await finder()
+        except Exception:
+            logger.debug(
+                "Workspace BM25 active-language discovery failed for %s",
+                self._workspace,
+                exc_info=True,
+            )
+            return ()
+        return tuple(code for raw in languages if (code := normalize_language_code(str(raw))))
 
     async def search(
         self,
@@ -124,18 +169,59 @@ class ProfiledBM25Search:
             )
             return []
         limit = self._top_k if top_k is None else top_k
-        profiles = self._profiles_for_query(query)
-        rankings = [
-            await self._searcher.search_profile(
-                query,
-                profile_name=profile.name,
-                language=profile.language_bucket,
-                scope=scope,
-                limit=int(limit),
+        active_languages = await self._discover_active_languages()
+        profiles = self._profiles_for_query(query, active_languages=active_languages)
+        raw_rankings = await asyncio.gather(
+            *(
+                self._searcher.search_profile(
+                    query,
+                    profile_name=profile.name,
+                    language=profile.language_bucket,
+                    scope=scope,
+                    limit=int(limit),
+                )
+                for profile in profiles
             )
-            for profile in profiles
-        ]
-        result = rankings[0] if len(rankings) == 1 else rrf_fuse(rankings)[: int(limit)]
+        )
+        language_rankings: list[list[ContextRow]] = []
+        fallback_rankings: list[list[ContextRow]] = []
+        seen_by_language_indexes: set[str] = set()
+        for profile, raw_ranking in zip(profiles, raw_rankings, strict=True):
+            filtered = _positive_bm25_rows(raw_ranking)
+            if not filtered:
+                continue
+            if profile.fallback:
+                fallback_rankings.append(filtered)
+            else:
+                language_rankings.append(filtered)
+                for row in filtered:
+                    cid = row.get("chunk_id")
+                    if cid:
+                        seen_by_language_indexes.add(str(cid))
+
+        # Deduplicate chunks already returned by language-specific indexes out of the global
+        # ``simple`` fallback leg so ``simple`` contributes only chunks missed by language-specific
+        # analyzers and never double-votes Latin/English chunks over CJK in bilingual RRF.
+        rankings: list[list[ContextRow]] = list(language_rankings)
+        for fallback_ranking in fallback_rankings:
+            deduped = (
+                [
+                    row
+                    for row in fallback_ranking
+                    if not row.get("chunk_id")
+                    or str(row["chunk_id"]) not in seen_by_language_indexes
+                ]
+                if seen_by_language_indexes
+                else fallback_ranking
+            )
+            if deduped:
+                rankings.append(deduped)
+        if not rankings:
+            result: list[ContextRow] = []
+        elif len(rankings) == 1:
+            result = rankings[0][: int(limit)]
+        else:
+            result = rrf_fuse(rankings)[: int(limit)]
         stats = current_filter_stats()
         if stats is not None:
             stats.bm25_strategy = True
@@ -156,19 +242,59 @@ class ProfiledBM25Search:
         )
         return result
 
-    def _profiles_for_query(self, query: str) -> tuple[BM25Profile, ...]:
+    def _detect_query_languages(self, query: str) -> tuple[str, ...]:
+        """Detect primary query language plus secondary scripts in bilingual queries."""
+        detected: list[str] = []
+        primary = self._language_classifier.detect(query)
+        if primary != BM25_FALLBACK_LANGUAGE:
+            detected.append(primary)
+        cjk_spans = _CJK_SPAN_RE.findall(query)
+        latin_spans = _LATIN_SPAN_RE.findall(query)
+        if cjk_spans and latin_spans:
+            for fragment in (" ".join(cjk_spans), " ".join(latin_spans)):
+                secondary = self._language_classifier.detect(fragment)
+                if secondary != BM25_FALLBACK_LANGUAGE and secondary not in detected:
+                    detected.append(secondary)
+        return tuple(detected)
+
+    def _profiles_for_query(
+        self,
+        query: str,
+        *,
+        active_languages: Iterable[str] = (),
+    ) -> tuple[BM25Profile, ...]:
+        """Select detected language(s), simple fallback, and active workspace buckets.
+
+        Mirrors Profile Memory's multilingual pattern so a query in one language
+        still matches chunks in the workspace's other language buckets as well as
+        numeric tables, tickers, code blocks, and identifiers in ``simple``.
+        """
         language_profiles = tuple(
             profile for profile in self._profiles if not profile.fallback and profile.languages
         )
+        fallback_profiles = tuple(profile for profile in self._profiles if profile.fallback)
         selected: list[BM25Profile] = []
+
         if language_profiles:
-            language = self._language_classifier.detect(query)
-            selected.extend(
-                profile for profile in language_profiles if language in profile.languages
-            )
-        if not selected:
-            selected.extend(profile for profile in self._profiles if profile.fallback)
-        return tuple(dict.fromkeys(selected))
+            for language in self._detect_query_languages(query):
+                selected.extend(
+                    profile for profile in language_profiles if language in profile.languages
+                )
+
+        # Always include the fallback (`simple`) index so exact identifiers,
+        # tickers, numeric tables, and `simple`-labeled chunks are never dropped.
+        selected.extend(fallback_profiles)
+
+        if language_profiles and active_languages:
+            active_set = {
+                code for raw in active_languages if (code := normalize_language_code(str(raw)))
+            }
+            for profile in language_profiles:
+                if any(language in active_set for language in profile.languages):
+                    selected.append(profile)
+
+        deduped = tuple(dict.fromkeys(selected))
+        return deduped[: self._max_profiles]
 
 
 __all__ = [

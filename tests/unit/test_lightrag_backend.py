@@ -30,32 +30,231 @@ def _stores(
     return stores
 
 
-async def test_backend_always_queries_lightrag_mix() -> None:
+async def test_backend_queries_lightrag_hybrid_and_naive_in_parallel() -> None:
     lightrag = MagicMock()
-    lightrag.aquery_data = AsyncMock(
-        return_value={
-            "data": {
-                "chunks": [{"id": "txt1", "content": "alpha", "file_path": "/docs/a.pdf"}],
-                "entities": [{"entity_name": "Alpha"}],
-                "relationships": [],
-                "references": [{"reference_id": "3", "file_path": "/docs/a.pdf"}],
+
+    async def aquery_data(query: str, *, param: Any) -> dict[str, Any]:
+        assert query == "question"
+        if param.mode == "hybrid":
+            return {
+                "status": "success",
+                "data": {
+                    "chunks": [{"id": "kg1", "content": "kg alpha", "file_path": "/docs/a.pdf"}],
+                    "entities": [{"entity_name": "Alpha"}],
+                    "relationships": [{"src_id": "Alpha", "tgt_id": "Beta"}],
+                    "references": [{"reference_id": "3", "file_path": "/docs/a.pdf"}],
+                },
             }
+        assert param.mode == "naive"
+        return {
+            "status": "success",
+            "data": {
+                "chunks": [
+                    {
+                        "id": "vec1",
+                        "content": "vec beta",
+                        "file_path": "/docs/b.pdf",
+                        "reference_id": "1",
+                    }
+                ],
+                "entities": [],
+                "relationships": [],
+                "references": [{"reference_id": "1", "file_path": "/docs/b.pdf"}],
+            },
         }
-    )
+
+    lightrag.aquery_data = AsyncMock(side_effect=aquery_data)
     stores = _stores(raw_chunks=[None])
 
     backend = LightRAGMixBackend(lightrag=lightrag, stores=stores)
-    result = await backend.aretrieve("question", mode="mix", top_k=5)
+    legs = await backend.aretrieve_legs(
+        "question",
+        mode="mix",
+        top_k=5,
+        hl_keywords=("revenue growth",),
+        ll_keywords=("Alpha",),
+    )
 
-    param = lightrag.aquery_data.await_args.kwargs["param"]
-    assert param.mode == "mix"
-    assert param.only_need_context is False
-    assert param.include_references is False
-    assert result.contexts["entities"] == [{"entity_name": "Alpha"}]
-    assert result.contexts["chunks"][0]["chunk_id"] == "txt1"
-    assert result.contexts["chunks"][0]["reference_id"] == "3"
-    assert result.contexts["chunks"][0].get("page_number") is None
+    assert lightrag.aquery_data.await_count == 2
+    params_by_mode = {
+        call.kwargs["param"].mode: call.kwargs["param"]
+        for call in lightrag.aquery_data.await_args_list
+    }
+    assert set(params_by_mode) == {"hybrid", "naive"}
+    assert params_by_mode["hybrid"].hl_keywords == ["revenue growth"]
+    assert params_by_mode["hybrid"].ll_keywords == ["Alpha"]
+    assert params_by_mode["hybrid"].only_need_context is False
+    assert params_by_mode["hybrid"].include_references is False
+    assert params_by_mode["naive"].hl_keywords == []
+    assert params_by_mode["naive"].ll_keywords == []
+    assert legs.result.contexts["entities"] == [{"entity_name": "Alpha"}]
+    assert legs.result.contexts["relationships"] == [{"src_id": "Alpha", "tgt_id": "Beta"}]
+    assert [c["chunk_id"] for c in legs.kg_chunks] == ["kg1"]
+    assert [c["chunk_id"] for c in legs.vector_chunks] == ["vec1"]
+    # KG reference_id seed is preserved and vector-only file gets a distinct non-colliding id.
+    assert legs.kg_chunks[0]["reference_id"] == "3"
+    assert legs.vector_chunks[0]["reference_id"] != "3"
+    assert legs.vector_chunks[0]["reference_id"]
+    assert legs.result.trace["lightrag_kg_chunk_count"] == 1
+    assert legs.result.trace["lightrag_vector_chunk_count"] == 1
     stores.get_text_chunks.assert_not_awaited()
+
+
+async def test_backend_survives_single_leg_failure_and_propagates_refusals() -> None:
+    from dlightrag.engine.ai.bindings import ConnectionRevokedError
+
+    lightrag = MagicMock()
+
+    async def partial_fail(_query: str, *, param: Any) -> dict[str, Any]:
+        if param.mode == "hybrid":
+            raise RuntimeError("kg timeout")
+        return {
+            "status": "success",
+            "data": {
+                "chunks": [{"id": "vec1", "content": "dense hit", "file_path": "/docs/a.pdf"}],
+                "references": [{"reference_id": "1", "file_path": "/docs/a.pdf"}],
+            },
+        }
+
+    lightrag.aquery_data = AsyncMock(side_effect=partial_fail)
+    backend = LightRAGMixBackend(lightrag=lightrag, stores=_stores())
+
+    legs = await backend.aretrieve_legs("question", top_k=5)
+
+    assert [c["chunk_id"] for c in legs.vector_chunks] == ["vec1"]
+    assert legs.kg_chunks == []
+    assert legs.result.trace["lightrag_kg_error_type"] == "RuntimeError"
+
+    async def revoked_fail(_query: str, *, param: Any) -> dict[str, Any]:
+        if param.mode == "hybrid":
+            raise ConnectionRevokedError("revoked")
+        return {"status": "success", "data": {"chunks": []}}
+
+    lightrag.aquery_data = AsyncMock(side_effect=revoked_fail)
+    with pytest.raises(ConnectionRevokedError):
+        await backend.aretrieve_legs("question", top_k=5)
+
+
+async def test_query_embedding_scope_deduplicates_parallel_hybrid_and_naive_embeddings() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from dlightrag.engine.ai.bindings import pinned_to
+    from dlightrag.engine.ai.settings import EmbeddingSettings
+    from dlightrag.engine.rag.lightrag.models import build_lightrag_embedding
+    from dlightrag.engine.rag.retrieval.filtering import query_embedding_scope
+
+    embedded_batches: list[list[str]] = []
+
+    async def embed_texts(texts: list[str], *, context: str = "document") -> list[list[float]]:
+        assert context == "query"
+        embedded_batches.append(list(texts))
+        await asyncio.sleep(0)
+        return [[float(len(text)), 1.0] for text in texts]
+
+    embedder = SimpleNamespace(
+        embed_texts=embed_texts,
+        supports_asymmetric=True,
+        fingerprint="fp-1",
+    )
+    fn = build_lightrag_embedding(
+        EmbeddingSettings(model="test-embed", dim=2, max_token_size=8192),
+        embedder,
+    )
+
+    with pinned_to("sha256:rev1"):
+        async with query_embedding_scope():
+            hybrid_vec, naive_vec = await asyncio.gather(
+                fn(["shared query", "ll kw", "hl kw"], context="query"),
+                fn(["shared query"], context="query"),
+            )
+
+    assert len(embedded_batches) == 1
+    assert embedded_batches[0] == ["shared query", "ll kw", "hl kw"]
+    assert hybrid_vec[0].tolist() == naive_vec[0].tolist()
+
+
+async def test_backend_mirrors_single_sided_keywords_to_avoid_empty_kg_side() -> None:
+    lightrag = MagicMock()
+    lightrag.aquery_data = AsyncMock(
+        return_value={
+            "status": "success",
+            "data": {"chunks": [], "entities": [], "relationships": []},
+        }
+    )
+    backend = LightRAGMixBackend(lightrag=lightrag, stores=_stores())
+
+    await backend.aretrieve_legs("question", hl_keywords=("supply chain risk",))
+    hybrid_param = next(
+        call.kwargs["param"]
+        for call in lightrag.aquery_data.await_args_list
+        if call.kwargs["param"].mode == "hybrid"
+    )
+    assert hybrid_param.hl_keywords == ["supply chain risk"]
+    assert hybrid_param.ll_keywords == ["supply chain risk"]
+
+    lightrag.aquery_data.reset_mock()
+    await backend.aretrieve_legs("question", ll_keywords=("NVDA",))
+    hybrid_param = next(
+        call.kwargs["param"]
+        for call in lightrag.aquery_data.await_args_list
+        if call.kwargs["param"].mode == "hybrid"
+    )
+    assert hybrid_param.hl_keywords == ["NVDA"]
+    assert hybrid_param.ll_keywords == ["NVDA"]
+
+
+async def test_query_embedding_scope_isolates_sibling_when_leader_cancels() -> None:
+    import asyncio
+
+    from dlightrag.engine.rag.retrieval.filtering import (
+        deduplicated_query_embeddings,
+        query_embedding_scope,
+    )
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled_batch = False
+    call_count = 0
+
+    async def embed_batch(texts: list[str]) -> list[list[float]]:
+        nonlocal call_count, cancelled_batch
+        call_count += 1
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled_batch = True
+            raise
+        return [[float(len(t)), 1.0] for t in texts]
+
+    async with query_embedding_scope():
+        leader = asyncio.create_task(deduplicated_query_embeddings("ns", ["hello"], embed_batch))
+        await started.wait()
+        sibling = asyncio.create_task(deduplicated_query_embeddings("ns", ["hello"], embed_batch))
+        await asyncio.sleep(0)
+
+        # Cancelling the leader must NOT abort or poison the uncancelled sibling.
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+        assert cancelled_batch is False
+        release.set()
+        assert await sibling == [[5.0, 1.0]]
+        assert call_count == 1
+
+    # When ALL waiters cancel, the background task is cancelled and evicted from cache.
+    started.clear()
+    release.clear()
+    cancelled_batch = False
+    async with query_embedding_scope():
+        only = asyncio.create_task(deduplicated_query_embeddings("ns", ["world"], embed_batch))
+        await started.wait()
+        only.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await only
+        await asyncio.sleep(0)
+        assert cancelled_batch is True
 
 
 async def test_backend_forwards_chunk_top_k_to_lightrag_query_param() -> None:

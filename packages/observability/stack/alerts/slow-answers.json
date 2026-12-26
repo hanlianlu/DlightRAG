@@ -1,15 +1,15 @@
 {
-  "name": "DlightRAG · p95 of a run-answer span is at least five minutes",
-  "displayName": "DlightRAG · slow answers",
+  "name": "DlightRAG · p95 of a model generation step is at least three minutes",
+  "displayName": "DlightRAG · slow model steps",
   "source": "inline",
   "interval": "5m",
-  "threshold": 300000000000,
+  "threshold": 180000000000,
   "thresholdType": "above",
   "channel": {
     "type": "webhook",
     "webhookId": "${HYPERDX_WEBHOOK_ID}"
   },
-  "message": "p95 of run-answer duration crossed five minutes; this window's p95 is {{value}} nanoseconds, against a threshold of 300000000000 (five minutes, the unit Duration is stored in). a slow answer is usually one provider call or one tool loop, so open the slowest run in the traces table first.",
+  "message": "p95 duration of model generation steps (generate-agent-turn, generate-completion, compact-session) crossed three minutes; this window's p95 is {{value}} nanoseconds against a threshold of 180000000000 (three minutes). deep-research run-answer spans legitimately run longer across many turns, whereas a three-minute single model step indicates provider degradation or a stalled completion — inspect the slowest generation spans and gen_ai.provider.name in traces.",
   "tags": [
     "dlightrag",
     "answer-runs"
@@ -19,11 +19,11 @@
     "displayType": "number",
     "connectionId": "${HYPERDX_CONNECTION_ID}",
     "sourceId": "${HYPERDX_SOURCE_TRACES}",
-    "name": "p95 run-answer duration",
+    "name": "p95 model step duration",
     "numberFormat": {
       "output": "duration",
       "factor": 1e-09
     },
-    "sqlTemplate": "SELECT quantile(0.95)(Duration) AS p95_duration_ns\nFROM otel_traces\nWHERE startsWith(ServiceName, 'dlightrag')\n  AND SpanName = 'run-answer'\n  AND $__timeFilter_ms(Timestamp)"
+    "sqlTemplate": "SELECT quantile(0.95)(Duration) AS p95_duration_ns\nFROM otel_traces\nWHERE startsWith(ServiceName, 'dlightrag')\n  AND SpanName IN ('generate-agent-turn', 'generate-completion', 'compact-session')\n  AND $__timeFilter_ms(Timestamp)"
   }
 }

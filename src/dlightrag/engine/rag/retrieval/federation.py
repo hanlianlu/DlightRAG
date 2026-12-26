@@ -2,6 +2,7 @@
 """Federated retrieval across multiple workspaces."""
 
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -9,6 +10,7 @@ from typing import Any, Protocol
 
 from dlightrag.engine.ai.concurrency import bounded_gather
 from dlightrag.engine.ai.telemetry import safe_log_text
+from dlightrag.engine.rag.retrieval.filtering import query_embedding_scope
 from dlightrag.engine.rag.retrieval.rerank_fallback import rerank_with_fallback
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
@@ -96,52 +98,113 @@ def _chunk_count_by_workspace(chunks: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+def _chunk_merge_score_with_domain(
+    chunk: Mapping[str, Any],
+) -> tuple[str | None, float | None]:
+    """Return ``(domain, score)`` for a higher-is-better merge score if present.
+
+    Prefers ``rerank_score`` over fused RRF ``score``. Ignores ``relevance_score``
+    because vector/visual legs may populate it with cosine distance (lower-is-better).
+    """
+    for key in ("rerank_score", "score"):
+        raw = chunk.get(key)
+        if isinstance(raw, int | float) and not isinstance(raw, bool):
+            value = float(raw)
+            if math.isfinite(value):
+                return key, value
+    return None, None
+
+
+@dataclass(frozen=True, slots=True)
+class _RankedCandidate:
+    ws_index: int
+    rank_index: int
+    chunk: dict[str, Any]
+    score: float | None
+    score_domain: str | None = None
+
+    @property
+    def sort_key(self) -> tuple[int, float, int, int]:
+        if self.score is not None:
+            return (0, -self.score, self.rank_index, self.ws_index)
+        return (1, 0.0, self.rank_index, self.ws_index)
+
+
 def merge_results(
     results: list[RetrievalResult],
     workspaces: list[str],
     *,
     policy: FederationMergePolicy,
 ) -> RetrievalResult:
-    """Merge multiple RetrievalResults via round-robin interleaving.
+    """Merge multiple RetrievalResults by relevance/RRF score with fairness floor.
 
-    Each chunk/entity/relation is tagged with ``_workspace`` to identify
-    its source. Results are interleaved: ws_a[0], ws_b[0], ws_a[1], ws_b[1]...
-    then truncated per the merge policy's resolved cap.
+    Each chunk/entity/relation is tagged with ``_workspace`` to identify its
+    source. Raw scores are compared across workspaces only when all non-empty
+    workspaces share one comparable score domain (all ``rerank_score`` or all
+    RRF ``score``); otherwise candidates interleave fairly by rank
+    ``(rank_index, ws_index)`` so incompatible score scales never crowd out a
+    workspace.
     """
-    per_ws_chunks: list[list[dict[str, Any]]] = []
-    for result, ws in zip(results, workspaces, strict=True):
+    per_ws_candidates: list[list[_RankedCandidate]] = []
+    for ws_index, (result, ws) in enumerate(zip(results, workspaces, strict=True)):
         chunks = result.contexts.get("chunks", [])
-        tagged = []
+        # Chunk IDs are content-derived and can repeat across workspace namespaces;
+        # deduplicate within each workspace before reserving fairness floors.
+        seen_in_ws: set[str] = set()
+        candidates: list[_RankedCandidate] = []
         for chunk in chunks:
             c = dict(chunk)
             c["_workspace"] = ws
-            tagged.append(c)
-        per_ws_chunks.append(tagged)
+            cid = str(c.get("chunk_id") or "")
+            if cid:
+                if cid in seen_in_ws:
+                    continue
+                seen_in_ws.add(cid)
+            domain, score = _chunk_merge_score_with_domain(c)
+            candidates.append(
+                _RankedCandidate(
+                    ws_index=ws_index,
+                    rank_index=len(candidates),
+                    chunk=c,
+                    score=score,
+                    score_domain=domain,
+                )
+            )
+        per_ws_candidates.append(candidates)
 
-    merged_chunks: list[dict[str, Any]] = []
-    max_len = max((len(cs) for cs in per_ws_chunks), default=0)
-    for i in range(max_len):
-        for ws_chunks in per_ws_chunks:
-            if i < len(ws_chunks):
-                merged_chunks.append(ws_chunks[i])
+    score_domains = {
+        candidate.score_domain for ws_candidates in per_ws_candidates for candidate in ws_candidates
+    }
+    if len(score_domains) != 1 or None in score_domains:
+        per_ws_candidates = [
+            [replace(candidate, score=None) for candidate in ws_candidates]
+            for ws_candidates in per_ws_candidates
+        ]
 
-    # Chunk IDs are content-derived and can repeat across workspace namespaces.
-    seen: set[tuple[str, str]] = set()
-    deduped: list[dict[str, Any]] = []
-    for c in merged_chunks:
-        cid = str(c.get("chunk_id") or "")
-        identity = (str(c.get("_workspace") or ""), cid)
-        if cid and identity in seen:
-            continue
-        if cid:
-            seen.add(identity)
-        deduped.append(c)
-    merged_chunks = deduped
-
-    n_non_empty = sum(1 for ws_chunks in per_ws_chunks if ws_chunks)
+    n_non_empty = sum(1 for ws_candidates in per_ws_candidates if ws_candidates)
     cap = _resolve_cap(n_non_empty, policy)
-    if cap is not None:
-        merged_chunks = merged_chunks[:cap]
+
+    if cap is None:
+        selected = [c for ws_candidates in per_ws_candidates for c in ws_candidates]
+        selected.sort(key=lambda item: item.sort_key)
+    elif policy.min_chunks_per_workspace > 0:
+        floor = policy.min_chunks_per_workspace
+        reserved: list[_RankedCandidate] = []
+        overflow: list[_RankedCandidate] = []
+        for ws_candidates in per_ws_candidates:
+            reserved.extend(ws_candidates[:floor])
+            overflow.extend(ws_candidates[floor:])
+        remaining = max(0, cap - len(reserved))
+        overflow.sort(key=lambda item: item.sort_key)
+        selected = reserved + overflow[:remaining]
+        selected.sort(key=lambda item: item.sort_key)
+        selected = selected[:cap]
+    else:
+        all_candidates = [c for ws_candidates in per_ws_candidates for c in ws_candidates]
+        all_candidates.sort(key=lambda item: item.sort_key)
+        selected = all_candidates[:cap]
+
+    merged_chunks = [item.chunk for item in selected]
 
     # Re-canonicalize reference_id under the federation namespace so
     # citations like [3-2] map to one chunk across the merged answer.
@@ -267,9 +330,15 @@ async def federated_retrieve(
             else:
                 prepared_by_domain[domain] = prepared
 
+    defer_per_workspace_rerank = reranker is not None and bool(policy.chunk_top_k)
+
     async def _query_workspace(workspace: str) -> RetrievalResult:
         service = services[workspace]
         call_kwargs = dict(kwargs)
+        if defer_per_workspace_rerank and "rerank" in call_kwargs:
+            # Global federated reranking replaces per-workspace rerank passes
+            # (1 global pass instead of N + 1 passes).
+            call_kwargs["rerank"] = None
         domain = getattr(service, "visual_embedding_domain", None)
         if isinstance(domain, VisualEmbeddingDomain) and domain in prepared_by_domain:
             # Passing None is intentional after a failed/empty attempt: the
@@ -291,11 +360,12 @@ async def federated_retrieve(
         return result
 
     query_workspaces = [workspace for workspace in workspaces if workspace in services]
-    raw_results = await bounded_gather(
-        [_query_workspace(workspace) for workspace in query_workspaces],
-        max_concurrent=max_concurrency,
-        task_name="federation",
-    )
+    async with query_embedding_scope():
+        raw_results = await bounded_gather(
+            [_query_workspace(workspace) for workspace in query_workspaces],
+            max_concurrent=max_concurrency,
+            task_name="federation",
+        )
     for workspace, result in zip(query_workspaces, raw_results, strict=True):
         if isinstance(result, Exception):
             failures_by_workspace[workspace] = result
@@ -334,20 +404,24 @@ async def federated_retrieve(
             policy=replace(policy, chunk_top_k=None),
         )
         pool = merged.contexts["chunks"]
-        n_non_empty = sum(1 for result in successful_results if result.contexts.get("chunks"))
-        cap = _resolve_cap(n_non_empty, policy)
-        capped = pool[:cap] if cap is not None else pool
         outcome = await rerank_with_fallback(
             query=query,
             chunks=pool,
             top_k=policy.chunk_top_k,
             rerank_func=reranker,
         )
-        merged.contexts["chunks"] = list(outcome.chunks) if outcome.reranked else list(capped)
-        merged.trace["federation_cap"] = policy.chunk_top_k if outcome.reranked else cap
-        merged.trace["per_workspace_chunk_count"] = _chunk_count_by_workspace(
-            merged.contexts["chunks"]
-        )
+        if outcome.reranked:
+            merged.contexts["chunks"] = list(outcome.chunks)
+            merged.trace["federation_cap"] = policy.chunk_top_k
+            merged.trace["merged_chunk_count"] = len(merged.contexts["chunks"])
+            merged.trace["per_workspace_chunk_count"] = _chunk_count_by_workspace(
+                merged.contexts["chunks"]
+            )
+        else:
+            # Reranker fallback re-applies the full merge policy so
+            # min_chunks_per_workspace fairness floors are preserved.
+            merged = merge_results(successful_results, successful_workspaces, policy=policy)
+            merged.trace["merged_chunk_count"] = len(merged.contexts["chunks"])
         merged.trace["federated_rerank"] = {
             "pool_chunk_count": len(pool),
             "reranked": outcome.reranked,

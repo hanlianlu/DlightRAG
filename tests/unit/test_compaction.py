@@ -2,6 +2,7 @@
 """Automatic checkpoint compaction parsing and projection contracts."""
 
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
@@ -18,6 +19,7 @@ from dlightrag.engine.agent.run.continuation_handles import (
 from dlightrag.engine.agent.session.effects import ToolResultEntry
 from dlightrag.engine.agent.session.entries import (
     AssistantMessageEntry,
+    SessionEntry,
     ToolResultMessageEntry,
     UserMessageEntry,
 )
@@ -862,3 +864,352 @@ async def test_tier1_micro_compaction_respects_custom_non_compactable_tool_decla
     assert outcome.micro is True
     assert custom_res.entry_id not in projection.elided_entry_ids
     assert set(projection.elided_entry_ids) == {old1_res.entry_id, old2_res.entry_id}
+
+
+@pytest.mark.asyncio
+async def test_tier1_micro_compaction_requires_ten_percent_post_elision_headroom() -> None:
+    """When eliding old tool results only barely dips under trigger without 10% headroom,
+    Tier-1 declines so Tier-2 summarizes once instead of busting cache turn after turn."""
+    store = MemoryAgentSessionRepository[None]()
+    session_id = SessionId.new()
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    root = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=None,
+        content="Start",
+    )
+    asst1 = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=root.entry_id,
+        content="",
+        tool_calls=(ToolCall(id="c1", name="read", arguments={}),),
+        stop_reason="tool_use",
+    )
+    # ~1,200 tokens (< 10% headroom of ~11,000 trigger once subtracted from trigger + 500)
+    res1 = ToolResultMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=asst1.entry_id,
+        result=ToolResultEntry.text(
+            tool_name="read", call_id="c1", outcome="succeeded", text="WORD " * 600
+        ),
+        intent_id=IntentId.new(),
+        source_index=0,
+        contract_version=1,
+        input_schema_digest="a" * 64,
+        replay_policy="replayable",
+        attempt_id=AttemptId.new(),
+        effective_input_digest="b" * 64,
+    )
+    asst2 = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=res1.entry_id,
+        content="",
+        tool_calls=(ToolCall(id="c2", name="read", arguments={}),),
+        stop_reason="tool_use",
+    )
+    res2 = ToolResultMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=asst2.entry_id,
+        result=ToolResultEntry.text(
+            tool_name="read", call_id="c2", outcome="succeeded", text="TAIL " * 60
+        ),
+        intent_id=IntentId.new(),
+        source_index=0,
+        contract_version=1,
+        input_schema_digest="a" * 64,
+        replay_policy="replayable",
+        attempt_id=AttemptId.new(),
+        effective_input_digest="b" * 64,
+    )
+    head = LaneHead(LaneId.main(), res2.entry_id)
+    state = LaneState(LaneId.main())
+    committed = await store.transact(
+        session_id=session_id,
+        fencing_epoch=1,
+        transaction=SessionTransaction.from_parts(
+            entries=[root, asst1, res1, asst2, res2],
+            register_writes=[SetRegister(head), SetRegister(state)],
+            expectations=[
+                RegisterExpectation(head.ref, None),
+                RegisterExpectation(state.ref, None),
+            ],
+        ),
+    )
+    assert isinstance(committed, TransactionCommit)
+
+    summarized = False
+
+    async def stream_model(**_kwargs):
+        nonlocal summarized
+        summarized = True
+        yield "## Goal\nSummary after declining thin micro-compaction."
+
+    profile = ModelProfile(context_window_tokens=16_000)
+    policy = ContextPolicy(
+        requested_output_reserve_tokens=1_000,
+        dynamic_context_reserve_tokens=1_000,
+        retained_tail_tokens=600,
+    )
+    coordinator = CompactionCoordinator(
+        model_profile=profile,
+        context_policy=policy,
+        stream_model=stream_model,
+    )
+    trigger = policy.compaction_trigger(profile)
+    projection, outcome = await coordinator.prepare(
+        await store.load(session_id),
+        tail_target_tokens=600,
+        accounted_before=trigger + 500,
+        trace={},
+    )
+    assert outcome.micro is False
+    assert summarized is True
+    assert projection.summary is not None
+
+
+def test_fit_summary_slice_scales_linearly_in_o_s(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_fit_summary_slice accumulates unit token costs once each (O(S)), never re-folding from 0."""
+    from dlightrag.engine.agent.run import compaction as compaction_mod
+
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    session_id = SessionId.new()
+    entries: list[SessionEntry] = []
+    parent_id: EntryId | None = None
+    for i in range(40):
+        entry = UserMessageEntry(
+            entry_id=EntryId.new(),
+            session_id=session_id,
+            timestamp=now,
+            parent_entry_id=parent_id,
+            content=f"Turn {i} content " * 10,
+            sequence=i + 1,
+        )
+        entries.append(entry)
+        parent_id = entry.entry_id
+
+    total_messages_estimated = 0
+    real_estimator = compaction_mod.estimate_messages_tokens
+
+    def counting_estimator(messages: list[dict[str, Any]]) -> int:
+        nonlocal total_messages_estimated
+        total_messages_estimated += len(messages)
+        return real_estimator(messages)
+
+    monkeypatch.setattr(compaction_mod, "estimate_messages_tokens", counting_estimator)
+
+    async def stream_model(**_kwargs):
+        yield "## Goal\nUnused."
+
+    coordinator = CompactionCoordinator(
+        model_profile=ModelProfile(context_window_tokens=200_000),
+        context_policy=ContextPolicy(),
+        stream_model=stream_model,
+    )
+    selected = coordinator._fit_summary_slice(  # noqa: SLF001
+        entries,
+        previous_summary=None,
+    )
+    assert selected is not None
+    assert len(selected) == 40
+    # O(S): each of the 40 entries was estimated once, never quadratically (40*41/2 = 820).
+    assert total_messages_estimated <= 45
+
+
+def test_fit_summary_slice_computes_superseded_questions_once() -> None:
+    """Superseded unanswered user questions are excluded from _fit_summary_slice token totals."""
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    session_id = SessionId.new()
+    # Two huge unanswered user turns followed by a compact answered turn.
+    # Under superseded_questions(target), u1 is superseded (u2 precedes last_question u3 and stays).
+    u1 = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=None,
+        content="SUPERSEDED " * 4_000,
+        sequence=1,
+    )
+    u2 = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=u1.entry_id,
+        content="Short second question",
+        sequence=2,
+    )
+    u3 = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=u2.entry_id,
+        content="Short third question",
+        sequence=3,
+    )
+    a3 = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=u3.entry_id,
+        content="Short answer",
+        stop_reason="stop",
+        sequence=4,
+    )
+
+    async def stream_model(**_kwargs):
+        yield "## Goal\nUnused."
+
+    # Tight budget (~4,000 tokens): would reject u1 (~8,000+ tokens) if u1 weren't recognized as
+    # superseded across the whole target!
+    coordinator = CompactionCoordinator(
+        model_profile=ModelProfile(context_window_tokens=10_000),
+        context_policy=ContextPolicy(
+            requested_output_reserve_tokens=1_000,
+            dynamic_context_reserve_tokens=1_000,
+        ),
+        stream_model=stream_model,
+    )
+    selected = coordinator._fit_summary_slice(  # noqa: SLF001
+        [u1, u2, u3, a3],
+        previous_summary=None,
+    )
+    assert selected is not None
+    assert [entry.sequence for entry in selected] == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_tier1_micro_compaction_caps_headroom_at_16k_and_records_trace_on_event_loop() -> (
+    None
+):
+    """On a 1M-context model, Tier-1 headroom caps at 16,384 (not 10% = 90k) and trace updates on loop."""
+    import threading
+
+    store = MemoryAgentSessionRepository[None]()
+    session_id = SessionId.new()
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    root = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=None,
+        content="Start",
+    )
+    prev = root.entry_id
+    entries: list[SessionEntry] = [root]
+    # Two large ~12k-token tool results (~24k total freed: > 16,384 capped headroom, << 90k uncapped!)
+    for idx in (1, 2):
+        asst = AssistantMessageEntry(
+            entry_id=EntryId.new(),
+            session_id=session_id,
+            timestamp=now,
+            parent_entry_id=prev,
+            content="",
+            tool_calls=(ToolCall(id=f"c{idx}", name="read", arguments={}),),
+            stop_reason="tool_use",
+        )
+        res = ToolResultMessageEntry(
+            entry_id=EntryId.new(),
+            session_id=session_id,
+            timestamp=now,
+            parent_entry_id=asst.entry_id,
+            result=ToolResultEntry.text(
+                tool_name="read", call_id=f"c{idx}", outcome="succeeded", text="TOKEN " * 8_000
+            ),
+            intent_id=IntentId.new(),
+            source_index=0,
+            contract_version=1,
+            input_schema_digest="a" * 64,
+            replay_policy="replayable",
+            attempt_id=AttemptId.new(),
+            effective_input_digest="b" * 64,
+        )
+        entries.extend([asst, res])
+        prev = res.entry_id
+    tail_asst = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=prev,
+        content="",
+        tool_calls=(ToolCall(id="ctail", name="read", arguments={}),),
+        stop_reason="tool_use",
+    )
+    tail_res = ToolResultMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=tail_asst.entry_id,
+        result=ToolResultEntry.text(
+            tool_name="read", call_id="ctail", outcome="succeeded", text="tail"
+        ),
+        intent_id=IntentId.new(),
+        source_index=0,
+        contract_version=1,
+        input_schema_digest="a" * 64,
+        replay_policy="replayable",
+        attempt_id=AttemptId.new(),
+        effective_input_digest="b" * 64,
+    )
+    entries.extend([tail_asst, tail_res])
+    head = LaneHead(LaneId.main(), tail_res.entry_id)
+    state = LaneState(LaneId.main())
+    assert isinstance(
+        await store.transact(
+            session_id=session_id,
+            fencing_epoch=1,
+            transaction=SessionTransaction.from_parts(
+                entries=entries,
+                register_writes=[SetRegister(head), SetRegister(state)],
+                expectations=[
+                    RegisterExpectation(head.ref, None),
+                    RegisterExpectation(state.ref, None),
+                ],
+            ),
+        ),
+        TransactionCommit,
+    )
+
+    main_thread = threading.current_thread().ident
+    mutating_threads: list[int | None] = []
+
+    class _ThreadCheckingList(list[Any]):
+        def append(self, item: Any) -> None:
+            mutating_threads.append(threading.current_thread().ident)
+            super().append(item)
+
+    trace: dict[str, Any] = {"compactions": _ThreadCheckingList()}
+
+    async def stream_model(**_kwargs):
+        raise AssertionError("Tier-1 should succeed under capped 16,384 headroom")
+        yield ""
+
+    profile = ModelProfile(context_window_tokens=1_000_000)
+    policy = ContextPolicy(
+        requested_output_reserve_tokens=8_000,
+        dynamic_context_reserve_tokens=8_000,
+        retained_tail_tokens=600,
+    )
+    coordinator = CompactionCoordinator(
+        model_profile=profile,
+        context_policy=policy,
+        stream_model=stream_model,
+    )
+    trigger = policy.compaction_trigger(profile)
+    projection, outcome = await coordinator.prepare(
+        await store.load(session_id),
+        tail_target_tokens=600,
+        accounted_before=trigger + 500,
+        trace=trace,
+    )
+    assert outcome.micro is True
+    assert len(projection.elided_entry_ids) == 2
+    assert mutating_threads == [main_thread]

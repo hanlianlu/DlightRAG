@@ -11,9 +11,10 @@ Metadata filtering is a hard adapter-level in-filter constraint, not a
 post-filter hint.
 """
 
+import asyncio
 import contextvars
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -46,9 +47,150 @@ _active_stats: contextvars.ContextVar[MetadataFilterStats | None] = contextvars.
 )
 
 
+@dataclass(slots=True)
+class _QueryEmbeddingFlight:
+    """One shielded background embedding batch shared by zero or more waiters."""
+
+    keys: tuple[tuple[Any, str], ...]
+    owned: dict[tuple[Any, str], asyncio.Future[list[float]]]
+    task: asyncio.Task[None] | None = None
+    waiters: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _QueryEmbeddingEntry:
+    future: asyncio.Future[list[float]]
+    flight: _QueryEmbeddingFlight
+
+
+_active_query_embeddings: contextvars.ContextVar[
+    dict[tuple[Any, str], _QueryEmbeddingEntry] | None
+] = contextvars.ContextVar("_active_query_embeddings", default=None)
+
+
 def current_filter_stats() -> MetadataFilterStats | None:
     """Stats sink for the active scope, or None outside a retrieval request."""
     return _active_stats.get()
+
+
+def _consume_flight_task(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+@asynccontextmanager
+async def query_embedding_scope() -> AsyncIterator[None]:
+    """Share identical query embeddings across concurrent retrieval legs in one request.
+
+    Parallel ``mode="hybrid"`` and ``mode="naive"`` LightRAG legs (and federated
+    workspaces sharing one embedding space) request the same query string; this
+    request-scoped singleflight cache lets them reuse one embedding API call
+    without touching LightRAG internals.
+    """
+    if _active_query_embeddings.get() is not None:
+        yield
+        return
+    cache: dict[tuple[Any, str], _QueryEmbeddingEntry] = {}
+    token = _active_query_embeddings.set(cache)
+    try:
+        yield
+    finally:
+        seen_tasks: set[asyncio.Task[None]] = set()
+        for entry in cache.values():
+            task = entry.flight.task
+            if task is not None and not task.done() and task not in seen_tasks:
+                seen_tasks.add(task)
+                task.cancel()
+        _active_query_embeddings.reset(token)
+
+
+async def deduplicated_query_embeddings(
+    namespace: Any,
+    texts: list[str],
+    embed_batch: Callable[[list[str]], Awaitable[list[list[float]]]],
+) -> list[list[float]]:
+    """Resolve ``texts`` through the active request-scoped query-embedding cache if present.
+
+    Each missing batch executes in a waiter-refcounted background task so cancelling one
+    caller never aborts or poisons uncancelled sibling legs/workspaces sharing the same
+    cached future. The background task is cancelled only when every active waiter cancels.
+    """
+    cache = _active_query_embeddings.get()
+    if cache is None or not texts:
+        return await embed_batch(texts)
+
+    loop = asyncio.get_running_loop()
+    keys = [(namespace, text) for text in texts]
+    missing_texts: list[str] = []
+    missing_keys: list[tuple[Any, str]] = []
+    owned: dict[tuple[Any, str], asyncio.Future[list[float]]] = {}
+    entries: list[_QueryEmbeddingEntry] = []
+    new_flight: _QueryEmbeddingFlight | None = None
+
+    for text, key in zip(texts, keys, strict=True):
+        existing = cache.get(key)
+        if existing is None:
+            if new_flight is None:
+                new_flight = _QueryEmbeddingFlight(keys=(), owned=owned)
+            future: asyncio.Future[list[float]] = loop.create_future()
+            entry = _QueryEmbeddingEntry(future=future, flight=new_flight)
+            cache[key] = entry
+            owned[key] = future
+            missing_texts.append(text)
+            missing_keys.append(key)
+            entries.append(entry)
+        else:
+            entries.append(existing)
+
+    if new_flight is not None:
+        new_flight.keys = tuple(missing_keys)
+
+        async def _run_flight(flight: _QueryEmbeddingFlight) -> None:
+            try:
+                computed = await embed_batch(missing_texts)
+                if len(computed) != len(missing_keys):
+                    raise RuntimeError(
+                        f"Expected {len(missing_keys)} query embeddings, got {len(computed)}"
+                    )
+            except BaseException as exc:
+                for key, fut in flight.owned.items():
+                    current = cache.get(key)
+                    if current is not None and current.future is fut:
+                        cache.pop(key, None)
+                    if not fut.done():
+                        fut.set_exception(exc)
+                        # Retrieve exception on the owner side so an unawaited sibling
+                        # never logs "Future exception was never retrieved".
+                        fut.exception()
+                return
+            for key, vector in zip(missing_keys, computed, strict=True):
+                fut = flight.owned[key]
+                if not fut.done():
+                    fut.set_result(list(vector))
+
+        task = asyncio.create_task(_run_flight(new_flight), name="query-embedding-singleflight")
+        task.add_done_callback(_consume_flight_task)
+        new_flight.task = task
+
+    awaited_flights: list[_QueryEmbeddingFlight] = []
+    seen_flight_ids: set[int] = set()
+    for entry in entries:
+        if not entry.future.done() and id(entry.flight) not in seen_flight_ids:
+            seen_flight_ids.add(id(entry.flight))
+            entry.flight.waiters += 1
+            awaited_flights.append(entry.flight)
+
+    try:
+        return [list(await asyncio.shield(entry.future)) for entry in entries]
+    finally:
+        for flight in awaited_flights:
+            flight.waiters -= 1
+            if flight.waiters == 0 and flight.task is not None and not flight.task.done():
+                for key, fut in flight.owned.items():
+                    current = cache.get(key)
+                    if current is not None and current.future is fut:
+                        cache.pop(key, None)
+                flight.task.cancel()
 
 
 @asynccontextmanager

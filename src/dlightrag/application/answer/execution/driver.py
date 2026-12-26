@@ -10,9 +10,11 @@ follow-ups, Child results and steers arrive, and reads the answer out and shows 
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -27,10 +29,10 @@ from dlightrag.application.answer.execution.assembly import OrchestratorRun
 from dlightrag.application.answer.execution.contracts import AnswerExecutionStore
 from dlightrag.application.answer.execution.input import AnswerRunInput
 from dlightrag.engine.agent.run.agent_browser.run import RunAgentBrowser
+from dlightrag.engine.agent.run.children.persistence import FencedChildStore
 from dlightrag.engine.agent.run.children.runner import (
     bound_child_dispatch_preparer,
     bound_child_runner,
-    check_child_write,
     durable_child_usage,
 )
 from dlightrag.engine.agent.run.effects import (
@@ -59,8 +61,13 @@ from dlightrag.engine.agent.run.execution.restore import (
 from dlightrag.engine.agent.run.lanes import lane_projection
 from dlightrag.engine.agent.run.orchestrator import PreparedRun
 from dlightrag.engine.agent.run.phases import GENERATING, WORKING
+from dlightrag.engine.agent.run.resources.lineage import LineageResourceLoader
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
-from dlightrag.engine.agent.session.operation import OperationCompleted
+from dlightrag.engine.agent.session.operation import (
+    HumanWaitKind,
+    OperationCompleted,
+    WaitingForHuman,
+)
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.repository import (
     AgentSessionRepository,
@@ -68,6 +75,7 @@ from dlightrag.engine.agent.session.repository import (
     validate_snapshot_refresh,
 )
 from dlightrag.engine.agent.session.runtime import (
+    AgentSessionEvent,
     AgentSessionRuntime,
     AgentSessionSnapshotSeed,
     FollowUpCommand,
@@ -79,12 +87,19 @@ from dlightrag.engine.ai.settings import ChatModelSelector
 from dlightrag.engine.ai.telemetry import Telemetry
 from dlightrag.engine.evidence.access import SourceAccess
 from dlightrag.engine.evidence.model import EvidenceItem
-from dlightrag.engine.runtime.coordinator import LeaseLostError, RunSession
+from dlightrag.engine.runtime.coordinator import (
+    LeaseLostError,
+    RunCancellationObserved,
+    RunSession,
+)
 from dlightrag.engine.runtime.errors import IncompatibleActiveRunError, RunExecutionError
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
 from dlightrag.engine.runtime.subscription import EventReader
 
 logger = logging.getLogger(__name__)
+#: Maximum DB/worker clock skew absorbed locally before settling a human-wait expiry
+#: instead of re-deferring on a next_attempt_at that PostgreSQL already considers due.
+_HUMAN_WAIT_CLOCK_SKEW_GRACE_SECONDS = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +119,8 @@ class RunContext:
     #: The Session as this Run reserved its boundary, before it takes its Lane.
     canonical_snapshot: AgentSessionSnapshot
     attachments: RestoredAttachments
+    #: What an earlier turn of the Session held, for this Run to adopt; None where it adopts nothing.
+    lineage: LineageResourceLoader | None
     store: AnswerExecutionStore
     blob_store: RunBlobReader
     telemetry: Telemetry
@@ -189,6 +206,19 @@ class ProducedAnswer:
     sealed_artifact_names: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True, slots=True)
+class HumanWaitPause:
+    """Durable pause returned when an Operation transitions into ``WaitingForHuman`` (ADR 0136)."""
+
+    operation_id: str
+    wait_id: str
+    wait_kind: HumanWaitKind
+    prompt_payload: Mapping[str, Any]
+    expires_at: datetime
+    call_id: str
+    tool_name: str
+
+
 async def run_tool_events(
     store: EventReader, *, owner_id: str, run_id: str
 ) -> list[tuple[str, Mapping[str, Any]]]:
@@ -241,10 +271,16 @@ class AgentRunDriver:
         *,
         agent_browser: RunAgentBrowser | None,
         fetched_buffer: FetchedResourceBuffer,
+        on_human_wait_started: Callable[[HumanWaitKind], Awaitable[None]] | None = None,
+        on_human_wait_resolved: Callable[[str], Awaitable[None]] | None = None,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         self._context = context
         self._agent_browser = agent_browser
         self._fetched_buffer = fetched_buffer
+        self._on_human_wait_started = on_human_wait_started
+        self._on_human_wait_resolved = on_human_wait_resolved
+        self._now = now or (lambda: datetime.now(UTC))
         orchestrator = context.run.orchestrator
         self._orchestrator = orchestrator
         self._subagent_host = orchestrator.subagent_host
@@ -260,6 +296,7 @@ class AgentRunDriver:
         self._runtime: AgentSessionRuntime[EffectHostUpdate] | None = None
         self._prepared: PreparedRun | None = None
         self._settled: AgentSessionSnapshot | None = None
+        self._validated_plan_key: tuple[int, tuple[int, ...]] | None = None
         #: Entry sequence floor of an in-flight Operation, so partial usage can be summed if it
         #: fails or is cancelled before completing.
         self._active_usage_floor: int | None = None
@@ -280,10 +317,12 @@ class AgentRunDriver:
     def settled_snapshot(self) -> AgentSessionSnapshot | None:
         return self._settled
 
-    async def run(self, claimed: ClaimedAgentspace) -> ProducedAnswer:
+    async def run(self, claimed: ClaimedAgentspace) -> ProducedAnswer | HumanWaitPause:
         """Open the Run's runtime, take its Operations to their end, and read the answer out."""
         controls = await self._open(claimed)
-        await self._take_operations_to_their_end(controls)
+        paused = await self._take_operations_to_their_end(controls)
+        if paused is not None:
+            return paused
         return await self._answer(self._require_prepared())
 
     async def _open(self, claimed: ClaimedAgentspace) -> RunRuntimeControls:
@@ -302,15 +341,22 @@ class AgentRunDriver:
                 memory_degradation=claimed.notes.degraded_reason,
             )
         persist_child_runtime = self._bind_children(claimed)
-        # Resolve and compare every accepted execution pin before the
-        # first Session mutation. The later post-recall comparison is
-        # a second guard immediately before provider/tool effects.
-        pin_probe = self._orchestrator.prepare_run(
+        # Bind the recall hook and compose once before any Session mutation, then validate the
+        # pinned Agent Plan immediately. Initial recalled memory is installed lazily via
+        # ``set_initial_memory`` once recall finishes so tools are never composed twice.
+        self._orchestrator.bind_recall(
+            initial_memory="",
+            recall_skill=self._recall_for_skill,
+        )
+        prepared = self._orchestrator.prepare_run(
             request.query,
             conversation_history=run.history,
             query_images=run.query_images,
+            attachment_snapshots=context.attachments.snapshots,
+            attachment_admissions=context.attachments.admissions,
         )
-        validate_pinned_agent_run_plan(request, pin_probe.tools)
+        self._validate_plan_pin(prepared.tools)
+        self._prepared = prepared
         snapshot = await repository.refresh(
             session_id,
             previous=context.canonical_snapshot,
@@ -327,19 +373,7 @@ class AgentRunDriver:
         self._session_skills = await session_scopes(context)
         self._recalled_skills = set(self._session_skills)
         self._recalled = await recall_memory(context, self._session_skills)
-        self._orchestrator.bind_recall(
-            initial_memory=self._recalled.text,
-            recall_skill=self._recall_for_skill,
-        )
-        prepared = self._orchestrator.prepare_run(
-            request.query,
-            conversation_history=run.history,
-            query_images=run.query_images,
-            attachment_snapshots=context.attachments.snapshots,
-            attachment_admissions=context.attachments.admissions,
-        )
-        validate_pinned_agent_run_plan(request, prepared.tools)
-        self._prepared = prepared
+        self._orchestrator.set_initial_memory(self._recalled.text)
         # A new attempt starts a new ledger. What the Run's earlier attempts loaded is in its durable
         # events, and the answer's label follows it; what the Session's earlier Runs activated and
         # read is in theirs, since a required read counts in the Session and a SKILL.md it was handed
@@ -353,6 +387,7 @@ class AgentRunDriver:
                 session_id=context.session_id.value,
             ),
             retained_from=None if projection is None else projection.first_retained_sequence,
+            snapshot=snapshot,
         )
         if not is_new_session:
             await restore_durable_evidence(prepared, repository, session_id)
@@ -375,6 +410,20 @@ class AgentRunDriver:
             acknowledge=fenced_control_ack(context.store, session),
             run_id=session.run_id,
         )
+        base_event_sink = run_tool_event_sink(
+            session,
+            on_human_wait_resolved=self._on_human_wait_resolved,
+        )
+
+        async def _event_sink(event: AgentSessionEvent) -> None:
+            if event.kind == "human_wait_started" and self._on_human_wait_started is not None:
+                raw_kind = str(event.data.get("wait_kind") or "ask_user")
+                wait_kind: HumanWaitKind = (
+                    "browser_takeover" if raw_kind == "browser_takeover" else "ask_user"
+                )
+                await self._on_human_wait_started(wait_kind)
+            await base_event_sink(event)
+
         self._runtime = AgentSessionRuntime(
             repository=repository,
             effects=effects,
@@ -382,9 +431,10 @@ class AgentRunDriver:
             fencing_epoch=session.execution.fencing_epoch,
             holder=session.run_id,
             provider_attempt_limit=context.plan.provider_attempt_limit,
-            event_sink=run_tool_event_sink(session),
+            event_sink=_event_sink,
             controls=controls,
-            delivery_check=effects.delivery_findings,
+            completion_gate=effects.completion_gate(),
+            clock=self._now,
             initial_snapshot=AgentSessionSnapshotSeed(
                 repository=repository,
                 session_id=session_id,
@@ -392,6 +442,12 @@ class AgentRunDriver:
             ),
         )
         if self._subagent_host is not None:
+            register_wake = getattr(session, "register_wake_callback", None)
+            if callable(register_wake):
+                register_wake(self._subagent_host.notify_parent)
+            register_child_cancel = getattr(session, "register_child_cancel_callback", None)
+            if callable(register_child_cancel):
+                register_child_cancel(self._subagent_host.cancel_local_task)
             await self._subagent_host.restore_pending()
         return controls
 
@@ -409,111 +465,37 @@ class AgentRunDriver:
             )
         return extra.text
 
+    def _validate_plan_pin(self, tools: Sequence[AgentTool]) -> None:
+        """Validate the accepted AgentRunPlan once per (plan, tool tuple) identity."""
+        key = (id(self._context.request.agent_run_plan), tuple(id(tool) for tool in tools))
+        if self._validated_plan_key == key:
+            return
+        validate_pinned_agent_run_plan(self._context.request, tools)
+        self._validated_plan_key = key
+
     def _validate_pins(self) -> None:
         """Before each effect: a Connection revoked since the last turn fails the Run here, with
         its kind, rather than as an anonymous provider failure."""
         _require_connection(self._context.bindings, "query")
-        validate_pinned_agent_run_plan(self._context.request, self._require_prepared().tools)
+        self._validate_plan_pin(self._require_prepared().tools)
 
     def _bind_children(self, claimed: ClaimedAgentspace) -> Any:
-        """Give the Run's Child host what it needs to persist, claim and drive Children under this
-        worker's claim, and return how a Child's intent is persisted."""
+        """Give the Run's Child host a typed lease-fenced ChildStore and runner, and return
+        how a Child's spawn intent is persisted."""
         context = self._context
         session = context.session
         store = context.store
         subagent_host = self._subagent_host
-        # Keep partial's fence keywords explicit: expanding a dict here
-        # makes Pyright erase the remaining callback parameters.
-        persist_child_runtime = check_child_write(
-            partial(
-                store.upsert_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
-        )
-        claim_child = check_child_write(
-            partial(
-                store.claim_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
-        )
-        renew_child = check_child_write(
-            partial(
-                store.heartbeat_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
+        child_store = FencedChildStore(
+            store,
+            worker_id=session.worker_id,
+            fencing_epoch=session.fencing_epoch,
         )
         self._orchestrator.bind_subagents(
             parent_session_id=context.session_id,
             run_id=session.run_id,
             owner_id=session.owner_id,
-            persist=persist_child_runtime,
-            load_child=store.load_child_session,
-            list_children=store.list_child_sessions,
-            load_transcript=store.load_agent_transcript,
-            finish_child=check_child_write(
-                partial(
-                    store.finish_child_session,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                ),
-                false_is_lease_loss=False,
-            ),
-            request_cancel=check_child_write(
-                partial(
-                    store.request_child_cancellation,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
-            release_children=check_child_write(
-                partial(
-                    store.release_child_sessions,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
-            steer_child=check_child_write(
-                partial(
-                    store.enqueue_child_control,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
-            continue_child=check_child_write(
-                partial(
-                    store.continue_child_session,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
-            reply_guidance=check_child_write(
-                partial(
-                    store.reply_child_guidance,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
-            create_guidance=check_child_write(
-                partial(
-                    store.create_child_guidance,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
-            load_guidance=store.load_child_guidance,
-            wait_guidance=store.wait_for_child_guidance,
-            expire_guidance=check_child_write(
-                partial(
-                    store.expire_child_guidance,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                ),
-                false_is_lease_loss=False,
-            ),
-            list_guidance=store.list_pending_child_guidance,
+            store=child_store,
             prepare_dispatch=bound_child_dispatch_preparer(self._orchestrator),
             run_child=bound_child_runner(
                 close_agent_page=(
@@ -529,10 +511,7 @@ class AgentRunDriver:
                 restore_child_attachments=lambda child_id, child_context: restore_child_attachments(
                     store, context.blob_store, session, child_id, child_context
                 ),
-                persist_child_runtime=persist_child_runtime,
-                claim_child=claim_child,
-                renew_child=renew_child,
-                load_child=store.load_child_session,
+                child_store=child_store,
                 control_reader=fenced_control_reader(store, session),
                 control_ack=fenced_control_ack(store, session),
                 is_detaching=(
@@ -542,9 +521,11 @@ class AgentRunDriver:
             ),
             check_cancelled=session.check_cancelled,
         )
-        return persist_child_runtime
+        return child_store.persist_child
 
-    async def _take_operations_to_their_end(self, controls: RunRuntimeControls) -> None:
+    async def _take_operations_to_their_end(
+        self, controls: RunRuntimeControls
+    ) -> HumanWaitPause | None:
         context = self._context
         session = context.session
         session_id = context.session_id
@@ -570,6 +551,7 @@ class AgentRunDriver:
             has_ephemeral_images=bool(context.run.query_images),
         )
         accepted_purpose = "question"
+        skew_waited_id: str | None = None
         await session.enter_phase(WORKING)
         while True:
             usage_floor = accepted.cursor.last_entry_sequence
@@ -583,6 +565,43 @@ class AgentRunDriver:
                 session_id=session_id,
                 operation_id=accepted.operation_id,
             )
+            if isinstance(operation.state, WaitingForHuman):
+                wait_state = operation.state
+                remaining = (wait_state.expires_at - self._now()).total_seconds()
+                if (
+                    remaining <= _HUMAN_WAIT_CLOCK_SKEW_GRACE_SECONDS
+                    and wait_state.wait_id != skew_waited_id
+                ):
+                    # Absorb small DB/worker clock skew locally and re-drive so expiry settles
+                    # cleanly instead of spinning in a claim/defer loop on a past DB deadline.
+                    skew_waited_id = wait_state.wait_id
+                    if remaining > 0:
+                        try:
+                            await asyncio.sleep(remaining + 0.05)
+                        except asyncio.CancelledError:
+                            if not session.cancel_requested:
+                                raise
+                            await runtime.cancel(
+                                session_id=session_id,
+                                operation_id=accepted.operation_id,
+                            )
+                            await runtime.close(
+                                session_id=session_id,
+                                operation_id=accepted.operation_id,
+                            )
+                            raise RunCancellationObserved from None
+                    continue
+                item = wait_state.batch.items[wait_state.source_index]
+                self._active_usage_floor = None
+                return HumanWaitPause(
+                    operation_id=wait_state.operation_id.value,
+                    wait_id=wait_state.wait_id,
+                    wait_kind=wait_state.wait_kind,
+                    prompt_payload=dict(wait_state.prompt_payload),
+                    expires_at=wait_state.expires_at,
+                    call_id=item.call_id,
+                    tool_name=item.tool_name,
+                )
             if not isinstance(operation.state, OperationCompleted):
                 raise incomplete_operation_error(
                     operation,
@@ -635,6 +654,19 @@ class AgentRunDriver:
                     else:
                         next_input = (command.command_id, command.content)
             while next_input is None and subagent_host is not None:
+                commands = await controls.poll(operation.context)
+                if commands:
+                    command = commands[0]
+                    command_ids = (command.command_id,)
+                    if isinstance(command, FollowUpCommand):
+                        next_input = (
+                            command.idempotency_key,
+                            command.content,
+                        )
+                    else:
+                        next_input = (command.command_id, command.content)
+                    next_purpose = "follow_up"
+                    break
                 notifications = await subagent_host.completed_dispatch_notifications(
                     seen=accepted_keys
                 )
@@ -653,10 +685,23 @@ class AgentRunDriver:
                     if notifications:
                         next_input = notifications[0]
                         next_purpose = "child_result"
+                    else:
+                        commands = await controls.poll(operation.context)
+                        if commands:
+                            command = commands[0]
+                            command_ids = (command.command_id,)
+                            if isinstance(command, FollowUpCommand):
+                                next_input = (
+                                    command.idempotency_key,
+                                    command.content,
+                                )
+                            else:
+                                next_input = (command.command_id, command.content)
+                            next_purpose = "follow_up"
                     break
                 # Parent completion parks on child lifecycle activity,
-                # not on an all-child gather. A future durable question
-                # can wake this same seam while its Child remains parked.
+                # not on an all-child gather. A steer or durable question
+                # wakes this same seam while its Child remains parked.
                 await subagent_host.wait_for_activity()
             if next_input is None:
                 break
@@ -678,6 +723,7 @@ class AgentRunDriver:
         self._orchestrator.restore_runtime_snapshot(
             self._require_prepared(), snapshot, ended=operation.state
         )
+        return None
 
     async def _answer(self, prepared: PreparedRun) -> ProducedAnswer:
         """The answer the settled Operation ended on, shown to the client unless it already was."""
@@ -718,6 +764,24 @@ class AgentRunDriver:
             session_id=context.session_id,
             operation_id=correction.operation_id,
         )
+        if isinstance(corrected.state, WaitingForHuman):
+            # Publication correction cannot suspend for human input; cancel and close the
+            # operation so no unpaired tool call or held lane is left behind.
+            wait_id = corrected.state.wait_id
+            await runtime.cancel(
+                session_id=context.session_id,
+                operation_id=correction.operation_id,
+            )
+            await runtime.close(
+                session_id=context.session_id,
+                operation_id=correction.operation_id,
+            )
+            if self._on_human_wait_resolved is not None:
+                await self._on_human_wait_resolved(wait_id)
+            raise incomplete_operation_error(
+                corrected,
+                message="Publication correction Agent operation cannot suspend for human input.",
+            )
         if not isinstance(corrected.state, OperationCompleted):
             raise incomplete_operation_error(
                 corrected,
@@ -748,6 +812,9 @@ class AgentRunDriver:
             prepared, corrected_snapshot, ended=corrected.state
         )
         return await self._answer(prepared)
+
+    def withdraw_attestations(self, refused: Collection[str]) -> tuple[str, ...]:
+        return self._orchestrator.withdraw_attestations(refused)
 
     def record_correction_outcome(self, outcome: Mapping[str, object]) -> None:
         if self._correction is not None:
@@ -833,6 +900,14 @@ class AgentRunDriver:
         return trace
 
     async def settle(self, *, cancel_children: bool) -> None:
+        register_wake = getattr(self._context.session, "register_wake_callback", None)
+        if callable(register_wake):
+            register_wake(None)
+        register_child_cancel = getattr(
+            self._context.session, "register_child_cancel_callback", None
+        )
+        if callable(register_child_cancel):
+            register_child_cancel(None)
         if self._subagent_host is not None:
             try:
                 await self._subagent_host.stop(cancel=cancel_children)

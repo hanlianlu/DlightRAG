@@ -56,6 +56,10 @@ function withChildObservationCache(
   const inFlight = new Map<string, Promise<ChildObservation>>();
   const pages = new Map<string, {page: ActivityPage; bytes: number}>();
   const pageInFlight = new Map<string, Promise<ActivityPage>>();
+  /** Last observed `operationId` per child so a restarted/continued child invalidates stale cache entries. */
+  const lastOperationByChild = new Map<string, string | null>();
+  /** Per-agent invalidation epoch so an in-flight read predating invalidation never poisons the cache. */
+  const agentGeneration = new Map<string, number>();
   let held = 0;
   let pageHeld = 0;
   let readUnder = epoch();
@@ -71,6 +75,8 @@ function withChildObservationCache(
     pages.clear();
     inFlight.clear();
     pageInFlight.clear();
+    lastOperationByChild.clear();
+    agentGeneration.clear();
     held = 0;
     pageHeld = 0;
   };
@@ -82,7 +88,46 @@ function withChildObservationCache(
     held -= entry.bytes;
   };
 
+  const forgetPagesFor = (agent: string | null): void => {
+    const prefix = `${agent ?? ''}|`;
+    for (const [key, entry] of [...pages.entries()]) {
+      if (key.startsWith(prefix)) {
+        pages.delete(key);
+        pageHeld -= entry.bytes;
+      }
+    }
+    for (const key of [...pageInFlight.keys()]) {
+      if (key.startsWith(prefix)) pageInFlight.delete(key);
+    }
+  };
+
+  const invalidateAgent = (agent: string | null): void => {
+    const genKey = agent ?? '';
+    agentGeneration.set(genKey, (agentGeneration.get(genKey) ?? 0) + 1);
+    if (agent !== null) {
+      forget(agent);
+      inFlight.delete(agent);
+    }
+    forgetPagesFor(agent);
+  };
+
+  const reconcileChild = (
+    childSessionId: string,
+    status: string,
+    operationId: string | null,
+  ): void => {
+    const prevOp = lastOperationByChild.has(childSessionId)
+      ? lastOperationByChild.get(childSessionId)
+      : (kept.get(childSessionId)?.observation.child.operationId ?? undefined);
+    const opChanged = prevOp !== undefined && prevOp !== operationId;
+    if (status === 'running' || opChanged) {
+      invalidateAgent(childSessionId);
+    }
+    lastOperationByChild.set(childSessionId, operationId);
+  };
+
   const keep = (childSessionId: string, observation: ChildObservation): void => {
+    lastOperationByChild.set(childSessionId, observation.child.operationId ?? null);
     if (observation.child.status === 'running') return; // still being written: never keep it
     forget(childSessionId);
     const bytes = weigh(observation.child.objective ?? '');
@@ -120,6 +165,7 @@ function withChildObservationCache(
 
   const load = (childSessionId: string): Promise<ChildObservation> => {
     const bornUnder = readUnder;
+    const bornGen = agentGeneration.get(childSessionId) ?? 0;
     const existing = inFlight.get(childSessionId);
     if (existing) return existing;
     // The read runs on the cache's own signal: a reader that looks away mid-flight stops
@@ -131,6 +177,7 @@ function withChildObservationCache(
       .observe(childSessionId, new AbortController().signal)
       .then((observation) => {
         if (bornUnder !== epoch()) return observation; // its reader signed out while it flew
+        if ((agentGeneration.get(childSessionId) ?? 0) !== bornGen) return observation;
         keep(childSessionId, observation);
         return observation;
       })
@@ -141,20 +188,29 @@ function withChildObservationCache(
     return flight;
   };
 
-  const pageKey = (agent: string | null, cursor: string | null): string => `${agent ?? ''}|${cursor ?? ''}`;
+  const pageKey = (agent: string | null, cursor: string | null, filter?: string): string => (
+    `${agent ?? ''}|${cursor ?? ''}|${filter && filter !== 'all' ? filter : ''}`
+  );
 
-  const loadPage = (agent: string | null, cursor: string | null): Promise<ActivityPage> => {
+  const loadPage = (
+    agent: string | null,
+    cursor: string | null,
+    filter?: string,
+  ): Promise<ActivityPage> => {
     const bornUnder = readUnder;
-    const key = pageKey(agent, cursor);
+    const genKey = agent ?? '';
+    const bornGen = agentGeneration.get(genKey) ?? 0;
+    const key = pageKey(agent, cursor, filter);
     const existing = pageInFlight.get(key);
     if (existing) return existing;
     const flight = source
-      .activity(agent, cursor, new AbortController().signal)
+      .activity(agent, cursor, new AbortController().signal, filter)
       .then((page) => {
         if (bornUnder !== epoch()) return page; // as above, for a transcript page
-        // A running agent's newest page is still growing: never cache it (only settled pages or
-        // immutable older cursor slices are safe to keep).
-        if (page.running && cursor === null) return page;
+        if ((agentGeneration.get(genKey) ?? 0) !== bornGen) return page;
+        // Skip caching ANY page returned while the agent is running (`running === true`), since
+        // its live `running` flag, whole-agent `counts`, and filtered slices are still mutable.
+        if (page.running) return page;
         const previous = pages.get(key);
         if (previous) {
           pages.delete(key);
@@ -181,9 +237,23 @@ function withChildObservationCache(
 
   return {
     ...source,
-    activity: (agent, cursor, signal) => {
+    page: async (cursor, signal) => {
       forgetIfSignedOut();
-      const key = pageKey(agent, cursor);
+      const bornUnder = readUnder;
+      const result = await source.page(cursor, signal);
+      if (bornUnder === epoch()) {
+        if (result.run?.status === 'running') invalidateAgent(null);
+        for (const child of result.children ?? []) {
+          if (child.childSessionId) {
+            reconcileChild(child.childSessionId, child.status, child.operationId ?? null);
+          }
+        }
+      }
+      return result;
+    },
+    activity: (agent, cursor, signal, filter) => {
+      forgetIfSignedOut();
+      const key = pageKey(agent, cursor, filter);
       shownPage = key;
       const entry = pages.get(key);
       if (entry) {
@@ -191,7 +261,7 @@ function withChildObservationCache(
         pages.set(key, entry);
         return Promise.resolve(entry.page);
       }
-      return deliver(loadPage(agent, cursor), signal);
+      return deliver(loadPage(agent, cursor, filter), signal);
     },
     observe: (childSessionId, signal) => {
       forgetIfSignedOut();

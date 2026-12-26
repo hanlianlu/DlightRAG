@@ -239,7 +239,7 @@ async def _prime_artifact_index_cache(
 
 
 def _load_sidecar_artifact_index(artifact_dir: Path) -> SidecarArtifactIndex:
-    """Filesystem seam for one complete artifact-directory parse."""
+    """Filesystem seam backed by ``SidecarArtifactIndex``'s bounded process-level LRU cache."""
     return SidecarArtifactIndex.load(artifact_dir)
 
 

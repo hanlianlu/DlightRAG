@@ -213,44 +213,115 @@ _OWN_TURNS = """
   AND payload_json->>'origin' IS NULL
 """
 
+# Walk the active branch's ``parent_entry_id`` ancestry from the newest unread own turn down to
+# the watermark ``$3`` instead of scanning linearly by ``sequence > $3``: a forked Session
+# interleaves entries from sibling branches into one sequence space, so a linear range scan would
+# stitch two branches into one scrambled conversation. Starting ``tip`` at the newest own turn
+# past ``$3`` keeps ``_TURNS_AFTER`` consistent with ``_SWEEP`` even when a non-own tool/control
+# entry was appended on another branch; ``parent.sequence < child.sequence`` guarantees cycle-safe
+# termination. Walking through every entry type along ``parent_entry_id`` preserves the parent
+# chain across tool results and notifications, and filters to own turns last.
 _TURNS_AFTER = f"""
+WITH RECURSIVE tip AS (
+    SELECT entry_id, parent_entry_id, sequence, entry_type, payload_json
+    FROM dlightrag_agent_session_entries
+    WHERE owner_id = $1 AND session_id = $2 AND sequence > $3
+    {_OWN_TURNS}
+    ORDER BY sequence DESC
+    LIMIT 1
+), branch AS (
+    SELECT entry_id, parent_entry_id, sequence, entry_type, payload_json
+    FROM tip
+    UNION ALL
+    SELECT parent.entry_id, parent.parent_entry_id, parent.sequence,
+           parent.entry_type, parent.payload_json
+    FROM dlightrag_agent_session_entries AS parent
+    JOIN branch AS child ON child.parent_entry_id = parent.entry_id
+    WHERE parent.owner_id = $1
+      AND parent.session_id = $2
+      AND parent.sequence > $3
+      AND parent.sequence < child.sequence
+)
 SELECT sequence, entry_type, payload_json->>'content' AS content
-FROM dlightrag_agent_session_entries
-WHERE owner_id = $1 AND session_id = $2 AND sequence > $3
+FROM branch
+WHERE TRUE
 {_OWN_TURNS}
 ORDER BY sequence
 LIMIT $4
 """  # noqa: S608 - interpolates only the trusted _OWN_TURNS constant
 
-# The last ``$4`` rounds before the point: the Session's ``$4`` most recent user turns before it
-# and every own turn from the earliest of them on, so each user turn comes with the assistant turns
-# that follow it. The user turns are found newest first, walking the (owner_id, session_id,
-# sequence) key backwards with a limit, so the walk stops at them however long the Session is; the
-# turns from there are one forward range of the same key, already in order. An assistant turn
-# before the earliest of those user turns belongs to no round and is not returned; with no user
-# turn before the point there is none either.
-# Nothing at or below the Session's context floor is returned: those entries were written before
-# the owner last turned Profile Memory back on, and no model is shown them. The floor is one
-# primary-key read, taken once; none (no row, or a null) limits nothing.
+# The last ``$4`` rounds before the point ``$3`` along the branch's ``parent_entry_id`` ancestry:
+# when an entry exists at ``sequence = $3`` (the batch's first entry), walk backward from its
+# parent so sibling fork entries interleaved below ``$3`` never leak into context; when ``$3`` is
+# past the Session's last entry, fall back to the newest entry with ``sequence < $3``.
+# ``parent.sequence < child.sequence`` guarantees cycle-safe termination, and stopping once ``$4``
+# own user turns have been collected bounds the walk regardless of Session length. An assistant
+# turn before the earliest of those user turns belongs to no round and is not returned; nothing at
+# or below the Session's context floor is returned either.
 _TURNS_BEFORE = f"""
-WITH floor AS (
+WITH RECURSIVE floor AS (
     SELECT COALESCE(
         (SELECT context_floor FROM dlightrag_session_memory_progress
          WHERE owner_id = $1 AND session_id = $2), 0) AS sequence
-), rounds AS (
-    SELECT sequence
-    FROM dlightrag_agent_session_entries
-    WHERE owner_id = $1 AND session_id = $2 AND sequence < $3
-      AND sequence > (SELECT sequence FROM floor)
-      AND entry_type = 'user_message'
-      {_OWN_TURNS}
-    ORDER BY sequence DESC
-    LIMIT $4
+), anchor AS (
+    SELECT parent.entry_id, parent.parent_entry_id, parent.sequence,
+           parent.entry_type, parent.payload_json
+    FROM dlightrag_agent_session_entries AS batch_start
+    JOIN dlightrag_agent_session_entries AS parent
+      ON parent.owner_id = $1 AND parent.session_id = $2
+     AND parent.entry_id = batch_start.parent_entry_id
+     AND parent.sequence < batch_start.sequence
+    WHERE $4 > 0
+      AND batch_start.owner_id = $1 AND batch_start.session_id = $2
+      AND batch_start.sequence = $3
+      AND parent.sequence > (SELECT sequence FROM floor)
+    UNION ALL
+    SELECT fallback.entry_id, fallback.parent_entry_id, fallback.sequence,
+           fallback.entry_type, fallback.payload_json
+    FROM (
+        SELECT entry_id, parent_entry_id, sequence, entry_type, payload_json
+        FROM dlightrag_agent_session_entries
+        WHERE $4 > 0
+          AND owner_id = $1 AND session_id = $2
+          AND sequence < $3
+          AND sequence > (SELECT sequence FROM floor)
+          AND NOT EXISTS (
+              SELECT 1 FROM dlightrag_agent_session_entries
+              WHERE owner_id = $1 AND session_id = $2 AND sequence = $3
+          )
+        ORDER BY sequence DESC
+        LIMIT 1
+    ) AS fallback
+), walk AS (
+    SELECT entry_id, parent_entry_id, sequence, entry_type, payload_json,
+           CASE WHEN entry_type = 'user_message'
+                     AND payload_json->>'content' ~ '[^[:space:]]'
+                     AND payload_json->>'origin' IS NULL
+                THEN 1 ELSE 0 END AS user_rounds
+    FROM anchor
+    UNION ALL
+    SELECT parent.entry_id, parent.parent_entry_id, parent.sequence,
+           parent.entry_type, parent.payload_json,
+           child.user_rounds + CASE WHEN parent.entry_type = 'user_message'
+                                         AND parent.payload_json->>'content' ~ '[^[:space:]]'
+                                         AND parent.payload_json->>'origin' IS NULL
+                                    THEN 1 ELSE 0 END
+    FROM dlightrag_agent_session_entries AS parent
+    JOIN walk AS child ON child.parent_entry_id = parent.entry_id
+    WHERE parent.owner_id = $1
+      AND parent.session_id = $2
+      AND parent.sequence < child.sequence
+      AND parent.sequence > (SELECT sequence FROM floor)
+      AND child.user_rounds < $4
+), earliest_user AS (
+    SELECT MIN(sequence) AS sequence
+    FROM walk
+    WHERE entry_type = 'user_message'
+    {_OWN_TURNS}
 )
 SELECT sequence, entry_type, payload_json->>'content' AS content
-FROM dlightrag_agent_session_entries
-WHERE owner_id = $1 AND session_id = $2 AND sequence < $3
-  AND sequence >= (SELECT MIN(sequence) FROM rounds)
+FROM walk
+WHERE sequence >= (SELECT sequence FROM earliest_user)
 {_OWN_TURNS}
 ORDER BY sequence
 """  # noqa: S608 - interpolates only the trusted _OWN_TURNS constant
@@ -303,15 +374,16 @@ WITH RECURSIVE first_entry AS (
     WHERE routing.owner_id = $1 AND routing.run_id = $3::uuid AND routing.agent_session_id = $2
       AND NOT EXISTS (SELECT 1 FROM first_entry)
 ), ancestry AS (
-    SELECT entry.entry_id, entry.parent_entry_id, entry.run_id
+    SELECT entry.entry_id, entry.parent_entry_id, entry.sequence, entry.run_id
     FROM dlightrag_agent_session_entries AS entry
     WHERE entry.owner_id = $1 AND entry.session_id = $2
       AND entry.entry_id IN (SELECT entry_id FROM began)
     UNION ALL
-    SELECT parent.entry_id, parent.parent_entry_id, parent.run_id
+    SELECT parent.entry_id, parent.parent_entry_id, parent.sequence, parent.run_id
     FROM dlightrag_agent_session_entries AS parent
     JOIN ancestry AS child ON child.parent_entry_id = parent.entry_id
     WHERE parent.owner_id = $1 AND parent.session_id = $2
+      AND parent.sequence < child.sequence
 )
 """
 
@@ -380,6 +452,11 @@ WITH behind AS MATERIALIZED (
     WHERE agent_session.last_sequence > COALESCE(progress.read_through, 0)
       AND (progress.holder IS NULL OR progress.claim_expires_at < NOW())
       AND (progress.retry_after IS NULL OR progress.retry_after <= NOW())
+      AND NOT EXISTS (
+          SELECT 1 FROM dlightrag_answer_child_sessions AS child
+          WHERE child.owner_id = agent_session.owner_id
+            AND child.child_session_id = agent_session.session_id
+      )
       AND NOT EXISTS (
           SELECT 1 FROM dlightrag_answer_memory_settings AS settings
           WHERE settings.owner_id = agent_session.owner_id AND NOT settings.enabled

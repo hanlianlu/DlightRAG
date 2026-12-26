@@ -11,6 +11,7 @@ import type {
   ConversationMessage,
 } from '../api/conversations.ts';
 import type {AnswerJudgement} from '../api/feedback.ts';
+import type {HumanWait} from '../api/human-wait.ts';
 import {commandResultText, type CommandResultText} from './web-commands.ts';
 import type {LocalizedText} from './localized-text.ts';
 import type {ToolRow} from './tool-events.ts';
@@ -75,6 +76,8 @@ export interface ChatTurnView {
   answerSequence: number | null;
   /** The reader's judgement of that message, null when they have given none. */
   feedback: AnswerJudgement | null;
+  /** Active `WaitingForHuman` pause awaiting owner clarification or browser hand-back. */
+  humanWait?: HumanWait | null;
   /** A turn a Schedule's Fire started that told its owner nothing: the list folds it into a quiet line,
    *  and a run of them into one. Absent for a turn the page made itself. */
   quiet?: boolean;

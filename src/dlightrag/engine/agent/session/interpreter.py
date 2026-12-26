@@ -2,6 +2,7 @@
 """Pure total interpreter from OperationState to one closed NextAction."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import takewhile
 from typing import Literal
 
@@ -9,6 +10,7 @@ from dlightrag.engine.agent.session.operation import (
     Cancelling,
     CompactionPending,
     CompletionReady,
+    HumanWaitKind,
     OperationCancelled,
     OperationCompleted,
     OperationFailed,
@@ -19,6 +21,7 @@ from dlightrag.engine.agent.session.operation import (
     ToolBatchPlan,
     ToolBatchReady,
     ToolEffectPending,
+    WaitingForHuman,
 )
 
 type SyntheticToolDisposition = Literal[
@@ -121,6 +124,15 @@ class FinishCancellation:
 
 
 @dataclass(frozen=True, slots=True)
+class SuspendForHuman:
+    """Pause the Operation without spinning until ``wait_id`` resolves or ``expires_at`` passes."""
+
+    wait_id: str
+    wait_kind: HumanWaitKind
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class NoAction:
     terminal: bool = True
 
@@ -137,6 +149,7 @@ type NextAction = (
     | RunCompaction
     | CloseCancellationPosition
     | FinishCancellation
+    | SuspendForHuman
     | NoAction
 )
 
@@ -161,6 +174,12 @@ def next_action(state: RunOperationState) -> NextAction:
     if isinstance(state, ToolEffectPending):
         item = state.batch.items[state.source_index]
         return RecoverToolEffect(item, replay=item.replay_policy == "replayable")
+    if isinstance(state, WaitingForHuman):
+        return SuspendForHuman(
+            wait_id=state.wait_id,
+            wait_kind=state.wait_kind,
+            expires_at=state.expires_at,
+        )
     if isinstance(state, CompletionReady):
         if state.steers:
             return ConsumeSteer(state.steers[0].control_id)
@@ -211,6 +230,7 @@ __all__ = [
     "NoAction",
     "RecoverToolEffect",
     "RunCompaction",
+    "SuspendForHuman",
     "TOOL_DISPOSITION_OUTCOME",
     "next_action",
 ]

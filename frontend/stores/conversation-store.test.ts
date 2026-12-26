@@ -19,6 +19,8 @@ function summary(id: string, updated = '2026-08-20T00:00:00Z'): ConversationSumm
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   };
 }
 
@@ -516,6 +518,34 @@ test('opening a conversation keeps what its list row said of the Schedule that w
   assert.equal(row?.title, 'Retitled');
   assert.deepEqual(row?.schedule, {scheduleId: 'schedule-1', name: 'Weekly review'});
   assert.equal(row?.forkedFromTitle, 'Parent');
+});
+
+test('refreshing a conversation after clearing its goal overwrites stale goalPhase and goalObjective with null', async () => {
+  const withGoal: ConversationSummary = {
+    ...summary('one'),
+    goalPhase: 'active',
+    goalObjective: 'Track quarterly filing updates',
+    forkedFromTitle: 'Parent',
+  };
+  const clearedHead: ConversationSummary = {
+    ...summary('one', '2026-08-22T00:00:00Z'),
+    goalPhase: null,
+    goalObjective: null,
+  };
+  const store = new ConversationStore(api({
+    list: async () => page([withGoal]),
+    history: async (id) => ({...history(id), conversation: clearedHead}),
+  }));
+  await store.loadList();
+  assert.equal(store.conversations[0]?.goalPhase, 'active');
+  assert.equal(store.conversations[0]?.goalObjective, 'Track quarterly filing updates');
+
+  await store.open('one');
+
+  const updated = store.conversations[0];
+  assert.equal(updated?.goalPhase, null);
+  assert.equal(updated?.goalObjective, null);
+  assert.equal(updated?.forkedFromTitle, 'Parent', 'lineage still preserved from list row');
 });
 
 test('rename validation errors do not masquerade as missing conversations', async () => {

@@ -17,6 +17,7 @@ from dlightrag.engine.agent.run.continuation_handles import (
 from dlightrag.engine.agent.run.errors import RunInputOverflowError
 from dlightrag.engine.agent.run.request_context import ComposedTurn
 from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
+from dlightrag.engine.agent.run.tool_loading import OnDemandTools, place_loaded
 from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ContextPolicy, ModelProfile
 from dlightrag.engine.ai.messages import carries_pixels
@@ -128,6 +129,7 @@ class ContextAssembler:
         references: Sequence[str] = (),
         began: datetime.datetime | None = None,
         timezone: str | None = None,
+        on_demand: OnDemandTools = OnDemandTools(),
     ) -> None:
         self._model_profile = model_profile
         self._context_policy = context_policy
@@ -155,6 +157,8 @@ class ContextAssembler:
         #: What the Run's Modules say after the transcript of the tools they gave it: text from
         #: outside the product, such as a Connection server's own instructions.
         self._references = tuple(references)
+        #: The tools no request declares; a load in the transcript brings their definitions.
+        self._on_demand = on_demand
         self._session_notes = tuple(session_notes)
         #: The instant the Run began, which the Run's own row holds: every request it makes, and
         #: every attempt of it after a takeover or a restart, states the same words, so the clock
@@ -427,7 +431,7 @@ class ContextAssembler:
         stable = sum(
             len(item.messages) for item in contributions if item.authority in _STABLE_AUTHORITIES
         )
-        messages = list(projected.messages)
+        messages = place_loaded(list(projected.messages), self._on_demand)
         return ComposedTurn(
             messages=messages,
             stable_prefix=stable,
@@ -454,8 +458,9 @@ def _stating_the_question(
     ``run_context``), so the transcript already states it, before the Tool work it asked for
     and before any steer or follow-up that came later. Where the transcript does not hold it —
     before that Entry exists, as in the acceptance measure, or once a compaction has covered it —
-    it is restated where it stood: right after the summary that replaced the covered prefix, so
-    a later message still has the last word.
+    it is restated where it stood: right after the summary that replaced the covered prefix and
+    what the harness put back after it, so a later message still has the last word. A call the
+    harness puts back carries no reasoning, which a provider refuses after the last user message.
     """
     transcript = working.messages()
     enriched = f"{query}\n\n{run_context}" if (query and run_context) else (query or run_context)
@@ -464,7 +469,7 @@ def _stating_the_question(
         for message in transcript
     ):
         return transcript
-    lead = 0 if working.summary is None else 1
+    lead = len(working.opening)
     return [*transcript[:lead], {"role": "user", "content": query}, *transcript[lead:]]
 
 

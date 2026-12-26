@@ -18,7 +18,7 @@ from dlightrag.adapters.postgres.runtime._feedback import (
     answer_message_column,
     read_answer_message,
 )
-from dlightrag.adapters.postgres.runtime._lease import hold_run_lease
+from dlightrag.adapters.postgres.runtime._lease import hold_run_lease, share_run_lease
 from dlightrag.application.answer.views.child_roster import (
     ChildRosterPageRequest,
     ChildRosterRowPage,
@@ -201,6 +201,71 @@ _CHILD_RESULT_COLUMN = answer_message_column(
     run="$2",
     agent="child.child_session_id::text",
 )
+
+_SELECT_CHILD_STATUS = """
+SELECT child.child_session_id,
+       child.parent_session_id,
+       child.parent_call_id,
+       child.parent_intent_id,
+       child.status,
+       child.cancel_requested_at,
+       child.summary,
+       child.fencing_epoch,
+       (child.host_state_json - 'operation_outcomes') AS host_state_json,
+       (
+           child.context_snapshot_json <> '{}'::jsonb
+           AND NULLIF(child.context_snapshot_json->>'parent_entry_id', '') IS NOT NULL
+           AND child.objective IS NOT NULL
+           AND child.context_mode IS NOT NULL
+           AND child.model_role IS NOT NULL
+       ) AS has_dispatch_envelope,
+       NULLIF(child.context_snapshot_json->>'parent_session_id', '') AS envelope_parent_session_id,
+       operation.operation_id
+FROM dlightrag_answer_child_sessions AS child
+LEFT JOIN LATERAL (
+    SELECT operation_id
+    FROM dlightrag_answer_child_operations AS operation
+    WHERE operation.owner_id = child.owner_id
+      AND operation.run_id = child.run_id
+      AND operation.child_session_id = child.child_session_id
+    ORDER BY operation.operation_sequence DESC
+    LIMIT 1
+) AS operation ON TRUE
+WHERE child.owner_id = $1 AND child.run_id = $2 AND child.child_session_id = $3
+"""
+
+_SELECT_CHILD_STATUSES = """
+SELECT child.child_session_id,
+       child.parent_session_id,
+       child.parent_call_id,
+       child.parent_intent_id,
+       child.status,
+       child.cancel_requested_at,
+       child.summary,
+       child.fencing_epoch,
+       (child.host_state_json - 'operation_outcomes') AS host_state_json,
+       (
+           child.context_snapshot_json <> '{}'::jsonb
+           AND NULLIF(child.context_snapshot_json->>'parent_entry_id', '') IS NOT NULL
+           AND child.objective IS NOT NULL
+           AND child.context_mode IS NOT NULL
+           AND child.model_role IS NOT NULL
+       ) AS has_dispatch_envelope,
+       NULLIF(child.context_snapshot_json->>'parent_session_id', '') AS envelope_parent_session_id,
+       operation.operation_id
+FROM dlightrag_answer_child_sessions AS child
+LEFT JOIN LATERAL (
+    SELECT operation_id
+    FROM dlightrag_answer_child_operations AS operation
+    WHERE operation.owner_id = child.owner_id
+      AND operation.run_id = child.run_id
+      AND operation.child_session_id = child.child_session_id
+    ORDER BY operation.operation_sequence DESC
+    LIMIT 1
+) AS operation ON TRUE
+WHERE child.owner_id = $1 AND child.run_id = $2
+ORDER BY child.created_at, child.child_session_id
+"""
 
 _SELECT_CHILD_SESSION = f"""
 SELECT child.child_session_id, child.parent_session_id, child.parent_call_id,
@@ -989,6 +1054,25 @@ def _guidance_row(row: Any) -> dict[str, Any]:
     }
 
 
+def _child_status_row(row: Any) -> dict[str, Any]:
+    return {
+        "child_session_id": str(row["child_session_id"]),
+        "parent_session_id": str(row["parent_session_id"]),
+        "parent_call_id": str(row["parent_call_id"]),
+        "parent_intent_id": (
+            str(row["parent_intent_id"]) if row["parent_intent_id"] is not None else None
+        ),
+        "status": str(row["status"]),
+        "cancel_requested_at": row["cancel_requested_at"],
+        "summary": row["summary"],
+        "host_state": _json_value(row["host_state_json"]),
+        "fencing_epoch": int(row["fencing_epoch"]),
+        "operation_id": (str(row["operation_id"]) if row["operation_id"] is not None else None),
+        "has_dispatch_envelope": bool(row["has_dispatch_envelope"]),
+        "envelope_parent_session_id": row["envelope_parent_session_id"],
+    }
+
+
 def _child_roster_row(row: Any) -> dict[str, Any]:
     result_sequence, feedback = read_answer_message(row["result_message"])
     return {
@@ -1080,7 +1164,7 @@ class ChildRunStoreMixin:
 
         async def _operation(conn: Any) -> bool:
             async with conn.transaction():
-                if not await hold_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
+                if not await share_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
                     return False
                 await conn.execute(
                     _UPSERT_CHILD_SESSION,
@@ -1146,7 +1230,7 @@ class ChildRunStoreMixin:
 
         async def _operation(conn: Any) -> int | None:
             async with conn.transaction():
-                if not await hold_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
+                if not await share_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
                     return None
                 value = await conn.fetchval(
                     _CLAIM_CHILD_SESSION,
@@ -1181,7 +1265,7 @@ class ChildRunStoreMixin:
 
         async def _operation(conn: Any) -> bool:
             async with conn.transaction():
-                if not await hold_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
+                if not await share_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
                     return False
                 child = await conn.fetchrow(_LOCK_CHILD_SESSION, owner, run_uuid, child_uuid)
                 if child is None or str(child["status"]) != "running":
@@ -1210,7 +1294,7 @@ class ChildRunStoreMixin:
 
         async def _operation(conn: Any) -> bool:
             async with conn.transaction():
-                if not await hold_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
+                if not await share_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
                     return False
                 await conn.execute(
                     _RELEASE_CHILD_SESSION_LEASES,
@@ -1241,7 +1325,7 @@ class ChildRunStoreMixin:
 
         async def _operation(conn: Any) -> bool:
             async with conn.transaction():
-                if not await hold_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
+                if not await share_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
                     return False
                 renewed = await conn.fetchval(
                     _RENEW_CHILD_SESSION_LEASE,
@@ -1255,6 +1339,37 @@ class ChildRunStoreMixin:
                 return renewed is not None
 
         return await self._run_write(_operation)
+
+    async def load_child_status(
+        self, *, owner_id: str, run_id: str, child_session_id: str
+    ) -> dict[str, Any] | None:
+        """Lightweight Child status projection excluding large context/plan JSONB columns."""
+        owner = _require_owner(owner_id)
+        run_uuid = parse_run_id(run_id)
+        child_uuid = parse_run_id(child_session_id)
+        if run_uuid is None or child_uuid is None:
+            return None
+
+        async def _operation(conn: Any) -> dict[str, Any] | None:
+            row = await conn.fetchrow(_SELECT_CHILD_STATUS, owner, run_uuid, child_uuid)
+            return _child_status_row(row) if row is not None else None
+
+        return await self._run_read(_operation)
+
+    async def list_child_statuses(
+        self, *, owner_id: str, run_id: str
+    ) -> tuple[dict[str, Any], ...]:
+        """Lightweight Child status list excluding large context/plan JSONB columns."""
+        owner = _require_owner(owner_id)
+        run_uuid = parse_run_id(run_id)
+        if run_uuid is None:
+            return ()
+
+        async def _operation(conn: Any) -> tuple[dict[str, Any], ...]:
+            rows = await conn.fetch(_SELECT_CHILD_STATUSES, owner, run_uuid)
+            return tuple(_child_status_row(row) for row in rows)
+
+        return await self._run_read(_operation)
 
     async def load_child_session(
         self, *, owner_id: str, run_id: str, child_session_id: str
@@ -1272,6 +1387,8 @@ class ChildRunStoreMixin:
             result_sequence, feedback = read_answer_message(row["result_message"])
             return {
                 "child_session_id": str(row["child_session_id"]),
+                "parent_session_id": str(row["parent_session_id"]),
+                "parent_call_id": str(row["parent_call_id"]),
                 "status": str(row["status"]),
                 "cancel_requested_at": row["cancel_requested_at"],
                 "summary": row["summary"],
@@ -1929,7 +2046,7 @@ class ChildRunStoreMixin:
 
         async def _operation(conn: Any) -> dict[str, Any] | None:
             async with conn.transaction():
-                if not await hold_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
+                if not await share_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
                     return None
                 child = await conn.fetchrow(_LOCK_CHILD_SESSION, owner, run_uuid, child_uuid)
                 if (
@@ -2067,7 +2184,7 @@ class ChildRunStoreMixin:
 
         async def _operation(conn: Any) -> bool:
             async with conn.transaction():
-                if not await hold_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
+                if not await share_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
                     return False
                 child = await conn.fetchrow(_LOCK_CHILD_SESSION, owner, run_uuid, child_uuid)
                 if (
@@ -2132,6 +2249,9 @@ class ChildRunStoreMixin:
 
         async def _operation(conn: Any) -> bool:
             async with conn.transaction():
+                # Acquire the exclusive Run lease lock (parent -> child order, matching
+                # every other Run-row mutation) so bumping durable_progress_version once
+                # per child completion cannot deadlock with concurrent child completions.
                 if not await hold_run_lease(conn, owner, run_uuid, worker_id, fencing_epoch):
                     return False
                 child = await conn.fetchrow(_LOCK_CHILD_SESSION, owner, run_uuid, child_uuid)
@@ -2189,6 +2309,16 @@ class ChildRunStoreMixin:
                         outcome_json,
                     )
                 await conn.execute(_RETIRE_CHILD_GUIDANCE, owner, run_uuid, child_uuid)
+                # Bump durable_progress_version once per child completion so long wake="all"
+                # fan-outs advance progress across reclaims and never trigger false run_abandoned.
+                await conn.execute(
+                    "UPDATE dlightrag_runs"
+                    " SET durable_progress_version = durable_progress_version + 1,"
+                    "     updated_at = NOW()"
+                    " WHERE owner_id = $1 AND run_id = $2",
+                    owner,
+                    run_uuid,
+                )
                 await _notify_run_activity(conn, owner, run_uuid)
                 return True
 

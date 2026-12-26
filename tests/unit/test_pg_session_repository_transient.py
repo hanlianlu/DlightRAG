@@ -190,18 +190,7 @@ async def test_transient_db_read_during_drive_defers_without_writing_session_fau
             return await backing.refresh(session_id, previous=previous)
 
         async def transact(self, **kwargs: Any) -> Any:
-            nonlocal fail_next_refresh
-            outcome = await backing.transact(**kwargs)
-            # Trigger a transient PG read failure on the refresh inside _call_provider().
-            if any(
-                write.ref.kind == "operation_state"
-                and getattr(getattr(write, "value", None), "state", None) is not None
-                and getattr(write.value.state, "state_type", None) == "provider_request_pending"
-                and getattr(write.value.state, "provider_attempts", 0) == 1
-                for write in kwargs["transaction"].register_writes
-            ):
-                fail_next_refresh = True
-            return outcome
+            return await backing.transact(**kwargs)
 
     tool = AgentTool("noop", "noop", _EmptyArgs, execute=_noop_tool)
     plan = AgentRunPlan(
@@ -225,6 +214,8 @@ async def test_transient_db_read_during_drive_defers_without_writing_session_fau
         plan=plan,
     )
 
+    # Trigger a transient PG read failure on the refresh inside drive().
+    fail_next_refresh = True
     with pytest.raises(TransientDependencyError) as raised:
         await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
 

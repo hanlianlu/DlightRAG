@@ -175,3 +175,74 @@ async def test_an_owners_active_answers_are_counted_without_walking_the_rest() -
         # The count reads the owner's active Answers and nothing of their history or of
         # anyone else's active Runs, which is what a filter would have thrown away.
         assert "Rows Removed by Filter" not in plan
+
+
+async def test_maintenance_sweep_child_antijoin_and_goal_plans_use_partial_indexes() -> None:
+    """Hourly maintenance, cancel sweep, child anti-join, and 60s goal loop avoid full scans."""
+    from dlightrag.adapters.postgres.answer.goals import _LIST_ACTIVE_GOALS
+    from dlightrag.adapters.postgres.runtime._maintenance import (
+        _SELECT_CANCEL_PENDING,
+        _SELECT_UNCHECKED_FINISHED_RUNS,
+        _SELECT_WORKING_STATE_RUNS,
+    )
+    from dlightrag.adapters.postgres.runtime._schema import _ENFORCE_RUN_EVENT_CONSTRAINTS
+
+    assert "FOR UPDATE" not in _ENFORCE_RUN_EVENT_CONSTRAINTS
+
+    await skip_without_postgres()
+    async with isolated_run_runtime("maintenance_goal_plans") as (_store, pool):
+        async with pool.acquire() as connection:
+            await connection.execute(_HISTORY, "history-owner", 2_000)
+            await connection.execute(_ACTIVE, "history-owner", 200, "queued")
+            await connection.execute(
+                "UPDATE dlightrag_runs SET evidence_compacted_at = NOW() "
+                "WHERE owner_id = 'history-owner'"
+            )
+            # Seed 200 completed goals + 2 active goals so partial index on active/paused wins.
+            await connection.execute(
+                """
+                WITH seeded AS (
+                    INSERT INTO dlightrag_agent_sessions (
+                        owner_id, session_id, lease_run_id, fencing_epoch
+                    )
+                    SELECT 'goal-owner', gen_random_uuid(), gen_random_uuid(), 1
+                    FROM generate_series(1, 202)
+                    RETURNING session_id
+                ), numbered AS (
+                    SELECT session_id, row_number() OVER () AS rn FROM seeded
+                )
+                INSERT INTO dlightrag_answer_goals (
+                    owner_id, session_id, goal_id, revision, objective, phase, max_rounds
+                )
+                SELECT 'goal-owner', session_id, 'goal-' || rn, 1, 'obj',
+                       CASE WHEN rn <= 2 THEN 'active' ELSE 'complete' END, 5
+                FROM numbered
+                """
+            )
+            await connection.execute("ANALYZE dlightrag_runs")
+            await connection.execute("ANALYZE dlightrag_answer_child_sessions")
+            await connection.execute("ANALYZE dlightrag_answer_child_operations")
+            await connection.execute("ANALYZE dlightrag_answer_goals")
+
+            async with connection.transaction():
+                await connection.execute("SET LOCAL enable_seqscan = off")
+                cancel_plan = await _plan(connection, _SELECT_CANCEL_PENDING, 200)
+                working_state_plan = await _plan(connection, _SELECT_WORKING_STATE_RUNS, 900.0, 200)
+                compaction_plan = await _plan(
+                    connection, _SELECT_UNCHECKED_FINISHED_RUNS, 900.0, 200
+                )
+                child_antijoin_plan = await _plan(
+                    connection,
+                    "SELECT 1 FROM dlightrag_answer_child_sessions "
+                    "WHERE owner_id = $1 AND child_session_id = $2",
+                    "history-owner",
+                    uuid.uuid7(),
+                )
+                active_goals_plan = await _plan(connection, _LIST_ACTIVE_GOALS)
+
+        assert "idx_dlightrag_runs_cancel_pending" in cancel_plan
+        assert "idx_dlightrag_answer_child_sessions_working_state" in working_state_plan
+        assert "idx_dlightrag_answer_child_operations_working_state" in working_state_plan
+        assert "idx_dlightrag_runs_evidence_compaction" in compaction_plan
+        assert "idx_dlightrag_answer_child_sessions_child" in child_antijoin_plan
+        assert "idx_dlightrag_answer_goals_live_phase" in active_goals_plan

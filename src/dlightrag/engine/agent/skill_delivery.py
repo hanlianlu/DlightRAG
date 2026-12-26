@@ -37,17 +37,23 @@ from __future__ import annotations
 
 import itertools
 import re
-import shlex
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from dlightrag.engine.agent.session.entries import (
+    AssistantMessageEntry,
+    SessionEntry,
+    ToolResultMessageEntry,
+)
+from dlightrag.engine.agent.shell_parse import split_shell_segments, unwrap_command_tokens
 from dlightrag.engine.agent.skill_reads import (
     FACT_OBSERVED_TRUNCATED,
     Activation,
     RequiredRead,
     SkillRecord,
+    merge_tool_events,
     missing_required_reads,
 )
 from dlightrag.engine.agent.skill_withholding import SKILLS_DIRECTORY
@@ -61,70 +67,111 @@ if TYPE_CHECKING:
 #: record carries about what it does.
 EXECUTION_TOOLS = frozenset({"bash", "shell", "sh", "run", "exec"})
 
-#: Command separators. A verifier runs when the *segment* naming it starts it, and a segment that a
-#: pipe feeds is not judged by its own exit code: the command's status is the pipeline's last one.
-_SEPARATORS = frozenset({"&&", "||", ";", "|", "|&"})
-#: After the verifier's segment, only ``&&`` keeps its exit code the command's own: a pipe, ``;``,
-#: a newline or ``||`` hands the exit code to whatever runs next.
-_KEEPS_EXIT = frozenset({"&&"})
-_END = "\0"
-_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
-#: What may stand between a segment's start and a script it runs: the interpreters ``python``,
-#: ``python3`` and ``python3.N``, and the launchers ``uv``, ``env``, ``bash`` and ``sh``.
-_INTERPRETER = re.compile(r"python(?:3(?:\.\d+)?)?|uv|env|bash|sh")
+#: Interpreters that may launch a verifier script as a positional argument (after wrapper
+#: unwrapping in ``shell_parse.unwrap_command_tokens``): ``python``, ``python3``, ``python3.N``,
+#: ``uv``, ``bash``, and ``sh``.
+_INTERPRETER = re.compile(r"python(?:3(?:\.\d+)?)?|uv|bash|sh")
 
 
 def executes_verifier(subject: str | None, verifier: str) -> bool:
     """Whether a command runs the verifier rather than only naming its file.
 
-    The command is cut at ``&&``, ``||``, ``;``, newlines and ``|``, and only a segment that names
-    the verifier's file counts. It runs the verifier when, after any ``VAR=value`` prefixes, its first
-    word is the verifier itself (``./case_validate.py``) or an interpreter (``python3``, ``uv run``,
-    ``env``, ``bash``, ``sh``) that takes the verifier as a script argument, never inside a ``-c``
-    string. The verifier is judged by the command's exit code, so its segment counts only when that
-    exit code is the verifier's: it ends the command or is followed by ``&&``, never by ``|``, ``;``
-    or ``||`` (``case_validate.py x | tail``, ``case_validate.py x || true``). ``grep x case_validate.py``,
-    ``cp scripts/case_validate.py .`` and
-    ``find . -name case_validate.py`` name the file and run nothing.
+    The command is cut at ``&&``, ``||``, ``;``, newlines and ``|`` through the shared
+    ``shell_parse`` lexer, and only a segment that names the verifier's file counts. It runs
+    the verifier when, after unwrapping ``VAR=value`` assignments and transparent launchers
+    (``env``, ``uv run``, ``nice``, ``timeout``, ``nohup``, ``time``, ``command``, ``exec``),
+    its first word is the verifier itself (``./case_validate.py``) or an interpreter
+    (``python3``, ``uv``, ``bash``, ``sh``) that takes the verifier as a script argument, never
+    inside a ``-c`` string. The verifier is judged by the command's exit code, so its segment
+    counts only when that exit code is the verifier's: it ends the command or is followed by
+    ``&&``, never by ``|``, ``;`` or ``||`` (``case_validate.py x | tail``,
+    ``case_validate.py x || true``). ``grep x case_validate.py``,
+    ``cp scripts/case_validate.py .`` and ``find . -name case_validate.py`` name the file and
+    run nothing.
     """
     name = PurePosixPath(verifier).name
     if not subject or not name:
         return False
-    lexer = shlex.shlex(
-        re.sub(r"\\\n", " ", subject).replace("\n", ";"), posix=True, punctuation_chars=True
-    )
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return False
-    segment: list[str] = []
-    for token in (*tokens, _END):
-        if token not in _SEPARATORS and token != _END:
-            segment.append(token)
+    segments = split_shell_segments(subject)
+    last_index = len(segments) - 1
+    for index, segment in enumerate(segments):
+        keeps_exit = segment.terminator == "&&" or (
+            index == last_index and segment.terminator in ("", "\n")
+        )
+        if not keeps_exit:
             continue
-        if (token in _KEEPS_EXIT or token == _END) and _starts_verifier(segment, name):
+        tokens = unwrap_command_tokens(segment.text, strict=True)
+        if _starts_verifier(tokens, name):
             return True
-        segment = []
     return False
 
 
-def _starts_verifier(segment: list[str], name: str) -> bool:
-    """Whether one command segment starts the verifier file ``name``, itself or by an interpreter."""
-    words = iter(word for word in segment if not _ASSIGNMENT.match(word))
-    first = next(words, None)
-    if first is None:
+def _starts_verifier(tokens: list[str], name: str) -> bool:
+    """Whether one unwrapped command's tokens start the verifier file ``name``."""
+    if not tokens:
         return False
+    first = tokens[0]
     if PurePosixPath(first).name == name:
         return True
     if _INTERPRETER.fullmatch(PurePosixPath(first).name) is None:
         return False
-    for word in words:
+    for word in tokens[1:]:
         if word.startswith("-c") and not word.startswith("--"):
             return False  # everything after -c is a code string, not a script to run
         if PurePosixPath(word).name == name:
             return True
     return False
+
+
+def commands_by_call_id(entries: Sequence[SessionEntry]) -> dict[str, str]:
+    """Extract full untruncated shell commands by ``call_id`` from Session ancestry entries."""
+    commands: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, AssistantMessageEntry):
+            continue
+        for call in entry.tool_calls:
+            if call.name in EXECUTION_TOOLS:
+                command = call.arguments.get("command")
+                if isinstance(command, str) and command:
+                    commands.setdefault(call.id, command)
+    return commands
+
+
+def executions_from_entries(
+    entries: Sequence[SessionEntry], *, after_sequence: int = 0
+) -> tuple[tuple[str, str | None, bool], ...]:
+    """Derive settled execution-tool calls directly from Session ancestry entries."""
+    commands = commands_by_call_id(entries)
+    results: list[tuple[str, str | None, bool]] = []
+    for entry in entries:
+        if not isinstance(entry, ToolResultMessageEntry):
+            continue
+        if entry.sequence <= after_sequence:
+            continue
+        tool_name = entry.result.tool_name
+        if tool_name not in EXECUTION_TOOLS:
+            continue
+        if entry.intent_id is None or entry.result.outcome not in ("succeeded", "failed"):
+            continue
+        results.append(
+            (tool_name, commands.get(entry.result.call_id), entry.result.outcome == "failed")
+        )
+    return tuple(results)
+
+
+def label_unsealed(text: str, labels: Sequence[str]) -> str:
+    """Prefix the answer with each label it does not already open with; the body is never rewritten.
+
+    The label is the declaring Skill's own text, so a model that already opened the answer with it
+    (bold, heading or quote markup aside) is left alone and a second pass over a revised answer adds
+    nothing. Only the answer's opening lines count, one per label: the same words further down are
+    prose, not the label. An empty answer stays empty, so the empty-answer guard still sees it.
+    """
+    if not text.strip():
+        return text
+    opening = [line.lstrip("#*> \t") for line in text.splitlines() if line.strip()][: len(labels)]
+    missing = [label for label in labels if not any(line.startswith(label) for line in opening)]
+    return "".join(f"**{label}**\n\n" for label in missing) + text
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,7 +322,10 @@ class DeliveryLedger:
     record: SkillRecord = field(default_factory=SkillRecord)
     _source_access: dict[str, str] = field(default_factory=dict)
     _executions: list[tuple[str | None, bool]] = field(default_factory=list)
-    _sealed_attested: set[str] = field(default_factory=set)
+    #: The resource ids of the files each Skill's gate attested.
+    _sealed_attested: dict[str, set[str]] = field(default_factory=dict)
+    #: The Skills whose attested file the delivery refused, until the gate attests again.
+    _sealed_withdrawn: set[str] = field(default_factory=set)
     _sealed_refused: dict[str, tuple[str, str]] = field(default_factory=dict)
     _attached: list[str] = field(default_factory=list)
 
@@ -344,9 +394,28 @@ class DeliveryLedger:
         for events in runs:
             self.record.record_run(events)
 
-    def restore_run(self, events: Iterable[tuple[str, Mapping[str, Any]]]) -> None:
-        """Put what the Run's earlier attempts recorded of activations and reads back."""
-        self.record.record_run(events)
+    def restore_run(
+        self,
+        events: Iterable[tuple[str, Mapping[str, Any]]],
+        *,
+        ancestry: Sequence[SessionEntry] = (),
+    ) -> None:
+        """Put what the Run's earlier attempts recorded back: activations, reads, and executions.
+
+        Joining the Run's durable tool events with the Session's ``ancestry`` restores the full
+        untruncated shell commands executed before a reclaim or deferral, eliminating bash-verifier
+        amnesia on resumed attempts.
+        """
+        recorded = tuple(events)
+        self.record.record_run(recorded)
+        full_commands = commands_by_call_id(ancestry) if ancestry else {}
+        for call in merge_tool_events(recorded):
+            if call.tool_name in EXECUTION_TOOLS and call.outcome in ("succeeded", "failed"):
+                self.record_execution(
+                    tool_name=call.tool_name,
+                    command=full_commands.get(call.call_id) or call.subject,
+                    failed=call.outcome == "failed",
+                )
 
     def activations(self) -> tuple[Activation, ...]:
         """The latest activation of each Skill this attempt has loaded, in the order first loaded."""
@@ -365,7 +434,7 @@ class DeliveryLedger:
         if tool_name in EXECUTION_TOOLS:
             self._executions.append((command, failed))
 
-    def record_sealed_attestation(self, skill: str) -> None:
+    def record_sealed_attestation(self, skill: str, resource_id: str) -> None:
         """Record that the Skill's gate attested a sealed artifact this attempt attached.
 
         The gate ran on the artifact's bytes, which is stronger evidence than the attempt's own load
@@ -374,10 +443,28 @@ class DeliveryLedger:
         re-attach after an earlier refusal is exactly that repair: it supersedes the refusal for
         this Skill, or ``complete`` would be refused forever after one bad attempt.
         """
-        self._sealed_attested.add(skill)
+        self._sealed_attested.setdefault(skill, set()).add(resource_id)
+        self._sealed_withdrawn.discard(skill)
         for artifact, (refused_skill, _reason) in tuple(self._sealed_refused.items()):
             if refused_skill == skill:
                 del self._sealed_refused[artifact]
+
+    def withdraw_attestations(self, refused: Collection[str]) -> tuple[str, ...]:
+        """Withdraw the attestation of each Skill whose attested file the delivery refused.
+
+        ``refused`` are resource ids. What is delivered is then not what the gate attested, so the
+        answer is labelled as one with no sealed artifact is. Returns the labels of the Skills that
+        stand withdrawn, which an answer already proposed has to open with.
+        """
+        for skill, files in tuple(self._sealed_attested.items()):
+            if not files.isdisjoint(refused):
+                del self._sealed_attested[skill]
+                self._sealed_withdrawn.add(skill)
+        return tuple(
+            declaration.unsealed_label
+            for skill, (_, declaration, _) in self._declared.items()
+            if declaration is not None and skill in self._sealed_withdrawn
+        )
 
     def record_sealed_refusal(self, skill: str, artifact: str, reasons: Sequence[str] = ()) -> None:
         """Record that the Skill's gate refused a sealed claim this attempt tried to attach.
@@ -502,5 +589,8 @@ __all__ = [
     "MissingRead",
     "PageProvenance",
     "VerifierEvidence",
+    "commands_by_call_id",
     "executes_verifier",
+    "executions_from_entries",
+    "label_unsealed",
 ]

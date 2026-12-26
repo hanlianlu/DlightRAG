@@ -78,7 +78,7 @@ it('shows every card at once, reports the inventory, and never projects the cata
   expect(feature.textContent).to.contain('MCP');
 });
 
-it('states what a published catalogue adds to every request', async () => {
+it('states what the tool definitions of a published catalogue weigh', async () => {
   const oneTool = {...published, connection_id: 'single', label: 'Single', enabled: false, status: 'disabled',
     tool_count: 1, declaration_tokens: 2_000};
   window.fetch = replies([published, oneTool]);
@@ -86,11 +86,11 @@ it('states what a published catalogue adds to every request', async () => {
   await openCard(feature, 'fixture');
 
   expect(feature.querySelector('[data-card="fixture"]')!.closest('article')!.textContent)
-    .to.contain('≈ 12.3K tokens per request · 12 tools');
+    .to.contain('Tool definitions ≈ 12.3K tokens · 12 tools');
   // A disabled Connection's cost is hypothetical, and the card still states it.
   await openCard(feature, 'single');
   expect(feature.querySelector('[data-card="single"]')!.closest('article')!.textContent)
-    .to.contain('≈ 2K tokens per request · 1 tool');
+    .to.contain('Tool definitions ≈ 2K tokens · 1 tool');
 });
 
 it('states the token cost alone when the projection has no tool count', async () => {
@@ -101,7 +101,7 @@ it('states the token cost alone when the projection has no tool count', async ()
   const card = feature.querySelector('[data-card="fixture"]')!.closest('article')!;
 
   const cost = card.querySelector('[data-declaration-cost]')!;
-  expect(cost.textContent).to.contain('≈ 12.3K tokens per request');
+  expect(cost.textContent).to.contain('Tool definitions ≈ 12.3K tokens');
   expect(cost.textContent).not.to.contain('tools');
 });
 
@@ -924,7 +924,7 @@ it('exposes an explicit Probe button for enabled or problem cards, shows busy st
   expect(probe.hasAttribute('aria-busy')).to.equal(false);
   expect(probe.textContent!.trim()).to.equal('Probe');
   expect(feature.querySelector('[data-card="fixture"]')!.closest('article')!.textContent)
-    .to.contain('≈ 12.3K tokens per request · 12 tools');
+    .to.contain('Tool definitions ≈ 12.3K tokens · 12 tools');
   expect(toasts).to.deep.equal([{message: 'External is ready (12 tools).'}]);
 });
 

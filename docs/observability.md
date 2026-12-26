@@ -43,8 +43,13 @@ is real spend.
 The exporter owns an isolated OpenTelemetry TracerProvider, never the process-global one
 ([ADR 0039](adr/0039-observability-is-always-on-and-the-seam-masks-private-data.md)), so
 spans other libraries open (FastAPI, the MCP SDK, HTTP clients, database drivers) are
-neither exported nor ancestors of an observation, and a request's own headers do not reach
-a root.
+neither exported nor ancestors of an observation. On authenticated `/web/api/*` requests,
+a strictly validated W3C `traceparent` header from the browser RUM SDK is bound as a
+remote context (`incoming_traceparent`): request-scoped logs emitted outside an active
+observation join on that browser trace id in ClickStack, and any root observation opened
+in-request records an OpenTelemetry Span Link back to it while staying a root of its own
+(an external header never parents a backend trace, and malformed or unauthenticated
+headers are ignored).
 
 ## The span vocabulary
 

@@ -66,6 +66,13 @@ A later turn of the same Agent Session may name a Published Artifact as a Resour
 (`artifact-<hash of its path>`), because publication registers it
 ([ADR 0016](adr/0016-one-run-resource-read-surface.md)).
 
+**Published bytes.** An Artifact is published as `attach_artifact` checked it, together with what
+it links to and the files named in `sources`
+([ADR 0038](adr/0038-an-interactive-report-is-built-by-a-toolkit.md)). A root or linked file that
+changed afterwards, or was not there then, is reported in `artifact_outcome` as
+`stale_attachment`. A source is never one of the Answer's Artifacts, so one that cannot be
+published leaves `artifacts` and `artifact_outcome` as they are.
+
 **Rendering an answer.** Render the complete Markdown once and place resources at its actual
 link and image tokens. Do not concatenate `parts` as alternating fragments, and do not scan the
 source for resource-looking strings: code, math, link titles, and unused reference definitions
@@ -469,6 +476,7 @@ Tool events carry metadata only:
 | `duration_ms` | `tool_end` | Measured wall time of the settling attempt; absent when no call ran |
 | `object_label` | `tool_progress` | A bounded one-line Tool Subject (query, path, command, pattern, skill name, public URL, Resource Handle) derived from an input, never the raw arguments; absent when the only candidate is prose or an identity no viewer could act on (a Child Session id, a Memory Record id, an Outbound MCP Tool's arguments) |
 | `text_chars`, `attachment_count`, `output_bytes`, `spill_state` | either | Bounded size and spill metadata |
+| `attached_file`, `attached_digest`, `sealed_skill` | `tool_progress` | `attach_artifact`, one event for each file it accepted: its resource id, the digest of the bytes checked, and the Skill whose gate attested them. Not on the browser's stream |
 | `elapsed_ms` | `tool_start` | Browser only: age of a replayed start, so a reloaded trace keeps counting |
 | `tool_label` | all three | Browser only: human name of a pinned Connection tool |
 | `facts` | `tool_end` | Bounded structured facts about the call (counts, statuses, identifiers; `ToolResult.facts`, at most 16 keys, 2 KiB, two levels), never the result text; its strings pass the reader content gate |
@@ -531,6 +539,7 @@ the [loop guard](run-runtime.md#agent-session-recovery), with the account in
 | `lightrag_mix_chunk_count` | LightRAG's count before fusion |
 | `tool_observations` | One row per root-agent call: `tool`, `call_id`, `outcome`, `cached`, `is_error`, `content_chars`, `capacity_tokens`, `ceiling_tokens`, `observed_truncated`, and `subject` (the first subject from a progress update, at most 64 characters, absent when none) |
 | `web_search_cost_dollars` | Search provider cost of the Run |
+| `artifact_sources_withheld` | `{kind, description}` for each declared Artifact source that could not be published; absent when none |
 | `agent_operations` | One per Agent Operation in order: `operation_id`, `purpose` (`question`, `follow_up`, `child_result`, `resumed`, `publication_correction` with `publication_outcome`), `status`, `usage` |
 | `usage` | `{usage_details, child_usage_details, inclusive_usage_details}` |
 | `memory_recall_record_count`, `memory_recall_chars` | What Profile Memory recall added |

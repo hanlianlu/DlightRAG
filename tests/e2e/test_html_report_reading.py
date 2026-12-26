@@ -701,6 +701,36 @@ def test_a_slider_over_a_table_starts_at_the_base_and_reads_each_row_in_the_tabl
     ) == ("1.10×, 每股价值 258.00, 较基准 +34.00")
 
 
+def test_inputs_that_act_together_read_out_each_combination_and_need_no_chart(
+    tmp_path: Path, open_report
+) -> None:
+    source, out = tmp_path / "scenario.src.html", tmp_path / "scenario.html"
+    scenario = {
+        "base_label": "基准",
+        "names": ["每股价值"],
+        "inputs": [
+            {"label": "收入", "stops": ["低", "中", "高"], "base": 1},
+            {"label": "利润率", "stops": ["20%", "30%"], "base": 0},
+        ],
+        "readout": [["低 20%"], ["低 30%"], ["中 20%"], ["中 30%"], ["高 20%"], ["高 30%"]],
+    }
+    source.write_text(
+        '<header class="report-head"><h1>情景</h1></header>\n<main><div data-scenario>'
+        f'<script type="application/json">{json.dumps(scenario, ensure_ascii=False)}</script></div></main>\n',
+        encoding="utf-8",
+    )
+    assert html_report.main(["build", str(source), str(out)]) == 0
+
+    page = open_report(out, 1280)
+    said = "() => document.querySelector('[data-scenario] .kpi b').textContent"
+    seen = [page.eval(said)]
+    for slider, key in ((1, "End"), (0, "Home"), (0, "End")):
+        page.frame.locator("[data-scenario] input").nth(slider).focus()
+        page.page.keyboard.press(key)
+        seen.append(page.eval(said))
+    assert seen == ["中 20%", "中 30%", "低 30%", "高 30%"]
+
+
 def test_the_slider_names_its_base_and_reset_puts_it_back(whatif: Path, open_report) -> None:
     page = open_report(whatif, 390)
     reset = page.frame.locator(".whatif .slicer-reset")

@@ -670,3 +670,77 @@ async def test_a_second_start_keeps_the_first_provider_instead_of_leaking_it() -
         assert second.get_finished_spans() == ()
     finally:
         shutdown_telemetry()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        None,
+        "",
+        "not-a-traceparent",
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+    ],
+)
+def test_parse_traceparent_rejects_invalid_headers(header: str | None) -> None:
+    assert otlp_module.parse_traceparent(header) is None
+
+
+async def test_valid_w3c_traceparent_links_root_span_without_reparenting(
+    otlp_export: OtlpExport,
+) -> None:
+    """Validated W3C traceparent links root observations via OTel Span Link while keeping root=None."""
+    trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736"
+    span_hex = "00f067aa0ba902b7"
+    header = f"00-{trace_hex}-{span_hex}-01"
+
+    with otlp_module.incoming_traceparent(header):
+        async with otlp_export.telemetry.observe("run-answer"):
+            async with otlp_export.telemetry.observe("generate-completion"):
+                pass
+
+    spans = {span.name: span for span in otlp_export.spans()}
+    root, child = spans["run-answer"], spans["generate-completion"]
+    assert root.parent is None
+    assert len(root.links) == 1
+    assert root.links[0].context.trace_id == int(trace_hex, 16)
+    assert root.links[0].context.span_id == int(span_hex, 16)
+    assert root.links[0].context.is_remote is True
+    assert child.links == ()
+
+
+def test_request_id_middleware_binds_traceparent_only_for_web_api_routes(
+    otlp_export: OtlpExport,
+) -> None:
+    """Authenticated /web/api/* routes link browser traceparent; other routes ignore it."""
+    from dlightrag.adapters.http.rest.middleware import RequestIdMiddleware
+
+    app = FastAPI()
+    app.add_middleware(RequestIdMiddleware)
+
+    @app.get("/web/api/ping")
+    async def web_ping() -> dict[str, str]:
+        async with otlp_export.telemetry.observe("run-answer"):
+            return {"ok": "web"}
+
+    @app.get("/public/ping")
+    async def public_ping() -> dict[str, str]:
+        async with otlp_export.telemetry.observe("run-retrieval"):
+            return {"ok": "public"}
+
+    trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736"
+    span_hex = "00f067aa0ba902b7"
+    header = f"00-{trace_hex}-{span_hex}-01"
+
+    with TestClient(app) as client:
+        assert client.get("/web/api/ping", headers={"traceparent": header}).status_code == 200
+        assert client.get("/public/ping", headers={"traceparent": header}).status_code == 200
+
+    spans = {span.name: span for span in otlp_export.spans()}
+    assert spans["run-answer"].parent is None
+    assert len(spans["run-answer"].links) == 1
+    assert spans["run-answer"].links[0].context.trace_id == int(trace_hex, 16)
+    assert spans["run-retrieval"].links == ()

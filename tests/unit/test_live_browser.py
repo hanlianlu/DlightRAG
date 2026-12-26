@@ -1221,3 +1221,58 @@ async def test_screencast_follows_active_page_across_popup_open_and_close():
     assert sequence_of(back.frame) == 3
 
     await reader.aclose()  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def test_live_input_serializes_concurrent_dispatches_and_enforces_sequence_atomically():
+    live, page = session()
+    seat = await live.take_control()
+    assert seat.token is not None
+
+    in_flight = 0
+    max_in_flight = 0
+    order: list[str] = []
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    original_press = page.keyboard.press
+
+    async def slow_press(key: str) -> None:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        order.append(f"start:{key}")
+        if key == "A":
+            first_entered.set()
+            await release_first.wait()
+        await original_press(key)
+        order.append(f"end:{key}")
+        in_flight -= 1
+
+    page.keyboard.press = slow_press  # type: ignore[method-assign]
+
+    t1 = asyncio.create_task(
+        live.send(LiveInput(kind="key", action="press", key="A", sequence=10), token=seat.token)
+    )
+    await first_entered.wait()
+    # Second request with higher sequence waits for the lock; third with stale sequence is dropped once lock acquired.
+    t2 = asyncio.create_task(
+        live.send(LiveInput(kind="key", action="press", key="B", sequence=11), token=seat.token)
+    )
+    t3 = asyncio.create_task(
+        live.send(LiveInput(kind="key", action="press", key="OLD", sequence=9), token=seat.token)
+    )
+    await asyncio.sleep(0.02)
+    release_first.set()
+    await asyncio.gather(t1, t2, t3)
+
+    assert max_in_flight == 1
+    assert order == ["start:A", "end:A", "start:B", "end:B"]
+
+
+async def test_live_update_surfaces_active_page_url():
+    page = FakePage()
+    page.url = "https://accounts.example.com/oauth/authorize"  # type: ignore[attr-defined]
+    live, _ = session(page=page)
+    reader = live.frames()
+    first = await anext(reader)
+    assert first.url == "https://accounts.example.com/oauth/authorize"
+    await reader.aclose()  # pyright: ignore[reportAttributeAccessIssue]

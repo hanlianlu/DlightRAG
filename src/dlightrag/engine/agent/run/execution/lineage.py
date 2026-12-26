@@ -113,7 +113,7 @@ class RetainedResourceLoader:
         self._fencing_epoch = fencing_epoch
 
     async def record(
-        self, resources: tuple[ResourceAttachmentBytes, ...], owner: ResourceEffectOwner
+        self, resources: tuple[ResourceAttachmentBytes, ...], owner: ResourceEffectOwner | None
     ) -> None:
         """Write one adoption as this Run's own Resources, in one write under its lease.
 
@@ -133,7 +133,7 @@ class RetainedResourceLoader:
                 attached_resource_update(
                     resource,
                     session_id=self._session_id,
-                    intent_id=owner.intent_id.value,
+                    intent_id=None if owner is None else owner.intent_id.value,
                 )
                 for resource in resources
             ),
@@ -172,6 +172,7 @@ class RetainedResourceLoader:
             filename=source.filename or resource_id,
             media_type=source.mime_type or "application/octet-stream",
             content=content,
+            resource_kind=_resource_kind(source),
             conversion_snapshot=(
                 await self._read(snapshot_row.digest) if snapshot_row is not None else None
             ),

@@ -785,7 +785,7 @@ def test_research_seed_measure_carries_the_goal_section_its_run_sends() -> None:
     from dlightrag.agent_modules.goals.module import GOAL_GUIDANCE, GoalsModule
     from dlightrag.agent_modules.goals.tools import goal_tool_declarations
     from dlightrag.engine.agent.run.contract import NO_FACTS
-    from dlightrag.engine.agent.tools.contracts import declaration_tokens
+    from dlightrag.engine.ai.tokens import declaration_tokens
 
     modules = (GoalsModule(MagicMock()),)
     grew = _seed_of({"goals": NO_FACTS}, modules) - _seed_of({}, modules)

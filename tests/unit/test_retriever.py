@@ -610,3 +610,60 @@ async def test_unified_retriever_traces_execution_strategy_and_candidate_shortfa
 
     assert result.trace["metadata_execution_strategy"] == "exact_vector"
     assert result.trace["metadata_candidate_shortfall"] == {"vector": 3}
+
+
+async def test_unified_retriever_fuses_separated_vector_kg_and_bm25_legs_independently() -> None:
+    """A chunk confirmed by BOTH vector and KG gets two independent RRF votes."""
+    from dlightrag.engine.rag.retrieval.lightrag_backend import LightRAGRetrievalLegs
+    from dlightrag.engine.rag.retrieval.results import RetrievalResult
+
+    class _SeparatedBackend:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def aretrieve(self, query: str, **kwargs: Any) -> RetrievalResult:
+            raise AssertionError("UnifiedRetriever should prefer aretrieve_legs when available")
+
+        async def aretrieve_legs(self, query: str, **kwargs: Any) -> LightRAGRetrievalLegs:
+            self.calls.append({"query": query, **kwargs})
+            vector_chunks = [{"chunk_id": "vec-only-1"}, {"chunk_id": "kg-and-vec"}]
+            kg_chunks = [{"chunk_id": "kg-only-1"}, {"chunk_id": "kg-and-vec"}]
+            return LightRAGRetrievalLegs(
+                result=RetrievalResult(
+                    contexts={
+                        "chunks": [{"chunk_id": "vec-only-1"}, {"chunk_id": "kg-and-vec"}],
+                        "entities": [{"entity_name": "E"}],
+                        "relationships": [{"src_id": "A", "tgt_id": "B"}],
+                    }
+                ),
+                vector_chunks=vector_chunks,
+                kg_chunks=kg_chunks,
+            )
+
+    backend = _SeparatedBackend()
+    bm25 = AsyncMock()
+    bm25.search.return_value = [{"chunk_id": "bm25-only-1"}]
+    retriever = UnifiedRetriever(
+        backend=backend,
+        bm25=bm25,
+        stores=AsyncMock(),
+        rrf_k=60,
+    )
+
+    result = await retriever.aretrieve(
+        "query",
+        hl_keywords=("theme",),
+        ll_keywords=("entity",),
+        top_k=5,
+        chunk_top_k=5,
+    )
+
+    # kg-and-vec ranked #2 in BOTH vector and KG (2 * 1/62 > 1/61), beating every single-leg #1.
+    assert [c["chunk_id"] for c in result.contexts["chunks"]][0] == "kg-and-vec"
+    assert result.contexts["entities"] == [{"entity_name": "E"}]
+    assert result.contexts["relationships"] == [{"src_id": "A", "tgt_id": "B"}]
+    assert result.trace["lightrag_vector_chunk_count"] == 2
+    assert result.trace["lightrag_kg_chunk_count"] == 2
+    assert result.trace["fused_multi_source_count"] == 1
+    assert backend.calls[0]["hl_keywords"] == ("theme",)
+    assert backend.calls[0]["ll_keywords"] == ("entity",)

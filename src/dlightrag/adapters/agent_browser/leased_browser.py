@@ -167,6 +167,11 @@ class PlaywrightLeasedBrowser:
         page = self._current
         return None if page is None else page.active_page()
 
+    def live_url(self) -> str | None:
+        """The redacted URL of the active page this browser is driving now, or None."""
+        page = self._current
+        return None if page is None else page.current_url()
+
     async def capture_session(self) -> SessionState:
         """The session of the page this browser drives, cookies and all; none when it drives none.
 

@@ -308,3 +308,135 @@ async def test_a_page_that_settled_or_was_not_waited_for_says_nothing() -> None:
 
     assert "had not gone quiet" not in measured.text_content
     assert "had not gone quiet" not in not_waited.text_content
+
+
+async def test_takeover_hand_back_captures_snapshot_instead_of_replaying_stale_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_POLL_SECONDS", 0.01)
+    live = FakeLivePage()
+    page = FakePage(session=SessionState(url=URL), snapshot="- authenticated dashboard")
+    notice_events: list[bool] = []
+
+    async def on_wait(waiting: bool) -> None:
+        notice_events.append(waiting)
+
+    tool = _tool(replace(host(page, live=live), on_takeover_wait=on_wait))
+    await call(tool, action="navigate", url=URL)
+    visits_before = len(page.visited)
+    live.control.take()
+
+    async def release_on_new_page() -> None:
+        await asyncio.sleep(0.03)
+        page.session = SessionState(url="https://example.com/dashboard")
+        page.visited.append("https://example.com/dashboard")
+        live.control.release()
+
+    releaser = asyncio.create_task(release_on_new_page())
+    try:
+        # Stale pre-takeover action asks to navigate elsewhere; must NOT replay it after hand-back!
+        result = await call(tool, action="navigate", url="https://example.com/stale-login")
+    finally:
+        await releaser
+
+    assert result.is_error is False
+    assert page.visited == [URL, "https://example.com/dashboard"]
+    assert len(page.visited) == visits_before + 1
+    assert page.snapshots == 1
+    assert "- authenticated dashboard" in result.text_content
+    assert DROVE in result.text_content
+    assert "stale" not in result.text_content
+    assert "not executed" in result.text_content
+    assert notice_events == [True, False]
+
+
+async def test_takeover_hand_back_snapshot_error_does_not_spend_drive_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dlightrag.engine.agent.run.agent_browser.contracts import page_failure
+
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_WAIT_SECONDS", 1.0)
+    live = FakeLivePage()
+    page = FakePage(session=SessionState(url=URL), snapshot="- page")
+    tool = _tool(host(page, live=live))
+    await call(tool, action="navigate", url=URL)
+    live.control.take()
+
+    async def release_then_fail() -> None:
+        await asyncio.sleep(0.03)
+        page.failure = page_failure("timeout", seconds=30)
+        live.control.release()
+
+    releaser = asyncio.create_task(release_then_fail())
+    try:
+        failed = await call(tool, action="navigate", url="https://example.com/stale")
+    finally:
+        await releaser
+
+    assert failed.is_error is True
+    # Drive notice was NOT consumed by the failed snapshot; next successful call still carries it.
+    page.failure = None
+    recovered = await call(tool, action="snapshot")
+    assert recovered.is_error is False
+    assert DROVE in recovered.text_content
+
+
+async def test_takeover_action_skipped_reports_snapshot_frame_even_if_drive_notice_already_consumed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TAKEOVER_ACTION_SKIPPED fires unconditionally on substituted snapshots and frames action=snapshot."""
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_POLL_SECONDS", 0.01)
+    live = FakeLivePage()
+    page = FakePage(session=SessionState(url=URL), snapshot="- current state")
+    tool_host = host(page, live=live)
+    tool = _tool(tool_host)
+    await call(tool, action="navigate", url=URL)
+    live.control.take()
+
+    async def release_and_consume_drive_notice() -> None:
+        await asyncio.sleep(0.03)
+        live.control.release()
+        # Simulate a sibling call consuming the single-shot drive notice first.
+        assert tool_host.browser.take_drive_notice() is True
+
+    releaser = asyncio.create_task(release_and_consume_drive_notice())
+    try:
+        result = await call(tool, action="navigate", url="https://shop.example/stale")
+    finally:
+        await releaser
+
+    assert result.is_error is False
+    assert "[browser: snapshot |" in result.text_content
+    assert "was not executed" in result.text_content
+    assert DROVE not in result.text_content
+
+
+async def test_takeover_wait_does_not_substitute_snapshot_when_scope_has_no_open_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a scope has no open page yet, waiting for takeover still executes its initial navigate."""
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_POLL_SECONDS", 0.01)
+    live = FakeLivePage()
+    page = FakePage(session=SessionState(url=URL), snapshot="- fresh nav")
+    tool_host = host(page, live=live)
+    tool = _tool(tool_host)
+    # Scope has NOT opened any page yet (current_url is None); live browser is taken over elsewhere.
+    await tool_host.browser.with_page("other-scope", lambda p: p.navigate(URL), open_page=True)
+    live.control.take()
+
+    async def release_soon() -> None:
+        await asyncio.sleep(0.03)
+        live.control.release()
+
+    releaser = asyncio.create_task(release_soon())
+    try:
+        result = await call(tool, action="navigate", url="https://shop.example/first")
+    finally:
+        await releaser
+
+    assert result.is_error is False
+    assert "https://shop.example/first" in page.visited
+    assert "was not executed" not in result.text_content

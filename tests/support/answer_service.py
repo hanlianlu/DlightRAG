@@ -245,6 +245,43 @@ class FakeRunStore:
         self.controls.append(row)
         return row
 
+    async def resolve_human_wait(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        wait_id: str,
+        action: str,
+        selected_option: str | None = None,
+        text: str | None = None,
+        observation_text: str | None = None,
+    ) -> Mapping[str, Any]:
+        del selected_option, text, observation_text
+        if owner_id != ANSWER_OWNER or run_id != self._run.run_id:
+            return {"status": "not_found"}
+        resolved_ids = getattr(self, "_resolved_human_waits", None)
+        if resolved_ids is None:
+            resolved_ids = set()
+            self._resolved_human_waits = resolved_ids
+        if wait_id in resolved_ids:
+            return {"status": "already_resolved", "run_id": run_id, "wait_id": wait_id}
+        active_wait = (
+            self._run.checkpoint.get("human_wait")
+            if isinstance(self._run.checkpoint, Mapping)
+            else None
+        )
+        if (
+            self._run.phase == "waiting_for_human"
+            and isinstance(active_wait, Mapping)
+            and active_wait.get("wait_id") == wait_id
+        ):
+            expected = "reply" if active_wait.get("wait_kind") == "ask_user" else "hand_back"
+            if action != expected:
+                return {"status": "invalid_action", "detail": f"expected action {expected}"}
+            resolved_ids.add(wait_id)
+            return {"status": "resumed", "run_id": run_id, "wait_id": wait_id}
+        return {"status": "conflict", "run_id": run_id, "wait_id": wait_id}
+
     async def list_child_sessions(
         self, *, owner_id: str, run_id: str
     ) -> tuple[Mapping[str, Any], ...]:

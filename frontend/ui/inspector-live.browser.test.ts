@@ -10,6 +10,7 @@
 
 import {expect} from '@esm-bundle/chai';
 import {defineDesignSystemElements} from '../design-system/index.ts';
+import {seriousViolations} from '../testing/axe.ts';
 import {pageGoesAway, waitFor} from '../testing/dom.ts';
 import './inspector-live.ts';
 import type {DlInspectorLive} from './inspector-live.ts';
@@ -239,7 +240,7 @@ it('shows four states and nothing else, and draws the newest frame it is sent', 
   expect(seatOf(control)).to.equal('');
   socket.text(update({control: 'human', driver: SEAT_LABEL}));
   await waitFor(() => liveState(dock) === 'taken');
-  expect(dock.textContent).to.contain('the agent’s page actions are refused');
+  expect(dock.textContent).to.contain('the agent pauses until you hand control back');
   expect(dock.querySelector('button')?.textContent).to.contain('Hand back');
 
   socket.text(update({control: 'human', driver: SEAT_LABEL, ended: 'expired'}));
@@ -756,6 +757,173 @@ it('avoids WCAG keyboard trap on Tab and double-Escape, filters IME keys, and fo
   await waitFor(() => inputs().length === 4);
   expect(inputs()[2]!.button).to.equal('right');
   expect(inputs()[3]!.button).to.equal('middle');
+});
+
+it('maps wheel coordinates, supports drag down/up, paste, IME compositionend, and syncs server url', async () => {
+  const dock = await mounted();
+  const socket = await live(dock);
+  socket.text(update({url: 'https://accounts.example.test/sso'}));
+  await waitFor(() => liveState(dock) === 'live');
+
+  dock.querySelector<HTMLButtonElement>('[data-live-control]')!.click();
+  await waitFor(() => liveState(dock) === 'taken');
+  socket.text(update({control: 'human', driver: SEAT_LABEL, url: 'https://accounts.example.test/2fa'}));
+  socket.frame(await jpeg(100, 100), 1);
+  await waitFor(() => painted(dock) !== null);
+
+  const urlInput = dock.querySelector<HTMLInputElement>('input[type="url"]')!;
+  expect(urlInput.value).to.equal('https://accounts.example.test/2fa');
+
+  const stage = dock.querySelector<HTMLElement>('[tabindex="0"]')!;
+  const canvas = dock.querySelector('canvas')!;
+  const rect = canvas.getBoundingClientRect();
+  stage.focus();
+
+  const inputs = () => writes
+    .filter((write) => write.url.endsWith('/input'))
+    .map((write) => JSON.parse(write.body ?? '{}') as Record<string, unknown>);
+
+  // Wheel carries mapped remote viewport coordinates rather than (0, 0).
+  canvas.dispatchEvent(new WheelEvent('wheel', {
+    bubbles: true,
+    cancelable: true,
+    clientX: rect.left + rect.width / 2,
+    clientY: rect.top + rect.height / 2,
+    deltaX: 12,
+    deltaY: 120,
+  }));
+  await waitFor(() => inputs().some((item) => item.type === 'wheel'));
+  const wheel = inputs().find((item) => item.type === 'wheel')!;
+  expect(wheel.x).to.be.closeTo(50, 2);
+  expect(wheel.y).to.be.closeTo(50, 2);
+  expect(wheel.delta_x).to.equal(12);
+  expect(wheel.delta_y).to.equal(120);
+
+  // Drag: mousedown -> mouseup sends down + move + up and suppresses duplicate trailing click.
+  canvas.dispatchEvent(new MouseEvent('mousedown', {
+    bubbles: true, cancelable: true, button: 0,
+    clientX: rect.left + rect.width * 0.2, clientY: rect.top + rect.height * 0.2,
+  }));
+  canvas.dispatchEvent(new MouseEvent('mouseup', {
+    bubbles: true, cancelable: true, button: 0,
+    clientX: rect.left + rect.width * 0.8, clientY: rect.top + rect.height * 0.8,
+  }));
+  canvas.dispatchEvent(new MouseEvent('click', {
+    bubbles: true, cancelable: true, button: 0,
+    clientX: rect.left + rect.width * 0.8, clientY: rect.top + rect.height * 0.8,
+  }));
+  await waitFor(() => inputs().some((item) => item.type === 'mouse' && item.action === 'up'));
+  const mouseEvents = inputs().filter((item) => item.type === 'mouse');
+  expect(mouseEvents.map((item) => item.action)).to.deep.equal(['down', 'move', 'up']);
+  expect(mouseEvents[0]!.button).to.equal('left');
+
+  // Clipboard paste forwards text via {type: 'key', action: 'type', text}.
+  const pasteEvent = new Event('paste', {bubbles: true, cancelable: true});
+  Object.defineProperty(pasteEvent, 'clipboardData', {
+    value: {getData: (mime: string) => (mime === 'text/plain' ? '482910' : '')},
+  });
+  stage.dispatchEvent(pasteEvent);
+
+  // IME compositionend forwards committed CJK text via {type: 'key', action: 'type', text}.
+  stage.dispatchEvent(new CompositionEvent('compositionend', {bubbles: true, data: '验证码'}));
+
+  await waitFor(() => inputs().filter((item) => item.action === 'type').length === 2);
+  const typed = inputs().filter((item) => item.action === 'type');
+  expect(typed.map((item) => item.text)).to.deep.equal(['482910', '验证码']);
+});
+
+it('maps spacebar to Space, chunks long paste into <=4096-char frames, focuses hidden IME textarea proxy with 0 axe violations, deduplicates macOS right-click, and clears queue across control handovers', async () => {
+  const dock = await mounted();
+  const socket = await live(dock);
+  socket.text(update({}));
+  await waitFor(() => liveState(dock) === 'live');
+
+  dock.querySelector<HTMLButtonElement>('[data-live-control]')!.click();
+  await waitFor(() => liveState(dock) === 'taken');
+  socket.text(update({control: 'human', driver: SEAT_LABEL}));
+  socket.frame(await jpeg(100, 100), 1);
+  await waitFor(() => painted(dock) !== null);
+
+  // Hidden textarea proxy inside stage is tabbable and passes axe-core with 0 serious violations.
+  const proxy = dock.querySelector<HTMLTextAreaElement>('[data-live-input-proxy]')!;
+  expect(proxy !== null).to.equal(true);
+  expect(proxy.tagName).to.equal('TEXTAREA');
+  const violations = await seriousViolations(dock);
+  expect(violations).to.deep.equal([]);
+
+  const canvas = dock.querySelector('canvas')!;
+  const rect = canvas.getBoundingClientRect();
+  const inputs = () => writes
+    .filter((write) => write.url.endsWith('/input'))
+    .map((write) => JSON.parse(write.body ?? '{}') as Record<string, unknown>);
+
+  // Clicking canvas focuses the hidden textarea proxy for real browser IME & paste delivery.
+  canvas.dispatchEvent(new MouseEvent('mousedown', {
+    bubbles: true, cancelable: true, button: 0,
+    clientX: rect.left + 10, clientY: rect.top + 10,
+  }));
+  expect(document.activeElement === proxy).to.equal(true);
+  canvas.dispatchEvent(new MouseEvent('mouseup', {
+    bubbles: true, cancelable: true, button: 0,
+    clientX: rect.left + 10, clientY: rect.top + 10,
+  }));
+
+  // Spacebar maps to Playwright 'Space' (and Shift+Space -> 'Shift+Space').
+  proxy.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', bubbles: true, cancelable: true}));
+  proxy.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', shiftKey: true, bubbles: true, cancelable: true}));
+  await waitFor(() => inputs().filter((item) => item.type === 'key' && item.action === 'press').length === 2);
+  const keyPresses = inputs().filter((item) => item.type === 'key' && item.action === 'press');
+  expect(keyPresses.map((item) => item.key)).to.deep.equal(['Space', 'Shift+Space']);
+
+  // Paste > 4096 chars (with an emoji right on the 4096 boundary) chunks cleanly without splitting surrogates.
+  const longText = `${'a'.repeat(4095)}🚀${'b'.repeat(4500)}`;
+  const pasteEvent = new Event('paste', {bubbles: true, cancelable: true});
+  Object.defineProperty(pasteEvent, 'clipboardData', {
+    value: {getData: (mime: string) => (mime === 'text/plain' ? longText : '')},
+  });
+  proxy.dispatchEvent(pasteEvent);
+  await waitFor(() => inputs().filter((item) => item.action === 'type').length === 3);
+  const chunks = inputs().filter((item) => item.action === 'type').map((item) => String(item.text));
+  expect(chunks.every((chunk) => chunk.length <= 4096)).to.equal(true);
+  expect(chunks.join('')).to.equal(longText);
+
+  // macOS/Linux right-click ordering (mousedown(2) -> contextmenu(2) -> mouseup(2)) must NOT send a duplicate click(right).
+  const beforeRight = inputs().length;
+  canvas.dispatchEvent(new MouseEvent('mousedown', {
+    bubbles: true, cancelable: true, button: 2,
+    clientX: rect.left + 20, clientY: rect.top + 20,
+  }));
+  const macCtx = new MouseEvent('contextmenu', {
+    bubbles: true, cancelable: true, button: 2,
+    clientX: rect.left + 20, clientY: rect.top + 20,
+  });
+  canvas.dispatchEvent(macCtx);
+  expect(macCtx.defaultPrevented).to.equal(true);
+  canvas.dispatchEvent(new MouseEvent('mouseup', {
+    bubbles: true, cancelable: true, button: 2,
+    clientX: rect.left + 20, clientY: rect.top + 20,
+  }));
+  await waitFor(() => inputs().length === beforeRight + 2);
+  const rightEvents = inputs().slice(beforeRight);
+  expect(rightEvents.map((item) => `${item.action}:${item.button}`)).to.deep.equal(['down:right', 'up:right']);
+
+  // Hand-back clears the input queue (resetting sequence) and emits dl-live-control-released.
+  const released: string[] = [];
+  dock.addEventListener('dl-live-control-released', (event) => { released.push(event.detail.runId); });
+  dock.querySelector<HTMLButtonElement>('[data-live-control]')!.click();
+  await waitFor(() => liveState(dock) === 'live');
+  expect(released).to.deep.equal(['run-1']);
+
+  // Re-take resets input sequence numbering back to 1 (no leaked inputs/sequences from prior takeover).
+  dock.querySelector<HTMLButtonElement>('[data-live-control]')!.click();
+  await waitFor(() => liveState(dock) === 'taken');
+  socket.text(update({control: 'human', driver: SEAT_LABEL}));
+  await dock.updateComplete;
+  const freshProxy = dock.querySelector<HTMLTextAreaElement>('[data-live-input-proxy]')!;
+  const beforeRetakeInput = inputs().length;
+  freshProxy.dispatchEvent(new KeyboardEvent('keydown', {key: 'x', bubbles: true, cancelable: true}));
+  await waitFor(() => inputs().length === beforeRetakeInput + 1);
+  expect(inputs().at(-1)?.sequence).to.equal(1);
 });
 
 /** Every stage picture the dock draws, recorded as it is drawn.

@@ -6,7 +6,8 @@ orchestrator it is handed, and, at its end, what it closes.
 from __future__ import annotations
 
 import datetime
-from collections.abc import AsyncIterator, Callable, Mapping
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
@@ -22,6 +23,7 @@ from dlightrag.application.answer.client_contracts import AnswerEffort
 from dlightrag.application.answer.context import ContextAssembler
 from dlightrag.application.answer.execution.contracts import (
     AnswerExecutorSettings,
+    CorpusPassageReader,
     RawRetrieval,
     WorkspaceWarmer,
 )
@@ -102,6 +104,7 @@ def run_browsing(browser: AgentBrowserBinding | None, session: RunSession) -> Ru
 async def prepare_orchestrated_run(
     *,
     retrieve_result: RawRetrieval,
+    read_passage: CorpusPassageReader | None = None,
     warm: WorkspaceWarmer,
     models_runtime: AnswerModelRuntime,
     capabilities: AnswerCapabilityCoordinator,
@@ -133,6 +136,7 @@ async def prepare_orchestrated_run(
     timezone: str | None = None,
     lineage_loader: LineageResourceLoader | None = None,
     browsing: RunBrowsing | None = None,
+    on_browser_takeover_wait: Callable[[bool], Awaitable[None]] | None = None,
 ) -> OrchestratorRun:
     pinned_model_selectors(pinned_models)
     child_pins = {pin.role: pin for pin in pinned_models}
@@ -157,19 +161,53 @@ async def prepare_orchestrated_run(
         image_descriptions = list(pinned_image_descriptions)
         orchestrated_run: OrchestratorRun | None = None
 
-        async def retrieve_knowledge_base(search_query: str) -> RetrievalResult:
+        authorized_workspaces = tuple(workspaces)
+        default_filters = filters
+
+        async def retrieve_knowledge_base(
+            search_query: str,
+            *,
+            workspaces: Sequence[str] | None = None,
+            filters: MetadataFilter | None = None,
+            hl_keywords: Sequence[str] | None = None,
+            ll_keywords: Sequence[str] | None = None,
+        ) -> RetrievalResult:
             active_history = orchestrated_run.history if orchestrated_run is not None else history
+            selected_workspaces: Sequence[str]
+            if workspaces:
+                allowed = set(authorized_workspaces)
+                scoped = [ws for ws in workspaces if ws in allowed]
+                if not scoped:
+                    raise ValueError(
+                        "Requested workspaces are outside this conversation's authorized workspaces"
+                    )
+                selected_workspaces = scoped
+            else:
+                selected_workspaces = authorized_workspaces
+            effective_filters = _intersect_metadata_filters(default_filters, filters)
+            extra_retrieval_kwargs: dict[str, Any] = {}
+            if hl_keywords is not None:
+                extra_retrieval_kwargs["hl_keywords"] = hl_keywords
+            if ll_keywords is not None:
+                extra_retrieval_kwargs["ll_keywords"] = ll_keywords
             return await retrieve_result(
                 search_query,
                 bindings=bindings,
-                workspaces=workspaces,
+                workspaces=selected_workspaces,
                 conversation_history=active_history.messages,
                 retrieval=retrieval,
-                filters=filters,
+                filters=effective_filters,
                 query_images=resolved.current_images,
                 image_descriptions=image_descriptions,
                 model_profile=models.extract,
+                **extra_retrieval_kwargs,
             )
+
+        corpus_passage_reader = (
+            partial(read_passage, workspaces=authorized_workspaces)
+            if read_passage is not None
+            else None
+        )
 
         tool_model = models_runtime.live_tool_model(
             bindings,
@@ -217,7 +255,7 @@ async def prepare_orchestrated_run(
             )
         orchestrator = RunOrchestrator(
             context_factory=partial(ContextAssembler, began=began, timezone=timezone),
-            hosts=Hosts.of(CorpusHost(retrieve_knowledge_base)),
+            hosts=Hosts.of(CorpusHost(retrieve_knowledge_base, read_passage=corpus_passage_reader)),
             web=resolved.web_sources,
             registry=resolved.registry,
             browsing=browsing,
@@ -254,6 +292,7 @@ async def prepare_orchestrated_run(
             modules=modules,
             accepted=accepted,
             facts=facts,
+            on_browser_takeover_wait=on_browser_takeover_wait,
         )
         orchestrated_run = OrchestratorRun(
             orchestrator=orchestrator,
@@ -270,6 +309,83 @@ async def prepare_orchestrated_run(
         if resolved.registry is not None:
             await resolved.registry.aclose()
         raise
+
+
+def _canonical_custom_value(value: Any) -> str:
+    """Fold a custom metadata filter value identically to PostgreSQL canonical comparison."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value.strip().lower()
+    if isinstance(value, int | float):
+        return str(value).strip().lower()
+    return (
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).strip().lower()
+    )
+
+
+def _intersect_metadata_filters(
+    default_filters: MetadataFilter | None,
+    requested: MetadataFilter | None,
+) -> MetadataFilter | None:
+    """Intersect tool-supplied ``requested`` filters with conversation ``default_filters``.
+
+    Never allows a tool call to drop, relax, or overwrite any constrained field in
+    ``default_filters``; raises ``ValueError`` when the tool asks for a conflicting constraint.
+    """
+    if default_filters is None or default_filters.is_empty():
+        return requested
+    if requested is None or requested.is_empty():
+        return default_filters
+
+    merged: dict[str, Any] = {}
+    for field in ("filename", "file_extension", "title", "author"):
+        base = getattr(default_filters, field)
+        req = getattr(requested, field)
+        if base is None:
+            merged[field] = req
+        elif req is None:
+            merged[field] = base
+        elif base.strip().lower() != req.strip().lower():
+            raise ValueError(f"Filter '{field}' conflicts with this conversation's fixed filter")
+        else:
+            merged[field] = base
+
+    base_from = default_filters.creation_date_from
+    req_from = requested.creation_date_from
+    if base_from is not None and req_from is not None:
+        effective_from = max(base_from, req_from)
+    else:
+        effective_from = base_from if base_from is not None else req_from
+
+    base_to = default_filters.creation_date_to
+    req_to = requested.creation_date_to
+    if base_to is not None and req_to is not None:
+        effective_to = min(base_to, req_to)
+    else:
+        effective_to = base_to if base_to is not None else req_to
+
+    if effective_from is not None and effective_to is not None and effective_from > effective_to:
+        raise ValueError(
+            "Filter creation_date range conflicts with this conversation's fixed filter"
+        )
+    merged["creation_date_from"] = effective_from
+    merged["creation_date_to"] = effective_to
+
+    merged_custom: dict[str, Any] = dict(default_filters.custom or {})
+    for key, req_value in (requested.custom or {}).items():
+        if key in merged_custom:
+            if _canonical_custom_value(merged_custom[key]) != _canonical_custom_value(req_value):
+                raise ValueError(
+                    f"Filter custom.{key!r} conflicts with this conversation's fixed filter"
+                )
+        else:
+            merged_custom[key] = req_value
+    merged["custom"] = merged_custom or None
+
+    return MetadataFilter(**merged)
 
 
 def _agent_reasoning_request(

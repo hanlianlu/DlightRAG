@@ -25,7 +25,13 @@ from dlightrag.engine.agent.run.contract import (
     EvidenceBacking,
     RunServices,
     Shape,
+    ToolGroup,
     ToolTraits,
+)
+
+#: The line ``browser`` is listed under where it is loaded when wanted (ADR 0137).
+_BROWSER_GROUP = ToolGroup(
+    "A live web browser (open a site, click, fill in a form, sign in, take a screenshot)"
 )
 
 
@@ -81,9 +87,8 @@ class BrowserModule:
             may_register=pin.may_register,
             mailbox=pin.mailbox,
         )
-        return Declared(
-            (DeclaredTool(declaration, ToolTraits(evidence=EvidenceBacking("browser"))),)
-        )
+        traits = ToolTraits(evidence=EvidenceBacking("browser"))
+        return Declared((DeclaredTool(declaration, _BROWSER_GROUP, traits),))
 
     def bind(self, pin: BrowserPin, shape: Shape, run: RunServices) -> Bound:
         return Bound(
@@ -113,4 +118,5 @@ def browser_host(run: RunServices) -> BrowserToolHost:
         browsing.accounts,
         protected_digests=run.protected_digests,
         protected_index=run.protected_index,
+        on_takeover_wait=run.on_browser_takeover_wait,
     )

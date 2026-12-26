@@ -862,9 +862,82 @@ function hydrateSources() {
   });
 }
 
-// ---- what if: a slider over values the author sealed ------------------------------------------
+// ---- what if: sliders over values the author sealed --------------------------------------------
 
 let whatIfs = 0;
+
+/**
+ * A slider that moves over `stops`, one word a stop, and starts at `base`, which `baseLabel` names under the track:
+ * `moved` is called after the reader has moved or reset it. `at` is the stop it stands at, and `say` what a screen reader
+ * is told it has come to, after the stop's own word.
+ */
+function steppedSlider(labelText, stops, base, baseLabel, moved) {
+  const last = stops.length - 1;
+  whatIfs += 1;
+  const labelId = `whatif-${whatIfs}-label`;
+  const node = el('div', {class: 'slicer slicer-ready whatif', 'data-type': 'slider'});
+  const label = el('span', {class: 'slicer-label', id: labelId, text: labelText});
+  const reset = el('button', {type: 'button', class: 'slicer-reset', text: text.reset});
+  const shown = el('span', {class: 'slicer-value', 'aria-hidden': 'true'});
+  const input = el('input', {type: 'range', class: 'slicer-range', 'aria-labelledby': labelId, min: '0', max: String(last), step: '1'});
+  const baseMark = el('span', {class: 'whatif-base', text: baseLabel});
+  baseMark.style.setProperty('--at', String(base / last));
+  // A tick under the track for each stop the grid has, so the slider reads as the steps it moves in; the base's is longer.
+  const ticks = stops.map((stop, index) => {
+    const tick = el('i', {class: index === base ? 'whatif-tick whatif-tick-base' : 'whatif-tick'});
+    tick.style.setProperty('--at', String(index / last));
+    return tick;
+  });
+  const ends = el('span', {class: 'slicer-ends', 'aria-hidden': 'true'}, [
+    ...ticks,
+    el('span', {text: stops[0]}),
+    baseMark,
+    el('span', {text: stops[last]}),
+  ]);
+  const show = () => {
+    const at = Number(input.value);
+    input.style.setProperty('--ratio', String(at / last));
+    shown.textContent = stops[at];
+    reset.classList.toggle('on', at !== base);
+  };
+  const changed = () => {
+    show();
+    moved();
+  };
+  input.value = String(base);
+  input.addEventListener('input', changed);
+  reset.addEventListener('click', () => {
+    input.value = String(base);
+    changed();
+  });
+  node.append(el('div', {class: 'slicer-head'}, [label, reset, shown]), input, ends);
+  show();
+  return {
+    node,
+    at: () => Number(input.value),
+    say(words) {
+      input.setAttribute('aria-valuetext', [stops[Number(input.value)], ...words].join(', '));
+    },
+  };
+}
+
+/** The figures at a stop, set as the report's other readings are: the figure large, its name above it. `show` fills them
+ * and returns them as a screen reader is told them. */
+function whatIfReadout(names) {
+  const node = el('div', {class: 'kpis whatif-readout', 'data-size': 'wide'});
+  const values = names.map((name) => {
+    const value = el('b');
+    node.append(el('div', {class: 'kpi'}, [value, el('span', {text: name})]));
+    return value;
+  });
+  return {
+    node,
+    show: (figures) => values.map((value, index) => {
+      value.textContent = figures[index] ?? '';
+      return `${names[index]} ${value.textContent}`;
+    }),
+  };
+}
 
 /**
  * A table marked `data-whatif` is a grid of values someone worked out beforehand, one row for each position of one input:
@@ -880,60 +953,60 @@ function buildWhatIf(table) {
   if (!head || rows.length < 2 || head.cells.length < 2) return;
   const names = [...head.cells].map((cell) => cell.textContent.trim());
   const stops = rows.map((row) => [...row.cells].map((cell) => cell.textContent.trim()));
-  const last = stops.length - 1;
-  const base = Math.min(last, Math.max(0, Number.parseInt(table.getAttribute('data-base') || '0', 10) || 0));
-  whatIfs += 1;
-  const labelId = `whatif-${whatIfs}-label`;
-  const node = el('div', {class: 'slicer slicer-ready whatif', 'data-type': 'slider'});
-  const label = el('span', {class: 'slicer-label', id: labelId, text: table.getAttribute('data-label') || ''});
-  const reset = el('button', {type: 'button', class: 'slicer-reset', text: text.reset});
-  const shown = el('span', {class: 'slicer-value', 'aria-hidden': 'true'});
-  const input = el('input', {type: 'range', class: 'slicer-range', 'aria-labelledby': labelId, min: '0', max: String(last), step: '1'});
-  const baseMark = el('span', {class: 'whatif-base', text: table.getAttribute('data-base-label') || ''});
-  baseMark.style.setProperty('--at', String(base / last));
-  // A tick under the track for each stop the grid has, so the slider reads as the steps it moves in; the base's is longer.
-  const ticks = stops.map((stop, index) => {
-    const tick = el('i', {class: index === base ? 'whatif-tick whatif-tick-base' : 'whatif-tick'});
-    tick.style.setProperty('--at', String(index / last));
-    return tick;
-  });
-  const ends = el('span', {class: 'slicer-ends', 'aria-hidden': 'true'}, [
-    ...ticks,
-    el('span', {text: stops[0][0]}),
-    baseMark,
-    el('span', {text: stops[last][0]}),
-  ]);
-  // The figures at the stop, set as the report's other readings are: the figure large, its name above it.
-  const readout = el('div', {class: 'kpis whatif-readout', 'data-size': 'wide'});
-  const values = names.slice(1).map((name) => {
-    const value = el('b');
-    readout.append(el('div', {class: 'kpi'}, [value, el('span', {text: name})]));
-    return value;
-  });
-  const sync = () => {
-    const at = Number(input.value);
-    const stop = stops[at];
-    input.style.setProperty('--ratio', String(at / last));
-    shown.textContent = stop[0];
-    values.forEach((value, index) => {
-      value.textContent = stop[index + 1] ?? '';
-    });
-    input.setAttribute('aria-valuetext', [stop[0], ...names.slice(1).map((name, index) => `${name} ${stop[index + 1] ?? ''}`)].join(', '));
-    reset.classList.toggle('on', at !== base);
+  const base = Math.min(stops.length - 1, Math.max(0, Number.parseInt(table.getAttribute('data-base') || '0', 10) || 0));
+  const readout = whatIfReadout(names.slice(1));
+  const read = () => {
+    const at = slider.at();
+    slider.say(readout.show(stops[at].slice(1)));
     rows.forEach((row, index) => {
       if (index === at) row.setAttribute('data-current', 'true');
       else row.removeAttribute('data-current');
     });
   };
-  input.value = String(base);
-  input.addEventListener('input', sync);
-  reset.addEventListener('click', () => {
-    input.value = String(base);
-    sync();
-  });
-  node.append(el('div', {class: 'slicer-head'}, [label, reset, shown]), input, ends, readout);
-  (table.closest('details') || table.closest('.table-wrap') || table).before(node);
-  sync();
+  const slider = steppedSlider(
+    table.getAttribute('data-label') || '',
+    stops.map((stop) => stop[0]),
+    base,
+    table.getAttribute('data-base-label') || '',
+    read,
+  );
+  slider.node.append(readout.node);
+  (table.closest('details') || table.closest('.table-wrap') || table).before(slider.node);
+  read();
+}
+
+/** Set the data of one named series of a chart through the chart's own record, so that every later drawing of it (a change
+ * of theme, a resize, printing) has it; drawn at once, with nothing animating while a slider is dragged. */
+function setSeriesData(id, name, data) {
+  const record = charts.get(id);
+  const series = record && [record.spec.option.series].flat().find((s) => s && s.name === name);
+  if (!series || JSON.stringify(series.data) === JSON.stringify(data)) return;
+  series.data = data;
+  record.instant = true;
+  scheduleRender(record);
+}
+
+/**
+ * A block marked `data-scenario` holds, in one JSON script, several inputs that act together and what every combination of
+ * their stops comes to, worked out beforehand: `inputs` (each `label`, `stops` in words and the `base` stop), `base_label`,
+ * `names` of the readings, `readout` (their words for each combination, the first input the slowest) and, where charts follow
+ * them, `charts`, each the `chart` whose `series` of that name follows the `inputs` it names by their place, with `rows`, the
+ * series' data for each of their combinations. The runtime puts a slider an input and one readout there; a stop gives an index and the index the
+ * words and the rows, so nothing is computed here.
+ */
+function buildScenario(block) {
+  const data = parseJson(block.querySelector('script[type="application/json"]')?.textContent, null);
+  if (!data) return;
+  const readout = whatIfReadout(data.names);
+  const sliders = data.inputs.map((input) => steppedSlider(input.label, input.stops, input.base, data.base_label, () => read()));
+  const combination = (places) => places.reduce((index, at) => index * data.inputs[at].stops.length + sliders[at].at(), 0);
+  function read() {
+    const words = readout.show(data.readout[combination([...sliders.keys()])]);
+    for (const slider of sliders) slider.say(words);
+    for (const line of data.charts ?? []) setSeriesData(line.chart, line.series, line.rows[combination(line.inputs)]);
+  }
+  block.append(...sliders.map((slider) => slider.node), readout.node);
+  read();
 }
 
 // ---- the rest of the document ------------------------------------------------------------------
@@ -1071,6 +1144,7 @@ function hydrate() {
   readSlicers();
   labelCallouts();
   for (const table of doc.querySelectorAll('table[data-whatif]')) buildWhatIf(table);
+  for (const block of doc.querySelectorAll('[data-scenario]')) buildScenario(block);
   setupPages();
   setIndexForm();
   updateRelevance();

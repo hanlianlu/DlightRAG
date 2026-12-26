@@ -7,9 +7,11 @@ a Run is pinned to, what the store is asked to admit it under, and that nothing 
 replayed on a policy that cannot be read.
 """
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from dlightrag.application.answer.execution.input import (
     AnswerRunInput,
@@ -22,6 +24,10 @@ from dlightrag.application.policies.service import (
     RuntimePolicies,
     StoredPolicy,
 )
+from dlightrag.engine.agent.run.bindings import ConnectionSurface
+from dlightrag.engine.agent.session.plan import AgentRunPlan
+from dlightrag.engine.agent.tools.contracts import ToolDeclaration
+from dlightrag.engine.ai.settings import ModelSettings
 from dlightrag.engine.runtime.errors import IncompatibleActiveRunError
 from dlightrag.engine.runtime.records import RunCreation
 from tests.support.answer_service import (
@@ -32,6 +38,7 @@ from tests.support.answer_service import (
     run_record,
 )
 from tests.support.callers import ANONYMOUS, signed_in
+from tests.support.model_connections import static_source
 from tests.support.policy_store import InMemoryPolicyStore
 
 _INTERN = signed_in("intern@example.com")
@@ -240,3 +247,46 @@ async def test_a_continuation_is_accepted_under_the_policies_of_whoever_continue
     assert intern["envelope"].active_run_limit == 1
     assert lead["prepared_input"]["effort_ceiling"] == "max"
     assert lead["envelope"].active_run_limit is None
+
+
+class _Query(BaseModel):
+    query: str
+
+
+async def _connected(*, owner_id: str) -> Any:
+    """One enabled Connection with one tool, which every turn is offered."""
+    return SimpleNamespace(
+        tools=(ToolDeclaration("mcp__Notion__search", "Search.", _Query),),
+        bindings=(),
+        surface=(ConnectionSurface("a" * 32, "Notion", "Notion"),),
+        resource_tools_available=False,
+    )
+
+
+_CAN_LOAD = ModelSettings(
+    model="deepseek-flash", base_url="https://api.deepseek.com", api_family="response"
+)
+
+
+def _planned_tools(created: dict[str, Any]) -> set[str]:
+    plan = AgentRunPlan.from_payload(created["prepared_input"]["agent_run_plan"])
+    return {tool.name for tool in plan.tools}
+
+
+@pytest.mark.parametrize(
+    ("model", "loader"),
+    [(_CAN_LOAD, True), (ModelSettings(model="deepseek-flash"), False)],
+    ids=["a model that can", "a model that cannot"],
+)
+async def test_a_run_holds_the_loader_where_its_model_can_load(
+    model: ModelSettings, loader: bool
+) -> None:
+    store = FakeRunStore()
+    service = build_answer_service(store=store, bindings=static_source(model), bind_run=_connected)
+
+    await service.runs.create(request=answer_run_request(), owner_id=ANSWER_OWNER, caller=_LEAD)
+
+    planned = _planned_tools(store.created[0])
+    assert ("load_tools" in planned) is loader
+    # The Plan holds every tool, listed or declared.
+    assert {"mcp__Notion__search", "create_schedule"} <= planned

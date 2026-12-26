@@ -187,6 +187,56 @@ def _browser_payload(
                 # lets a reloaded trace keep counting instead of restarting from zero.
                 projected["elapsed_ms"] = _elapsed_ms_since(event.created_at)
             return projected
+        case "human_wait":
+            raw_prompt = payload.get("prompt")
+            prompt = (
+                mask_reader_strings(dict(raw_prompt), reader)
+                if isinstance(raw_prompt, Mapping)
+                else {}
+            )
+            return {
+                "type": "human_wait",
+                "wait_id": str(payload.get("wait_id") or ""),
+                "wait_kind": str(payload.get("wait_kind") or "ask_user"),
+                "prompt": prompt,
+                "expires_at": payload.get("expires_at"),
+                **(
+                    {"call_id": str(payload["call_id"])}
+                    if isinstance(payload.get("call_id"), str)
+                    else {}
+                ),
+                **(
+                    {"tool_name": str(payload["tool_name"])}
+                    if isinstance(payload.get("tool_name"), str)
+                    else {}
+                ),
+            }
+        case "human_wait_resolved":
+            return {
+                "type": "human_wait_resolved",
+                "wait_id": str(payload.get("wait_id") or ""),
+                "wait_kind": str(payload.get("wait_kind") or "ask_user"),
+                **(
+                    {"action": str(payload["action"])}
+                    if isinstance(payload.get("action"), str)
+                    else {}
+                ),
+                **(
+                    {"reason": str(payload["reason"])}
+                    if isinstance(payload.get("reason"), str)
+                    else {}
+                ),
+                **(
+                    {"call_id": str(payload["call_id"])}
+                    if isinstance(payload.get("call_id"), str)
+                    else {}
+                ),
+                **(
+                    {"tool_name": str(payload["tool_name"])}
+                    if isinstance(payload.get("tool_name"), str)
+                    else {}
+                ),
+            }
         case "memory_operation_settled":
             allowed = {
                 "body",

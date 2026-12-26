@@ -5,7 +5,7 @@
 ## Status
 
 Accepted and implemented. Owner-scoped Streamable-HTTP Personal MCP Connections, versioned Run bindings,
-database-linearized pre-dispatch authorization, flat whole-catalogue tool declarations, on-demand
+database-linearized pre-dispatch authorization, whole-catalogue tool availability, on-demand
 resource reads, and pinned server instructions are live.
 
 ## Context
@@ -52,20 +52,20 @@ impose competing demands on reliability, context capacity, and prompt-prefix sta
   Existing Effect Intent/Settlement, never-replay semantics, Run/Child leases, fencing, and cancellation
   remain the sole durable effect authority — there is no `InvocationPermit` table or second runtime.
 
-### 3. Flat Whole-Catalogue Tool Declaration and Visible Cost
+### 3. Whole-Catalogue Tool Surface and Visible Cost
 
-- **Declare every pinned tool whole**: Every enabled Connection's pinned tools
-  (`mcp__<connection>__<tool>`) are declared flat on every provider request. There is no `search_tools`
-  meta-tool, no progressive tool deferral, no per-Run declaration budget, and no per-tool filtering: the
-  model always sees every authorized tool, and the byte-stable tool array preserves provider prefix
-  caching ([ADR 0015](0015-prompt-prefix-stability-and-cache-anchored-accounting.md)). The size is bounded
-  at the owner instead: enabling a Connection past `max_enabled_tools` is refused
-  ([Connection policy](../personal-mcp-connections.md)).
-- **Transparent declaration cost**: The Connections projection computes `tool_count` and
-  `declaration_tokens` (using the runtime token estimator over the catalogue's tool definitions, shown
-  even while disabled). The Connection enable switch is the sole product control; acceptance measures the
-  full declared tool array against model capacity and refuses overfull Runs before admission rather than
-  truncating definitions.
+- **Hold every pinned tool**: Every enabled Connection's pinned tools (`mcp__<connection>__<tool>`) are in the Run's
+  Plan with their whole definitions. A request declares them all flat or, where [ADR
+  0137](0137-seldom-used-tools-are-listed-by-name-and-loaded-when-wanted.md) is in force, lists each by name and
+  declares it once the model loads it. Either way there is no `search_tools` meta-tool, no ranking, no per-Run
+  declaration budget and no per-tool filtering: the model is shown every authorized tool and chooses, and the tool
+  array that opens a Run's requests stays byte-stable for provider prefix caching ([ADR
+  0015](0015-prompt-prefix-stability-and-cache-anchored-accounting.md)). The size is bounded at the owner instead:
+  enabling a Connection past `max_enabled_tools` is refused ([Connection policy](../personal-mcp-connections.md)).
+- **Transparent declaration cost**: The Connections projection computes `tool_count` and `declaration_tokens` (using
+  the runtime token estimator over the catalogue's tool definitions, shown even while disabled). The Connection
+  enable switch is the sole product control; acceptance measures the definitions of every tool the Run holds, listed
+  or declared, against model capacity and refuses overfull Runs before admission rather than truncating definitions.
 
 ### 4. On-Demand MCP Resource Tools
 
@@ -102,10 +102,12 @@ The tool arguments and result contract are in
   pinned at acceptance while revoking a Connection or Grant stops subsequent network dispatch
   immediately; Settings exposes declaration token cost upfront and server documentation loads on demand
   without bloating every turn.
-- **Trade-offs and limits**: Large enabled catalogues pay their full declaration token cost on every
-  request; server instructions are remote-authored text whose prompt-injection risk is mitigated by
-  attribution and reference framing rather than eliminated; product network, transport, quota, and secret
-  policies may deny an authorized call but never grant user authority.
-- **Non-goals**: Global admin MCP catalogues, stdio or deployment-declared outbound MCP, progressive
-  `search_tools` deferral, MCP prompts and apps, resource subscriptions, and discovery-time resource
+- **Trade-offs and limits**: A large enabled catalogue weighs on every request with its full definitions where
+  they are declared whole, and with its list and what has been loaded under [ADR
+  0137](0137-seldom-used-tools-are-listed-by-name-and-loaded-when-wanted.md); server instructions are
+  remote-authored text whose prompt-injection risk is mitigated by attribution and reference framing rather
+  than eliminated; product network, transport, quota, and secret policies may deny an authorized call but
+  never grant user authority.
+- **Non-goals**: Global admin MCP catalogues, stdio or deployment-declared outbound MCP, a `search_tools`
+  search over the catalogue, MCP prompts and apps, resource subscriptions, and discovery-time resource
   pinning.

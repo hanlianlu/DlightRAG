@@ -23,8 +23,12 @@ from dlightrag.engine.agent.run.bindings import (
 )
 from dlightrag.engine.agent.run.resources.models import ResourceInput
 from dlightrag.engine.agent.session.plan import AgentRunPlan
+from dlightrag.engine.ai.bindings import Bindings
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
-from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
+from dlightrag.engine.ai.fingerprints import (
+    ModelInvocationFingerprint,
+    model_invocation_fingerprint,
+)
 from dlightrag.engine.ai.reasoning import (
     REASONING_LEVELS,
     ReasoningLevel,
@@ -544,6 +548,21 @@ def pinned_profiles(pins: tuple[PinnedModelProfile, ...]) -> dict[ChatModelSelec
     facts for each segment, so a change to the catalogue does not strand a replayable Run."""
     by_role = {item.role: item for item in pins}
     return {role: by_role[role].profile for role in pinned_model_selectors(pins)}
+
+
+def pin_model_profiles(
+    bindings: Bindings, profiles: Mapping[ChatModelSelector, ModelProfile]
+) -> tuple[PinnedModelProfile, ...]:
+    """What a Run is accepted with of each chat role's model, under one revision."""
+    return tuple(
+        PinnedModelProfile(
+            role=role,
+            fingerprint=model_invocation_fingerprint(bindings.options(role)),
+            profile=profiles[role],
+            reasoning_settings=model_reasoning_settings(bindings.options(role)),
+        )
+        for role in CHAT_MODEL_SELECTORS
+    )
 
 
 def child_model_guidance(

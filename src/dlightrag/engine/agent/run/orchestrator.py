@@ -8,8 +8,16 @@ writes the answer when it stops calling tools.
 import base64
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -27,23 +35,7 @@ from dlightrag.engine.agent.run.attachment_replay import (
     admit_durable_attachments,
     hydrate_attachment_messages,
 )
-from dlightrag.engine.agent.run.children.persistence import (
-    CancelChild,
-    ContinueChild,
-    CreateChildGuidance,
-    ExpireChildGuidance,
-    FinishChild,
-    ListChildGuidance,
-    ListChildren,
-    LoadChild,
-    LoadChildGuidance,
-    LoadChildTranscript,
-    PersistChild,
-    ReleaseChildren,
-    ReplyChildGuidance,
-    SteerChild,
-    WaitChildGuidance,
-)
+from dlightrag.engine.agent.run.children.persistence import ChildStore
 from dlightrag.engine.agent.run.children.subagents import (
     ChildContextSnapshot,
     ChildOutcome,
@@ -89,10 +81,12 @@ from dlightrag.engine.agent.run.resources.models import (
 )
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.run.session_notes import SESSION_NOTES_DEGRADED_KEY
+from dlightrag.engine.agent.run.tool_loading import OnDemandTools, put_back
 from dlightrag.engine.agent.session.entries import (
     AssistantMessageEntry,
     CompactionEntry,
     DeliveryWarningEntry,
+    SessionEntry,
 )
 from dlightrag.engine.agent.session.fold import (
     PriorTurns,
@@ -100,7 +94,11 @@ from dlightrag.engine.agent.session.fold import (
     project_session_messages,
 )
 from dlightrag.engine.agent.session.ids import EntryId, SessionId
-from dlightrag.engine.agent.session.operation import OperationCompleted, RunOperationState
+from dlightrag.engine.agent.session.operation import (
+    OperationCompleted,
+    OperationMeta,
+    RunOperationState,
+)
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.projection import (
     AgentInputOverflowError,
@@ -119,7 +117,7 @@ from dlightrag.engine.agent.session.runtime import (
 from dlightrag.engine.agent.skill_delivery import DeliveryFindings, DeliveryLedger
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.agent.skill_reads import (
-    sealed_skills_from_events,
+    attached_files_from_events,
     skill_loads_from_events,
 )
 from dlightrag.engine.agent.skills import SkillsBundle
@@ -130,7 +128,6 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolModelFunc,
     ToolResult,
     ToolRuntime,
-    declaration_tokens,
 )
 from dlightrag.engine.agent.tools.files import (
     PreparedImageAttachment,
@@ -144,11 +141,11 @@ from dlightrag.engine.ai.capacity import (
     ModelProfile,
 )
 from dlightrag.engine.ai.media import decode_image_base64, detect_image_mime
-from dlightrag.engine.ai.messages import AssistantTurn, ToolDefinition
+from dlightrag.engine.ai.messages import LOAD_TOOLS, AssistantTurn, ToolDefinition
 from dlightrag.engine.ai.providers.base import provider_input_tokens, usage_counters
 from dlightrag.engine.ai.replay import strip_message_thinking_blocks
 from dlightrag.engine.ai.telemetry import Telemetry
-from dlightrag.engine.ai.tokens import estimate_messages_tokens
+from dlightrag.engine.ai.tokens import declaration_tokens, estimate_messages_tokens
 from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceLedger
 from dlightrag.engine.evidence.model import EvidenceItem
 from dlightrag.engine.runtime.agentspace import AgentspaceStore, SessionNoteRecord
@@ -179,6 +176,8 @@ class PreparedRun:
     model_func: ToolModelFunc
     stream_model_func: StreamModel | None
     model_profile: ModelProfile
+    #: The tools the Session holds and no request declares, loaded when wanted (ADR 0137).
+    on_demand: OnDemandTools = OnDemandTools()
     attachment_snapshots: dict[str, bytes] = field(default_factory=dict)
     attachment_admissions: dict[str, int] = field(default_factory=dict)
     inherited_attachment_admissions: dict[str, int] = field(default_factory=dict)
@@ -189,6 +188,12 @@ class PreparedRun:
     stop_reason: str = "model_stop"
     last_turn: ExecutedTurn | None = None
     streamed_terminal_text: str | None = None
+
+    @property
+    def declared(self) -> list[ToolDefinition]:
+        """The definitions every request states: the Session's tools but those loaded when wanted."""
+        late = set(self.on_demand.names)
+        return [tool.definition for tool in self.tools if tool.name not in late]
 
 
 @dataclass(slots=True)
@@ -261,6 +266,7 @@ class RunOrchestrator:
         modules: Registry,
         accepted: Accepted,
         facts: RunFacts = RunFacts(),
+        on_browser_takeover_wait: Callable[[bool], Awaitable[None]] | None = None,
     ) -> None:
         self._context_factory = context_factory
         self._hosts = hosts
@@ -274,6 +280,7 @@ class RunOrchestrator:
         self._modules = modules
         self._accepted = accepted
         self._facts = facts
+        self._on_browser_takeover_wait = on_browser_takeover_wait
         #: What the Run's Modules close at its end: the Session the Run itself composed last.
         #: The Modules the Run's own Session holds and what they close from at its end.
         self._held: tuple[dict[str, object], RunServices] | None = None
@@ -322,21 +329,7 @@ class RunOrchestrator:
         parent_session_id: SessionId,
         run_id: str,
         owner_id: str,
-        persist: PersistChild,
-        load_child: LoadChild,
-        list_children: ListChildren,
-        load_transcript: LoadChildTranscript,
-        finish_child: FinishChild,
-        request_cancel: CancelChild,
-        release_children: ReleaseChildren,
-        steer_child: SteerChild,
-        continue_child: ContinueChild,
-        reply_guidance: ReplyChildGuidance,
-        create_guidance: CreateChildGuidance,
-        load_guidance: LoadChildGuidance,
-        wait_guidance: WaitChildGuidance,
-        expire_guidance: ExpireChildGuidance,
-        list_guidance: ListChildGuidance,
+        store: ChildStore,
         prepare_dispatch: Callable[
             [SessionId, ChildRequest, ChildContextSnapshot], Mapping[str, Any]
         ],
@@ -350,21 +343,7 @@ class RunOrchestrator:
         self._subagent_host.parent_session_id = parent_session_id
         self._subagent_host.run_id = run_id
         self._subagent_host.owner_id = owner_id
-        self._subagent_host.persist = persist
-        self._subagent_host.load_child = load_child
-        self._subagent_host.list_children = list_children
-        self._subagent_host.load_transcript = load_transcript
-        self._subagent_host.finish_child = finish_child
-        self._subagent_host.request_cancel = request_cancel
-        self._subagent_host.release_children = release_children
-        self._subagent_host.steer_child = steer_child
-        self._subagent_host.continue_child = continue_child
-        self._subagent_host.reply_guidance = reply_guidance
-        self._subagent_host.create_guidance = create_guidance
-        self._subagent_host.load_guidance = load_guidance
-        self._subagent_host.wait_guidance = wait_guidance
-        self._subagent_host.expire_guidance = expire_guidance
-        self._subagent_host.list_guidance = list_guidance
+        self._subagent_host.store = store
         self._subagent_host.prepare_dispatch = prepare_dispatch
         self._subagent_host.run_child = run_child
         self._subagent_host.check_cancelled = check_cancelled
@@ -373,8 +352,14 @@ class RunOrchestrator:
         self,
         run: PreparedRun,
         runtime_context: RuntimeContext,
+        *,
+        include_parent_context: bool = True,
     ) -> None:
-        """Capture the exact parent ancestry handed to a spawned Child."""
+        """Capture the exact parent ancestry handed to a spawned Child.
+
+        When ``include_parent_context`` is False (every spawned child is ``isolated``),
+        skips projecting parent messages and serializing parent evidence so spawns remain O(1).
+        """
         if (
             self._subagent_host is None
             or runtime_context.session_id != self._subagent_host.parent_session_id
@@ -384,10 +369,17 @@ class RunOrchestrator:
         parent_entry_id = lane.head_entry_id
         if parent_entry_id is None:
             raise RuntimeError("Child ContextSnapshot requires a parent Entry")
-        selected = replace(
-            runtime_context.snapshot,
-            selected_lane_id=runtime_context.lane_id,
-        )
+        if not include_parent_context:
+            self._subagent_host.context_snapshot = ChildContextSnapshot.from_values(
+                parent_session_id=runtime_context.session_id,
+                parent_entry_id=parent_entry_id,
+                depth=self._subagent_host.depth,
+                messages=[],
+                evidence_state=None,
+                attachment_occurrences=(),
+            )
+            return
+        selected = runtime_context.snapshot.with_selected_lane(runtime_context.lane_id)
         # The turn that is spawning has Tool Calls without outputs yet, and a provider
         # refuses a request that holds one, so a Child inherits what the parent has settled.
         settled = selected.tree.settled_ancestry(runtime_context.lane_id)
@@ -482,6 +474,11 @@ class RunOrchestrator:
         lines = ledger.no_skill_delivery() if preview is None else preview.lines()
         return DeliveryFindings(lines=lines, unsealed_labels=labels)
 
+    def withdraw_attestations(self, refused: Collection[str]) -> tuple[str, ...]:
+        """The labels an answer must open with because the delivery refused an attested file."""
+        ledger = self._delivery_ledger
+        return () if ledger is None else ledger.withdraw_attestations(refused)
+
     def bind_recall(
         self,
         *,
@@ -492,6 +489,10 @@ class RunOrchestrator:
         self._memory_text = initial_memory
         self._recall_skill = recall_skill
         self._skill_memories.clear()
+
+    def set_initial_memory(self, initial_memory: str) -> None:
+        """Install Run-start recalled memory after composing tools once."""
+        self._memory_text = initial_memory
 
     async def _recall_for_skill(self, skill: str) -> str:
         """Recall Skill-scoped memories once when ``load_skill`` activates ``skill``."""
@@ -555,7 +556,8 @@ class RunOrchestrator:
         the Run holds instead of asking for the same compaction again.
         """
         self._record_working_fold(run, runtime_context.snapshot)
-        tool_schema_tokens = declaration_tokens(tool.definition for tool in run.tools)
+        declared = run.declared
+        tool_schema_tokens = declaration_tokens(declared)
         # Anchor on what the provider billed for the previous request before
         # measuring this one: the estimator's undercount is the only input error
         # nothing else absorbs.
@@ -610,7 +612,7 @@ class RunOrchestrator:
             plan_digest=runtime_context.meta.plan_digest,
             model_role=run.model_role,
             messages=messages,
-            tools=[asdict(tool.definition) for tool in run.tools],
+            tools=[asdict(definition) for definition in declared],
             tool_choice="none" if wrap_up else "auto",
             max_tokens=max_tokens,
             stable_prefix=composed.stable_prefix,
@@ -668,7 +670,7 @@ class RunOrchestrator:
                 tail_target_tokens=tail,
                 accounted_before=(
                     run.context.corrected_input_tokens(evidence=run.evidence, working=run.working)
-                    + declaration_tokens(tool.definition for tool in run.tools)
+                    + declaration_tokens(run.declared)
                 ),
                 durable_handles=await self._continuation_handles(run),
                 run_notes=await self._session_note_names(),
@@ -825,6 +827,7 @@ class RunOrchestrator:
         *,
         session_runs: Iterable[Iterable[tuple[str, Mapping[str, Any]]]] = (),
         retained_from: int | None = None,
+        snapshot: Any = None,
     ) -> None:
         """Give a new attempt's fresh ledger what the Session's earlier records hold.
 
@@ -839,11 +842,14 @@ class RunOrchestrator:
         entry of the Session the branch the Run continues still holds verbatim after a compaction, or
         ``None`` where it was never compacted: a body given before it is summarized away, so the model
         is handed the SKILL.md again if it loads the Skill again, and one given from it on is still in
-        front of the model and is not repeated.
+        front of the model and is not repeated. ``snapshot`` supplies the Session graph ancestry so
+        durable bash verifier commands survive worker restarts and deferrals without truncation.
         """
         if self._delivery_ledger is not None and self._skills is not None:
             recorded = tuple(events)
             earlier = tuple(tuple(run) for run in session_runs)
+            graph = getattr(snapshot, "graph", None) if snapshot is not None else None
+            ancestry: Sequence[SessionEntry] = graph.ancestry() if graph is not None else ()
             self._delivery_ledger.restore_session(earlier)
             # The file a Skill keeps the Session's source access in is the Session's, so a Skill an
             # earlier Run activated has it kept here without a second load.
@@ -852,9 +858,12 @@ class RunOrchestrator:
                 (call for run in earlier for call in skill_loads_from_events(run)),
             )
             self._skills.restore_loads(self._delivery_ledger, skill_loads_from_events(recorded))
-            self._delivery_ledger.restore_run(recorded)
-            for skill in sealed_skills_from_events(recorded):
-                self._delivery_ledger.record_sealed_attestation(skill)
+            self._delivery_ledger.restore_run(recorded, ancestry=ancestry)
+            for file in attached_files_from_events(recorded):
+                if file.sealed_skill:
+                    self._delivery_ledger.record_sealed_attestation(
+                        file.sealed_skill, file.resource_id
+                    )
             if retained_from is not None:
                 self._delivery_ledger.record.void_shown(retained_from=retained_from)
 
@@ -884,6 +893,9 @@ class RunOrchestrator:
         skills = self._skills
         self._delivery_ledger = None if skills is None else DeliveryLedger()
         tools, composition = self._compose_tools(evidence, trace, child=False)
+        on_demand = OnDemandTools.among(
+            (tool.definition for tool in tools), composition.shape.on_demand
+        )
         return PreparedRun(
             context=self._context_factory(
                 model_profile=self._model_profile,
@@ -905,8 +917,10 @@ class RunOrchestrator:
                 run_notes=writes_run_notes(tool.name for tool in tools),
                 references=composition.reference_texts(),
                 session_notes=self._session_notes,
+                on_demand=on_demand,
             ),
             tools=tools,
+            on_demand=on_demand,
             evidence=evidence,
             working=WorkingContextProjection(),
             trace=trace,
@@ -998,6 +1012,10 @@ class RunOrchestrator:
             tool_names=request.tools,
             child_session_id=child_session_id,
             model_profile=child_profile,
+            model=child_model,
+        )
+        on_demand = OnDemandTools.among(
+            (tool.definition for tool in tools), composition.shape.on_demand
         )
         history = PriorTurns()
         if request.context == "parent":
@@ -1038,8 +1056,10 @@ class RunOrchestrator:
                         else ""
                     )
                 ),
+                on_demand=on_demand,
             ),
             tools=tools,
+            on_demand=on_demand,
             evidence=evidence,
             working=WorkingContextProjection(),
             trace=trace,
@@ -1059,39 +1079,14 @@ class RunOrchestrator:
 
     def _record_working_fold(self, run: PreparedRun, snapshot: Any) -> None:
         """Replace the working with the projection-retained fold plus its summary."""
-        projection = snapshot.active_projection
         graph = getattr(snapshot, "graph", None)
-        entries = graph.ancestry() if graph is not None else snapshot.entries
-        messages = project_session_messages(entries, projection)
-        hydrate_attachment_messages(
-            messages,
-            run.attachment_snapshots,
-            admissions=run.attachment_admissions,
+        run.working = working_fold(
+            graph.ancestry() if graph is not None else snapshot.entries,
+            snapshot.active_projection,
+            run.on_demand,
+            attachment_snapshots=run.attachment_snapshots,
+            attachment_admissions=run.attachment_admissions,
         )
-        working = WorkingContextProjection()
-        if isinstance(projection, ContextProjection) and projection.summary is not None:
-            # The fold opens with the summary that replaced the covered prefix; kept
-            # apart, it tells the request where that prefix ended.
-            working.summarize(messages.pop(0))
-        self._record_exchanges(working, messages)
-        run.working = working
-
-    @staticmethod
-    def _record_exchanges(
-        working: WorkingContextProjection, messages: list[dict[str, Any]]
-    ) -> None:
-        exchanges: list[list[dict[str, Any]]] = []
-        current: list[dict[str, Any]] = []
-        for message in messages:
-            if message.get("role") == "assistant" and message.get("tool_calls") and current:
-                exchanges.append(current)
-                current = [message]
-            else:
-                current.append(message)
-        if current:
-            exchanges.append(current)
-        for exchange in exchanges:
-            working.record(exchange)
 
     def sealed_artifact_names(self) -> frozenset[str]:
         """The built-in Skills' declared sealed artifact names, as machine-artifact exemptions.
@@ -1117,6 +1112,7 @@ class RunOrchestrator:
         tool_names: tuple[str, ...] | None = None,
         child_session_id: str = "",
         model_profile: ModelProfile | None = None,
+        model: ToolModelFunc | None = None,
     ) -> tuple[list[AgentTool], Composition]:
         """Compose one Session's tools from the Modules the Run holds, and bind them."""
         subagent_host = self._subagent_host
@@ -1168,6 +1164,7 @@ class RunOrchestrator:
             ),
             completion_refusal=self.goal_completion_refusal,
             recall_skill=self._recall_for_skill if self._recall_skill is not None else None,
+            on_browser_takeover_wait=(None if child else self._on_browser_takeover_wait),
         )
         # Membership is composition's, and exactly one place decides it: a Child's default and
         # the ceiling an explicit request narrows within (ADR 0019).
@@ -1176,7 +1173,14 @@ class RunOrchestrator:
             # Held before anything composes, so a Session that fails to compose still closes what
             # the Run's Modules did; the last of the Run's own Sessions is the one that closes.
             self._held = (pins, run)
-        composition = compose(self._modules, pins, child=child, tool_names=tool_names)
+        # A Run loads its tools when it was accepted with the loader, whatever the policy says now; a
+        # Child of it does where its own model can.
+        loading = any(tool.name == LOAD_TOOLS for tool in self._accepted.plan.tools) and (
+            not child or getattr(model, "loads_tools", False) is True
+        )
+        composition = compose(
+            self._modules, pins, child=child, tool_names=tool_names, loading=loading
+        )
         return bind(self._modules, pins, composition, run), composition
 
     def _protected_digests(self) -> frozenset[str]:
@@ -1283,20 +1287,55 @@ class RunOrchestrator:
             raise RunInputOverflowError(str(exc)) from exc
 
 
+def working_fold(
+    entries: Sequence[SessionEntry],
+    projection: object | None,
+    on_demand: OnDemandTools,
+    *,
+    attachment_snapshots: Mapping[str, bytes] | None = None,
+    attachment_admissions: Mapping[str, int] | None = None,
+) -> WorkingContextProjection:
+    """The transcript of a Session's entries under its active projection, as a Run's next request
+    holds it: the summary that replaced the covered prefix, what the harness puts back after it
+    (ADR 0137), and the retained exchanges."""
+    messages = project_session_messages(entries, projection)
+    hydrate_attachment_messages(
+        messages, attachment_snapshots or {}, admissions=attachment_admissions
+    )
+    working = WorkingContextProjection()
+    if isinstance(projection, ContextProjection) and projection.summary is not None:
+        # The fold opens with the summary that replaced the covered prefix; kept
+        # apart, with what the harness puts back after it, it tells the request
+        # where that prefix ended.
+        working.summarize(messages.pop(0), *put_back(entries, projection, on_demand))
+    exchange: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") == "assistant" and message.get("tool_calls") and exchange:
+            working.record(exchange)
+            exchange = []
+        exchange.append(message)
+    if exchange:
+        working.record(exchange)
+    return working
+
+
 def _compaction_attempt_limit(runtime_context: RuntimeContext) -> int:
     """The attempts the Run's pinned Plan allows one compaction."""
-    return AgentRunPlan.from_payload(
-        json.loads(runtime_context.meta.plan_json)
-    ).compaction_attempt_limit
+    meta = runtime_context.meta
+    if isinstance(meta, OperationMeta):
+        return meta.plan.compaction_attempt_limit
+    return AgentRunPlan.from_payload(json.loads(meta.plan_json)).compaction_attempt_limit
 
 
 def _pinned_protected_tools(runtime_context: RuntimeContext) -> frozenset[str]:
     """Tools declared ``compactable=False`` in the Run's pinned Plan."""
-    plan_json = runtime_context.meta.plan_json
+    meta = runtime_context.meta
+    if isinstance(meta, OperationMeta):
+        return meta.plan.compact_protected_tools
+    plan_json = meta.plan_json
     if not isinstance(plan_json, str):
         return frozenset()
-    plan = AgentRunPlan.from_payload(json.loads(plan_json))
-    return frozenset(tool.name for tool in plan.tools if not tool.compactable)
+    return AgentRunPlan.from_payload(json.loads(plan_json)).compact_protected_tools
 
 
 def fresh_prompt_cache() -> dict[str, int]:

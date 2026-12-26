@@ -4,6 +4,7 @@
 import asyncio
 import datetime
 import logging
+import uuid
 from collections.abc import (
     Callable,
     Mapping,
@@ -31,11 +32,13 @@ from dlightrag.application.answer.execution.assembly import (
 from dlightrag.application.answer.execution.contracts import (
     AnswerExecutionStore,
     AnswerExecutorSettings,
+    CorpusPassageReader,
     RawRetrieval,
     WorkspaceWarmer,
 )
 from dlightrag.application.answer.execution.driver import (
     AgentRunDriver,
+    HumanWaitPause,
     ProducedAnswer,
     RunContext,
 )
@@ -45,6 +48,7 @@ from dlightrag.application.answer.execution.input import (
     pinned_profiles,
     validate_active_answer_input,
 )
+from dlightrag.application.answer.human_wait_notices import HumanWaitNotifier
 from dlightrag.application.answer.model_runtime import AnswerModelRuntime
 from dlightrag.application.answer.resources.resolver import (
     AnswerResourceResolver,
@@ -86,7 +90,8 @@ from dlightrag.engine.agent.run.lanes import (
     read_session_view,
     record_fork_point,
 )
-from dlightrag.engine.agent.run.phases import PREPARING
+from dlightrag.engine.agent.run.phases import PREPARING, WAITING_FOR_HUMAN
+from dlightrag.engine.agent.run.resources.lineage import LineageResourceLoader
 from dlightrag.engine.agent.run.session_notes import (
     SESSION_NOTES_DEGRADED_KEY,
 )
@@ -97,6 +102,7 @@ from dlightrag.engine.agent.session.ids import (
     LaneId,
     SessionId,
 )
+from dlightrag.engine.agent.session.operation import HumanWaitKind
 from dlightrag.engine.agent.session.repository import (
     AgentSessionSnapshot,
 )
@@ -163,6 +169,7 @@ class _Attempt:
     through it the view of the Session the attempt settled, which its Fork Point is taken from."""
 
     driver: AgentRunDriver | None = None
+    human_wait_started: bool = False
 
     @property
     def settled_snapshot(self) -> AgentSessionSnapshot | None:
@@ -179,6 +186,7 @@ class AnswerExecutor:
         blob_store: RunBlobReader,
         warm: WorkspaceWarmer,
         retrieve: RawRetrieval,
+        read_passage: CorpusPassageReader | None = None,
         models: AnswerModelRuntime,
         capabilities: AnswerCapabilityCoordinator,
         resources: AnswerResourceResolver,
@@ -197,6 +205,7 @@ class AnswerExecutor:
         skills_bundle_factory: SkillsBundleFactory | None = None,
         protected_index: Callable[[], ProtectedTextIndex] | None = None,
         browser: AgentBrowserBinding | None = None,
+        human_wait_notifier: HumanWaitNotifier | None = None,
         now: Callable[[], datetime.datetime] | None = None,
         on_dependency_unavailable: DependencyStateCallback | None = None,
         on_dependency_recovered: DependencyStateCallback | None = None,
@@ -205,6 +214,7 @@ class AnswerExecutor:
         self._blob_store = blob_store
         self._warm = warm
         self._retrieve_result = retrieve
+        self._read_passage = read_passage
         self._models = models
         self._capabilities = capabilities
         self._resources = resources
@@ -228,6 +238,7 @@ class AnswerExecutor:
         #: in a lazy accessor so this process builds the index only when one is validated.
         self._protected_index = protected_index
         self._browser = browser
+        self._human_wait_notifier = human_wait_notifier
         self._now = now or (lambda: datetime.datetime.now(datetime.UTC))
         self._on_dependency_unavailable = on_dependency_unavailable
         self._on_dependency_recovered = on_dependency_recovered
@@ -277,6 +288,7 @@ class AnswerExecutor:
                             await self._record_partial_usage(
                                 session, run_trace, attempt, include_answer=True
                             )
+                            await self._resolve_human_wait_notice_if_present(session, attempt)
                         run_trace.update(
                             level="DEFAULT",
                             output={
@@ -292,6 +304,7 @@ class AnswerExecutor:
                             await self._record_partial_usage(
                                 session, run_trace, attempt, include_answer=True
                             )
+                            await self._resolve_human_wait_notice_if_present(session, attempt)
                             run_trace.update(level="DEFAULT", output={"outcome": "cancelled"})
                             await self._record_fork_point(session, run_trace, attempt)
                             raise RunCancellationObserved from None
@@ -304,6 +317,7 @@ class AnswerExecutor:
                         # the kind is already classified here; naming it on the root
                         # saves an alert from reading it back out of the message.
                         await self._record_partial_usage(session, run_trace, attempt)
+                        await self._resolve_human_wait_notice_if_present(session, attempt)
                         run_trace.update(error_kind=exc.kind)
                         await self._record_fork_point(session, run_trace, attempt)
                         raise
@@ -311,6 +325,7 @@ class AnswerExecutor:
                         # A failure the coordinator will terminalize is still a state
                         # a Fork may branch from: record before it is written.
                         await self._record_partial_usage(session, run_trace, attempt)
+                        await self._resolve_human_wait_notice_if_present(session, attempt)
                         await self._record_fork_point(session, run_trace, attempt)
                         raise
                     if isinstance(outcome, Deferred | WaitingForRepair):
@@ -351,6 +366,19 @@ class AnswerExecutor:
                 partial["answer"] = raw_text
         if partial:
             session.record_partial_result(partial)
+
+    async def _resolve_human_wait_notice_if_present(
+        self, session: RunSession, attempt: _Attempt
+    ) -> None:
+        if self._human_wait_notifier is None:
+            return
+        if attempt.human_wait_started or (
+            isinstance(session.checkpoint, Mapping) and "human_wait" in session.checkpoint
+        ):
+            await self._human_wait_notifier.wait_resolved(
+                owner_id=session.owner_id,
+                run_id=session.run_id,
+            )
 
     async def _record_fork_point(
         self, session: RunSession, run_trace: Observation, attempt: _Attempt
@@ -481,11 +509,63 @@ class AnswerExecutor:
         history: PriorTurns,
         model_profiles: Mapping[ChatModelSelector, ModelProfile],
         fetched_buffer: FetchedResourceBuffer,
-        agent_session_id: SessionId,
+        lineage: LineageResourceLoader | None,
     ) -> OrchestratorRun:
         """Assemble the Run from the collaborators this executor holds."""
+        notifier = self._human_wait_notifier
+        takeover_waiters = 0
+        active_takeover_wait_id: str | None = None
+
+        async def _on_takeover_wait(waiting: bool) -> None:
+            nonlocal takeover_waiters, active_takeover_wait_id
+            if waiting:
+                takeover_waiters += 1
+                if takeover_waiters != 1:
+                    return
+                wait_id = f"browser-takeover:{uuid.uuid4()}"
+                active_takeover_wait_id = wait_id
+                if notifier is not None:
+                    await notifier.wait_started(
+                        owner_id=session.owner_id,
+                        run_id=session.run_id,
+                        wait_kind="browser_takeover",
+                    )
+                await session.emit_tool_event(
+                    "human_wait",
+                    {
+                        "wait_id": wait_id,
+                        "wait_kind": "browser_takeover",
+                        "prompt": {"reason": "Browser control is held by the user."},
+                        "tool_name": "browser",
+                    },
+                )
+            else:
+                takeover_waiters = max(0, takeover_waiters - 1)
+                if takeover_waiters != 0:
+                    return
+                wait_id = active_takeover_wait_id or f"browser-takeover:{session.run_id}"
+                active_takeover_wait_id = None
+                try:
+                    await session.emit_tool_event(
+                        "human_wait_resolved",
+                        {
+                            "wait_id": wait_id,
+                            "wait_kind": "browser_takeover",
+                            "action": "hand_back",
+                            "reason": "responded",
+                            "tool_name": "browser",
+                        },
+                    )
+                finally:
+                    if notifier is not None:
+                        await notifier.wait_resolved(
+                            owner_id=session.owner_id,
+                            run_id=session.run_id,
+                        )
+
         return await prepare_orchestrated_run(
             retrieve_result=self._retrieve_result,
+            read_passage=self._read_passage,
             warm=self._warm,
             models_runtime=self._models,
             capabilities=self._capabilities,
@@ -513,19 +593,14 @@ class AnswerExecutor:
             accepted=accepted,
             began=session.started_at,
             timezone=request.timezone,
-            lineage_loader=lineage_loader(
-                self._store,
-                self._blob_store,
-                session,
-                agent_session_id,
-                adoption=self._settings.lineage_adoption,
-            ),
+            lineage_loader=lineage,
             skills=(
                 self._skills_bundle_factory(session.owner_id, request.requested_skill)
                 if self._skills_bundle_factory is not None
                 else None
             ),
             browsing=browsing,
+            on_browser_takeover_wait=_on_takeover_wait,
         )
 
     async def _claim_agentspace(
@@ -636,6 +711,13 @@ class AnswerExecutor:
         accepted = Accepted(prepared=session.prepared_input or {}, plan=plan)
         fetched_buffer = FetchedResourceBuffer()
         facts = await self._run_facts(session, request, accepted, agent_session_id)
+        lineage = lineage_loader(
+            self._store,
+            self._blob_store,
+            session,
+            agent_session_id,
+            adoption=self._settings.lineage_adoption,
+        )
         browsing = run_browsing(self._browser, session)
         agent_browser = None if browsing is None else browsing.browser
         try:
@@ -649,7 +731,7 @@ class AnswerExecutor:
                 history=projected_history,
                 model_profiles=model_profiles,
                 fetched_buffer=fetched_buffer,
-                agent_session_id=agent_session_id,
+                lineage=lineage,
             )
         except BaseException:
             if agent_browser is not None:
@@ -680,14 +762,40 @@ class AnswerExecutor:
                     lane_id=agent_lane_id,
                     canonical_snapshot=view.canonical,
                     attachments=attachments,
+                    lineage=lineage,
                     store=self._store,
                     blob_store=self._blob_store,
                     telemetry=self._telemetry,
                     memory=self._memory,
                     may_recall=recall_allowed(facts),
                 )
+                notifier = self._human_wait_notifier
+
+                async def _on_human_wait_started(wait_kind: HumanWaitKind) -> None:
+                    attempt.human_wait_started = True
+                    if notifier is not None:
+                        await notifier.wait_started(
+                            owner_id=session.owner_id,
+                            run_id=session.run_id,
+                            wait_kind=wait_kind,
+                        )
+
+                async def _on_human_wait_resolved(_wait_id: str) -> None:
+                    if notifier is not None:
+                        await notifier.wait_resolved(
+                            owner_id=session.owner_id,
+                            run_id=session.run_id,
+                        )
+
                 driver = AgentRunDriver(
-                    context, agent_browser=agent_browser, fetched_buffer=fetched_buffer
+                    context,
+                    agent_browser=agent_browser,
+                    fetched_buffer=fetched_buffer,
+                    on_human_wait_started=_on_human_wait_started,
+                    on_human_wait_resolved=(
+                        _on_human_wait_resolved if notifier is not None else None
+                    ),
+                    now=self._now,
                 )
                 attempt.driver = driver
                 await open_lane(repository, session, request, view)
@@ -704,6 +812,30 @@ class AnswerExecutor:
                     },
                 ) as generation_trace:
                     produced = await driver.run(claimed)
+                    if isinstance(produced, HumanWaitPause):
+                        run_trace.update(
+                            output={
+                                "outcome": "waiting_for_human",
+                                "wait_id": produced.wait_id,
+                                "wait_kind": produced.wait_kind,
+                            }
+                        )
+                        return Deferred(
+                            checkpoint={
+                                "human_wait": {
+                                    "wait_id": produced.wait_id,
+                                    "wait_kind": produced.wait_kind,
+                                    "prompt": dict(produced.prompt_payload),
+                                    "expires_at": produced.expires_at.astimezone(
+                                        datetime.UTC
+                                    ).isoformat(),
+                                    "call_id": produced.call_id,
+                                    "tool_name": produced.tool_name,
+                                }
+                            },
+                            next_attempt_at=produced.expires_at,
+                            phase=WAITING_FOR_HUMAN,
+                        )
                     stored = await self._finish(
                         context, driver, produced, generation_trace, run_trace, query_reasoning_keys
                     )

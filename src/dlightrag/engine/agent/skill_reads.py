@@ -43,14 +43,17 @@ LOAD_SKILL_TOOL = "load_skill"
 #: The Tool whose call reads a file, a Skill's document included.
 READ_TOOL = "read"
 
-#: The Tool whose call reports the gate's sealed attestation (``FACT_SEALED_SKILL``).
+#: The Tool whose call reports what it checked and what a gate attested of it.
 ATTACH_ARTIFACT_TOOL = "attach_artifact"
 
-#: The one progress fact (``TOOL_PROGRESS_FACT_KEYS`` in ``tools/contracts.py`` is the forwarding
-#: allow-list and a test holds the two together): ``attach_artifact`` reports the Skills whose gate
-#: attested what it attached.
+#: The progress facts (``TOOL_PROGRESS_FACT_KEYS`` in ``tools/contracts.py`` is the forwarding
+#: allow-list and a test holds the two together). ``attach_artifact`` reports one update for each
+#: file of the closure it accepted: the file's resource id, the digest of the bytes it checked,
+#: and the Skill whose gate attested those bytes where one did.
+FACT_ATTACHED_FILE = "attached_file"
+FACT_ATTACHED_DIGEST = "attached_digest"
 FACT_SEALED_SKILL = "sealed_skill"
-FACT_KEYS = frozenset({FACT_SEALED_SKILL})
+FACT_KEYS = frozenset({FACT_ATTACHED_FILE, FACT_ATTACHED_DIGEST, FACT_SEALED_SKILL})
 
 #: What ``read`` states of a file on its settled result, a key of ``facts`` on the ``tool_end`` event.
 FACT_PATH = "path"
@@ -239,20 +242,35 @@ def skill_read(facts: Mapping[str, Any]) -> SkillRead | None:
     return SkillRead(skill, relative, start, end, total, digest)
 
 
-def _calls_of(
-    tool: str, events: Iterable[tuple[str, Mapping[str, Any]]]
-) -> tuple[tuple[str, str, str | None, dict[str, Any]], ...]:
-    """Merge a Run's durable events into one ``(call_id, label, outcome, facts)`` per ``tool`` call.
+@dataclass(frozen=True, slots=True)
+class MergedToolCall:
+    """One Tool call merged from a Run's durable ``(event_type, payload)`` stream, in call order.
 
-    ``events`` are ``(event_type, payload)`` pairs as the Run's event stream holds them. The label
-    is the call's ``object_label`` (the Skill name, for ``load_skill``), the outcome is the
-    ``tool_end``'s, and the fact keys are taken from whichever event carries them, first one
-    winning: a call recovery re-dispatched reports the same fact twice, and reading it once is the
-    same fact. Calls come in call order.
+    ``subject`` is the call's ``object_label`` (e.g. Skill name for ``load_skill``, bounded
+    command line for ``bash``), ``outcome`` is the ``tool_end`` outcome, and ``facts`` holds
+    the merged read/activation/event fact keys, first event winning per key.
+    """
+
+    call_id: str
+    tool_name: str
+    subject: str | None
+    outcome: str | None
+    facts: Mapping[str, Any]
+
+
+def merge_tool_events(
+    events: Iterable[tuple[str, Mapping[str, Any]]],
+) -> tuple[MergedToolCall, ...]:
+    """Merge a Run's durable Tool events into one :class:`MergedToolCall` per call, in call order.
+
+    Single canonical event-merge loop shared by in-loop Skill restoration (``skill_reads.py``,
+    ``skill_delivery.py``) and post-hoc Artifact provenance (``application/provenance.py``).
+    A call missing an event keeps what the events it has say; first event carrying a key wins so
+    a call re-dispatched by recovery reports each fact once.
     """
     order: dict[str, int] = {}
     tools: dict[str, str] = {}
-    skills: dict[str, str] = {}
+    subjects: dict[str, str] = {}
     outcomes: dict[str, str] = {}
     facts: dict[str, dict[str, Any]] = {}
     for event_type, payload in events:
@@ -263,15 +281,20 @@ def _calls_of(
         if name := str(payload.get("tool_name") or ""):
             tools.setdefault(call_id, name)
         if label := str(payload.get("object_label") or ""):
-            skills.setdefault(call_id, label)
+            subjects.setdefault(call_id, label)
         if event_type == "tool_end" and (outcome := str(payload.get("outcome") or "")):
             outcomes[call_id] = outcome
         for key, value in fact_values(payload).items():
             facts.setdefault(call_id, {}).setdefault(key, value)
     return tuple(
-        (call_id, skills.get(call_id, ""), outcomes.get(call_id), facts.get(call_id, {}))
+        MergedToolCall(
+            call_id=call_id,
+            tool_name=tools.get(call_id, ""),
+            subject=subjects.get(call_id),
+            outcome=outcomes.get(call_id),
+            facts=facts.get(call_id, {}),
+        )
         for call_id in sorted(order, key=lambda value: order[value])
-        if tools.get(call_id) == tool
     )
 
 
@@ -280,22 +303,45 @@ def skill_loads_from_events(
 ) -> tuple[LoadSkillCall, ...]:
     """The Run's ``load_skill`` calls, one record each, in call order."""
     return tuple(
-        LoadSkillCall(call_id=call_id, skill=skill, outcome=outcome)
-        for call_id, skill, outcome, _ in _calls_of(LOAD_SKILL_TOOL, events)
+        LoadSkillCall(call_id=call.call_id, skill=call.subject or "", outcome=call.outcome)
+        for call in merge_tool_events(events)
+        if call.tool_name == LOAD_SKILL_TOOL
     )
 
 
-def sealed_skills_from_events(events: Iterable[tuple[str, Mapping[str, Any]]]) -> tuple[str, ...]:
-    """The Skills whose gate attested a sealed artifact in the Run's successful attach calls.
+@dataclass(frozen=True, slots=True)
+class AttachedFile:
+    """One file an ``attach_artifact`` call accepted, as the Run's events record it."""
 
-    A failed call is skipped the way a failed ``load_skill`` is, by the ``tool_end`` outcome.
+    resource_id: str
+    digest: str
+    sealed_skill: str = ""
+
+
+def attached_files_from_events(
+    events: Iterable[tuple[str, Mapping[str, Any]]],
+) -> tuple[AttachedFile, ...]:
+    """The files the Run's successful attach calls accepted, in the order they were checked.
+
+    A file checked twice is listed twice, the later check last. A failed call is skipped the way
+    a failed ``load_skill`` is, by the ``tool_end`` outcome.
     """
-    skills: dict[str, None] = {}
-    for _, _, outcome, facts in _calls_of(ATTACH_ARTIFACT_TOOL, events):
-        joined = facts.get(FACT_SEALED_SKILL)
-        if outcome != "failed" and isinstance(joined, str):
-            skills.update(dict.fromkeys(name for name in joined.split(",") if name))
-    return tuple(skills)
+    recorded = tuple(events)
+    failed = {
+        payload.get("call_id")
+        for event_type, payload in recorded
+        if event_type == "tool_end" and payload.get("outcome") == "failed"
+    }
+    files: list[AttachedFile] = []
+    for _, payload in recorded:
+        if payload.get("tool_name") != ATTACH_ARTIFACT_TOOL or payload.get("call_id") in failed:
+            continue
+        resource_id = payload.get(FACT_ATTACHED_FILE)
+        digest = payload.get(FACT_ATTACHED_DIGEST)
+        if isinstance(resource_id, str) and isinstance(digest, str):
+            skill = payload.get(FACT_SEALED_SKILL)
+            files.append(AttachedFile(resource_id, digest, str(skill or "")))
+    return tuple(files)
 
 
 def documents_read_to_end(
@@ -430,14 +476,13 @@ class SkillRecord:
 
     def record_run(self, events: Iterable[tuple[str, Mapping[str, Any]]]) -> None:
         """One Run's durable ``(event_type, payload)`` pairs, in the order they were written."""
-        recorded = tuple(events)
-        for tool_name in (LOAD_SKILL_TOOL, READ_TOOL):
-            for _, _, outcome, facts in _calls_of(tool_name, recorded):
+        for call in merge_tool_events(events):
+            if call.tool_name in (LOAD_SKILL_TOOL, READ_TOOL):
                 self.record_call(
-                    tool_name,
-                    facts,
-                    failed=outcome == "failed",
-                    child=bool(facts.get(FACT_CHILD_SESSION)),
+                    call.tool_name,
+                    call.facts,
+                    failed=call.outcome == "failed",
+                    child=bool(call.facts.get(FACT_CHILD_SESSION)),
                 )
 
     def copy(self) -> SkillRecord:
@@ -486,6 +531,8 @@ __all__ = [
     "FACT_BODY",
     "FACT_CHILD_SESSION",
     "FACT_ENTRY_SEQUENCE",
+    "FACT_ATTACHED_DIGEST",
+    "FACT_ATTACHED_FILE",
     "FACT_KEYS",
     "FACT_LINE_END",
     "FACT_LINE_START",
@@ -502,15 +549,18 @@ __all__ = [
     "READ_FACT_KEYS",
     "READ_TOOL",
     "Activation",
+    "AttachedFile",
     "LoadSkillCall",
+    "MergedToolCall",
     "RequiredRead",
     "SkillRead",
     "SkillRecord",
     "activation_from_facts",
     "documents_read_to_end",
     "fact_values",
+    "merge_tool_events",
     "missing_required_reads",
-    "sealed_skills_from_events",
+    "attached_files_from_events",
     "skill_loads_from_events",
     "skill_read",
 ]

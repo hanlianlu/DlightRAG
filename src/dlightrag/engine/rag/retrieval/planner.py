@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from dlightrag.engine.ai.bindings import ConnectionRevokedError
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ContextPolicy, ModelProfile
-from dlightrag.engine.ai.messages import message_text
 from dlightrag.engine.ai.structured import StructuredOutput
 from dlightrag.engine.ai.telemetry import safe_log_text
 from dlightrag.engine.ai.tokens import estimate_messages_tokens
@@ -31,19 +30,31 @@ type PlannerMessage = Mapping[str, object]
 type PlannerHistory = Sequence[PlannerMessage]
 
 
-def _convert_history_to_text(history: PlannerHistory | None) -> str:
-    """Convert text conversation history to a planner transcript."""
-    if not history:
-        return ""
-    lines: list[str] = []
-    for message in history:
-        role = message.get("role", "user")
-        lines.append(f"{role}: {message_text(message.get('content', ''))}")
-    return "\n".join(lines)
+def normalize_keywords(values: Any) -> tuple[str, ...]:
+    """Normalize a keyword sequence into deduplicated, non-empty stripped strings."""
+    if not values or isinstance(values, str | bytes):
+        return ()
+    if not isinstance(values, Sequence):
+        return ()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        term = raw.strip()
+        if not term:
+            continue
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(term)
+    return tuple(cleaned)
 
 
 RetrievalPlannerOutcome = Literal[
     "planned",
+    "skipped",
     "fallback_no_model",
     "fallback_provider_error",
     "fallback_invalid_response",
@@ -59,10 +70,12 @@ RetrievalPlannerFallbackOutcome = Literal[
 
 @dataclass
 class RetrievalPlan:
-    """The semantic, lexical, and metadata inputs one retrieval will execute."""
+    """The semantic, lexical, KG keyword, and metadata inputs one retrieval will execute."""
 
     standalone_query: str
     bm25_query: str | None = None
+    hl_keywords: tuple[str, ...] = ()
+    ll_keywords: tuple[str, ...] = ()
     metadata_filter: MetadataFilter | None = None
     metadata_filter_source: str | None = None
     metadata_filter_confidence: str | None = None
@@ -72,6 +85,27 @@ class RetrievalPlan:
     @classmethod
     def fallback(cls, query: str, outcome: RetrievalPlannerFallbackOutcome) -> RetrievalPlan:
         return cls(standalone_query=query, outcome=outcome)
+
+    @classmethod
+    def skipped(
+        cls,
+        query: str,
+        *,
+        bm25_query: str | None = None,
+        hl_keywords: Sequence[str] = (),
+        ll_keywords: Sequence[str] = (),
+        metadata_filter: MetadataFilter | None = None,
+        metadata_filter_source: str | None = None,
+    ) -> RetrievalPlan:
+        return cls(
+            standalone_query=query,
+            bm25_query=(bm25_query or "").strip() or None,
+            hl_keywords=normalize_keywords(hl_keywords),
+            ll_keywords=normalize_keywords(ll_keywords),
+            metadata_filter=metadata_filter,
+            metadata_filter_source=metadata_filter_source,
+            outcome="skipped",
+        )
 
 
 class RetrievalFilterEvidence(BaseModel):
@@ -104,8 +138,10 @@ class RetrievalPlannerResponse(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    standalone_query: str
+    standalone_query: str | None = None
     bm25_query: str | None = None
+    hl_keywords: list[str] = Field(default_factory=list)
+    ll_keywords: list[str] = Field(default_factory=list)
     filters: RetrievalFilters = Field(default_factory=RetrievalFilters)
     filter_confidence: Literal["high", "low"] = "low"
     filter_evidence: list[RetrievalFilterEvidence] = Field(default_factory=list)
@@ -144,21 +180,18 @@ def _planner_user_payload(
     query: str,
     *,
     metadata_schema: str | None = None,
-    history: PlannerHistory | None = None,
     current_images: list[str] | None = None,
 ) -> str:
     # The metadata schema is fixed for the workspace and the request is not, so the
     # stable part leads: a later planner call in the same corpus then shares that
     # text with this one instead of re-billing it behind a query it does not.
+    # The query is always searched verbatim (never rewritten), so conversation history
+    # and a redundant preserve_query flag are omitted to avoid burning input tokens on
+    # a rewrite that would be discarded.
     payload: dict[str, Any] = {}
     if metadata_schema:
         payload["metadata_schema"] = metadata_schema
     payload["query"] = query
-    # The query is searched as stated, so the planner is told to copy it.
-    payload["preserve_query"] = True
-    history_text = _convert_history_to_text(history)
-    if history_text:
-        payload["conversation_history"] = history_text
     if current_images:
         payload["current_images"] = current_images
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -259,11 +292,10 @@ class RetrievalPlanner:
             system_prompt += "\n\n" + RETRIEVAL_PLANNER_IMAGE_CONTEXT_GUIDANCE
         metadata_schema = _build_schema_context(schema)
 
-        def render(messages: PlannerHistory, schema_text: str) -> str:
+        def render(_messages: PlannerHistory, schema_text: str) -> str:
             return _planner_user_payload(
                 query,
                 metadata_schema=schema_text,
-                history=messages,
                 current_images=current_image_descriptions,
             )
 
@@ -323,10 +355,12 @@ class RetrievalPlanner:
         plan.standalone_query = query
 
         logger.info(
-            "[Planner] result: standalone=%r, bm25_query=%r, filter_source=%s, "
-            "filter_confidence=%s, filter_evidence=%s, filter=%s",
+            "[Planner] result: standalone=%r, bm25_query=%r, hl_keywords=%r, ll_keywords=%r, "
+            "filter_source=%s, filter_confidence=%s, filter_evidence=%s, filter=%s",
             safe_log_text(plan.standalone_query, max_length=60),
             safe_log_text(plan.bm25_query),
+            plan.hl_keywords,
+            plan.ll_keywords,
             safe_log_text(plan.metadata_filter_source),
             safe_log_text(plan.metadata_filter_confidence),
             safe_log_text(_format_filter_evidence(plan.metadata_filter_evidence)),
@@ -390,7 +424,9 @@ class RetrievalPlanner:
             return None
 
         data = parsed.model_dump()
-        standalone = data.get("standalone_query", query)
+        standalone = data.get("standalone_query") or query
+        hl_keywords = normalize_keywords(data.get("hl_keywords"))
+        ll_keywords = normalize_keywords(data.get("ll_keywords"))
         raw_filters = data.get("filters", {}) or {}
         filter_confidence = str(data.get("filter_confidence") or "").lower() or None
         filter_evidence = data.get("filter_evidence") or []
@@ -400,6 +436,8 @@ class RetrievalPlanner:
             return RetrievalPlan(
                 standalone_query=standalone,
                 bm25_query=data.get("bm25_query") or None,
+                hl_keywords=hl_keywords,
+                ll_keywords=ll_keywords,
                 metadata_filter=None,
                 metadata_filter_source=None,
                 metadata_filter_confidence=filter_confidence or "low",
@@ -430,6 +468,8 @@ class RetrievalPlanner:
         return RetrievalPlan(
             standalone_query=standalone,
             bm25_query=data.get("bm25_query") or None,
+            hl_keywords=hl_keywords,
+            ll_keywords=ll_keywords,
             metadata_filter=metadata_filter,
             metadata_filter_source="llm_inferred" if metadata_filter is not None else None,
             metadata_filter_confidence=filter_confidence,
@@ -442,4 +482,5 @@ class RetrievalPlanner:
 __all__ = [
     "RetrievalPlan",
     "RetrievalPlanner",
+    "normalize_keywords",
 ]

@@ -3,6 +3,7 @@
 /** The message list in the page: its history, anchoring and paging, its announcements, and its attachment URLs. */
 
 import {expect} from '@esm-bundle/chai';
+import type {ConversationTurn} from '../api/conversations.ts';
 import type {ChatTurnView} from '../lib/chat-views.ts';
 import {presentation, restoreChatFeatureFixtures, settle, storedTurn} from '../testing/chat-feature.ts';
 import './chat-composer.ts';
@@ -302,6 +303,62 @@ it('Message List anchors the existing viewport when an older page is prepended',
   const after = list.querySelector<HTMLElement>('[data-turn-id="turn-2"]')!
     .getBoundingClientRect().top - area.getBoundingClientRect().top;
   expect(Math.abs(after - before)).to.be.lessThan(1);
+});
+
+it('Message List keeps scroll anchored across two-phase placeholder expansion when prepending 40 older tall turns', async () => {
+  const tallTurn = (num: number): ConversationTurn => ({
+    ...storedTurn(),
+    turnId: `turn-${num}`,
+    turnNumber: num,
+    answerRunId: `run-${num}`,
+    submissionId: `sub-${num}`,
+    userText: `Question ${num}\n${'Detail line for tall height.\n'.repeat(8)}`,
+  });
+  const initialStored = Array.from({length: 40}, (_, i) => tallTurn(41 + i));
+  const list = document.createElement('dl-chat-message-list') as DlChatMessageList;
+  list.view = {
+    kind: 'ready', conversationId: 'virt-anchor', history: initialStored, lineage: null,
+    olderMessages: {state: 'idle', starting: false, hasOlder: true, outcome: null},
+  };
+  list.turns = initialStored.map(storedTurnView);
+  document.body.appendChild(list);
+  await list.updateComplete;
+
+  const area = list.querySelector<HTMLElement>('#chat-area')!;
+  area.style.height = '400px';
+  area.style.overflow = 'auto';
+  // Force tall rendered turns so placeholder (96px) -> real turn (~260px) expansion creates a large delta.
+  const style = document.createElement('style');
+  style.textContent = '[data-turn-slot]:not([data-placeholder]) { min-height: 260px; }';
+  list.appendChild(style);
+  area.scrollTop = 0;
+  await list.updateComplete;
+
+  const anchorBefore = list.querySelector<HTMLElement>('[data-turn-slot][data-turn-id="turn-41"]')!;
+  const before = anchorBefore.getBoundingClientRect().top - area.getBoundingClientRect().top;
+
+  list.querySelector<HTMLButtonElement>('[data-load-older="messages"]')!.click();
+  list.view = {...list.view, olderMessages: {state: 'loading', starting: false, hasOlder: true, outcome: null}};
+  await list.updateComplete;
+
+  const olderStored = Array.from({length: 40}, (_, i) => tallTurn(1 + i));
+  const combined = [...olderStored, ...initialStored];
+  list.turns = combined.map(storedTurnView);
+  list.view = {
+    ...list.view,
+    history: combined,
+    olderMessages: {state: 'idle', starting: false, hasOlder: true, outcome: 'loaded'},
+  };
+  // Allow multi-phase virtualization updates and final animation frame to settle.
+  for (let pass = 0; pass < 6; pass += 1) {
+    await list.updateComplete;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  }
+
+  const anchorAfter = list.querySelector<HTMLElement>('[data-turn-slot][data-turn-id="turn-41"]')!;
+  expect(anchorAfter.hasAttribute('data-placeholder'), 'anchor turn is mounted, not a placeholder').to.equal(false);
+  const after = anchorAfter.getBoundingClientRect().top - area.getBoundingClientRect().top;
+  expect(Math.abs(after - before), `anchor drifted by ${after - before}px`).to.be.lessThan(2);
 });
 
 it('Message List revokes live attachment URLs when a turn is evicted', async () => {

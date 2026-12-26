@@ -169,6 +169,8 @@ function historyWire(
       forkedFromConversationId: null,
       forkedFromTitle: null,
       schedule: null,
+      goalPhase: null,
+      goalObjective: null,
     }),
     turns: page.turns ?? [],
     commands: page.commands ?? [],
@@ -567,6 +569,7 @@ it('keeps the message in the box, and says so, while the conversation is still l
   const summary = {
     conversationId: 'slow-conversation', title: 'Slow', createdAt: '2026-01-01T00:00:00Z',
     updatedAt: '2026-01-01T00:00:00Z', forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+    goalPhase: null, goalObjective: null,
   };
   const opening = conversationStore.open('slow-conversation');
   expect(conversationStore.viewState).to.equal('loading');
@@ -1078,6 +1081,8 @@ it('localizes a goal command receipt through lit-localize', async () => {
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   feature.view = {
@@ -1126,6 +1131,8 @@ it('draws a command the server kept even before the conversation history is read
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   feature.view = {
@@ -1172,6 +1179,8 @@ it('draws a command the server refused as a failed command, not as a model answe
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   feature.view = {
@@ -1348,6 +1357,8 @@ it('sends a failed turn\'s words again from the turn itself', async () => {
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   feature.view = {
@@ -1403,6 +1414,8 @@ it('retrying a failed turn keeps staged composer files untouched and preserves o
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   feature.attachmentPolicy = policy;

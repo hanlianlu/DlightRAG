@@ -631,3 +631,44 @@ test('RunController says when a stop request did not get through, and can be ask
   assert.equal(controller.stopping, false);
   controller.detach();
 });
+
+test('RunController parses and delivers human_wait and human_wait_resolved SSE events in order', async () => {
+  const runId = 'run-human-wait';
+  const controller = new RunController({
+    sleep: instantly,
+    fetch: (async () => eventResponse([
+      'id: 1\nevent: human_wait\ndata: {"wait_id":"w-1","wait_kind":"ask_user","prompt":{"question":"Proceed?","options":["Yes","No"],"allow_free_text":true},"expires_at":"2026-12-27T00:00:00Z"}\n\n',
+      'id: 2\nevent: human_wait_resolved\ndata: {"wait_id":"w-1","wait_kind":"ask_user"}\n\n',
+      'id: 3\nevent: done\ndata: {"status":"cancelled","presentation":null}\n\n',
+    ].join(''))) as typeof fetch,
+  });
+  controller.beginFollow(runId, false);
+  const events: AnswerRunEvent[] = [];
+
+  const result = await controller.follow(runId, 0, (batch) => events.push(...batch));
+
+  assert.equal(result.kind, 'terminal');
+  assert.deepEqual(events, [
+    {
+      kind: 'human_wait',
+      wait: {
+        waitId: 'w-1',
+        waitKind: 'ask_user',
+        prompt: {
+          question: 'Proceed?',
+          options: ['Yes', 'No'],
+          allowFreeText: true,
+          url: null,
+          reason: null,
+        },
+        expiresAt: '2026-12-27T00:00:00Z',
+      },
+    },
+    {
+      kind: 'human_wait_resolved',
+      resolved: {waitId: 'w-1', waitKind: 'ask_user'},
+    },
+    {kind: 'done', payload: {status: 'cancelled', presentation: null}},
+  ]);
+  controller.finish(runId);
+});

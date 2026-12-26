@@ -1444,6 +1444,80 @@ class TestChatLlmRerank:
         # All scores should be valid (not zeros from API error)
         assert all(c["rerank_score"] > 0 for c in result)
 
+    async def test_cross_batch_anchor_calibration_normalizes_inflated_second_batch(self):
+        """Batch 2 score inflation is mapped back onto batch 0's reference anchor scale."""
+        seen_batches: list[list[str]] = []
+
+        async def mock_scoring(messages, **_kwargs):
+            texts = [
+                payload["text"]
+                for payload in _rerank_user_payloads(messages)
+                if "candidate" in payload
+            ]
+            seen_batches.append(texts)
+            if len(seen_batches) == 1:
+                # Batch 0 (size 3): anchors are doc0 (0.90) and doc2 (0.30).
+                return "[0.90, 0.65, 0.30]"
+            # Batch 1 receives [doc0, doc2, doc3, doc4] and suffers upward inflation:
+            # anchors scored [0.95, 0.55]; doc3=0.75 maps to 0.60, doc4=0.65 maps to 0.45.
+            return "[0.95, 0.55, 0.75, 0.65]"
+
+        chunks = [{"chunk_id": f"c{i}", "content": f"doc{i}"} for i in range(5)]
+        result = await _chat_llm_rerank(
+            "query",
+            chunks,
+            top_k=5,
+            scoring_func=mock_scoring,
+            batch_size=3,
+            max_concurrency=1,
+        )
+
+        # Batch 1 received both shared anchors (first and last of batch 0) ahead of its items.
+        assert seen_batches[0] == ["doc0", "doc1", "doc2"]
+        assert seen_batches[1] == ["doc0", "doc2", "doc3", "doc4"]
+        # No duplicate anchor chunks in output; doc1 (0.65) stays ahead of calibrated doc3 (0.60).
+        assert [c["chunk_id"] for c in result] == ["c0", "c1", "c3", "c4", "c2"]
+        scores = {c["chunk_id"]: c["rerank_score"] for c in result}
+        assert scores["c3"] == pytest.approx(0.60)
+        assert scores["c4"] == pytest.approx(0.45)
+
+    async def test_single_anchor_shift_calibration_clamps_to_unit_interval(self):
+        """When anchors collapse or only 1 anchor is used, additive shift stays in [0, 1]."""
+        responses = iter(("[0.60, 0.40, 0.20]", "[0.90, 0.85, 0.10]"))
+
+        async def mock_scoring(**_kwargs):
+            return next(responses)
+
+        chunks = [{"chunk_id": f"c{i}", "content": f"doc{i}"} for i in range(5)]
+        result = await _chat_llm_rerank(
+            "query",
+            chunks,
+            top_k=5,
+            scoring_func=mock_scoring,
+            batch_size=3,
+            anchor_count=1,
+            max_concurrency=1,
+        )
+
+        scores = {c["chunk_id"]: c["rerank_score"] for c in result}
+        # Anchor shifted by -0.30 (0.60 - 0.90): 0.85 -> 0.55, 0.10 -> 0.00 (clamped).
+        assert scores["c3"] == pytest.approx(0.55)
+        assert scores["c4"] == pytest.approx(0.0)
+        assert [c["chunk_id"] for c in result] == ["c0", "c3", "c1", "c2", "c4"]
+
+    def test_clamped_calibration_pivots_symmetrically_around_anchor_midpoint(self):
+        from dlightrag.engine.rag.retrieval.rerank import _calibrate_batch_scores
+
+        # r_diff = -0.60, b_diff = -0.10 -> raw slope = 6.0, clamped to 2.0.
+        # Midpoints: r_mid = 0.50, b_mid = 0.55.
+        calibrated = _calibrate_batch_scores(
+            item_scores=[0.60, 0.55, 0.50],
+            batch_anchor_scores=[0.60, 0.50],
+            ref_anchor_scores=[0.80, 0.20],
+        )
+        # Midpoint maps exactly to r_mid=0.50; anchors sit symmetrically at 0.50 +/- 0.10.
+        assert calibrated == [pytest.approx(0.60), pytest.approx(0.50), pytest.approx(0.40)]
+
 
 class TestRerankInputModality:
     def test_auto_defaults_to_text(self):

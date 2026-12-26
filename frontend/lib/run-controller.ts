@@ -6,6 +6,12 @@ import {
   type ConversationTurn,
 } from '../api/conversations.ts';
 import {
+  parseHumanWait,
+  parseHumanWaitResolved,
+  type HumanWait,
+  type HumanWaitResolved,
+} from '../api/human-wait.ts';
+import {
   parseMemoryOperationEvent,
   type MemoryOperationEvent,
 } from '../api/memory.ts';
@@ -42,6 +48,8 @@ export type AnswerRunEvent =
       payload: unknown;
     }
   | {kind: 'memory'; operation: MemoryOperationEvent}
+  | {kind: 'human_wait'; wait: HumanWait}
+  | {kind: 'human_wait_resolved'; resolved: HumanWaitResolved}
   | {kind: 'error'; payload: unknown}
   | {kind: 'done'; payload: unknown};
 
@@ -391,7 +399,13 @@ export class RunController {
   }
 
   #queueEvent(batch: AnswerRunBatch, event: AnswerRunEvent, sequence: number): void {
-    if (event.kind === 'reset' || event.kind === 'error' || event.kind === 'done') {
+    if (
+      event.kind === 'reset'
+      || event.kind === 'human_wait'
+      || event.kind === 'human_wait_resolved'
+      || event.kind === 'error'
+      || event.kind === 'done'
+    ) {
       // What came before is delivered at its own position, so it is flushed before this event's is taken.
       this.#flushBatch(batch);
       batch.lastSequence = sequence;
@@ -428,6 +442,14 @@ export class RunController {
     if (eventType === 'memory_operation_settled') {
       const operation = parseMemoryOperationEvent(parseData(data));
       return operation === null ? null : {kind: 'memory', operation};
+    }
+    if (eventType === 'human_wait') {
+      const wait = parseHumanWait(parseData(data));
+      return wait === null ? null : {kind: 'human_wait', wait};
+    }
+    if (eventType === 'human_wait_resolved') {
+      const resolved = parseHumanWaitResolved(parseData(data));
+      return resolved === null ? null : {kind: 'human_wait_resolved', resolved};
     }
     if (eventType === 'error') return {kind: 'error', payload: parseData(data)};
     if (eventType === 'done') return {kind: 'done', payload: parseData(data)};

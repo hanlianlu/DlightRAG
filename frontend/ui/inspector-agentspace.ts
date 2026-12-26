@@ -41,6 +41,7 @@ import {
 import {capitalized, recentDay, shortDate, timeOfDay} from '../lib/date-format.ts';
 import {formatFileSize} from '../lib/file-size.ts';
 import {LightElement, StoreController} from '../lib/lit-host.ts';
+import {parseStreamingMarkdown} from '../lib/streaming-markdown.ts';
 import {
   collapseDiffHunks,
   diffTextLines,
@@ -50,6 +51,7 @@ import {
 import {productionHandles, type AppHandles} from '../stores/app-handles.ts';
 import styles from '../styles/inspector-agentspace.module.css';
 import './active-artifact-frame.ts';
+import {type MarkdownBlockClasses, renderMarkdownBlocks} from './markdown-blocks.ts';
 import {requestToast} from './toast-request.ts';
 
 const _NO_CONVERSATION = 'Open a conversation to see its Agentspace.';
@@ -95,119 +97,24 @@ export interface AgentspaceRunOpenDetail {
 type FileTab = 'preview' | 'diff' | 'versions';
 type TreeFilter = 'all' | 'changed';
 
-/** Safe, dependency-free inline markdown formatting (bold, italic, inline code, links). */
-function renderInlineMarkdown(text: string): TemplateResult[] {
-  const out: TemplateResult[] = [];
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\((https?:\/\/[^)\s]+)\))/g;
-  let last = 0;
-  for (const match of text.matchAll(pattern)) {
-    const start = match.index ?? 0;
-    if (start > last) out.push(html`${text.slice(last, start)}`);
-    const token = match[0];
-    if (token.startsWith('`') && token.endsWith('`')) {
-      out.push(html`<code class=${styles.mdInlineCode}>${token.slice(1, -1)}</code>`);
-    } else if (token.startsWith('**') && token.endsWith('**')) {
-      out.push(html`<strong>${token.slice(2, -2)}</strong>`);
-    } else if (token.startsWith('[')) {
-      const closeBracket = token.indexOf('](');
-      const label = token.slice(1, closeBracket);
-      const href = match[2] ?? '';
-      out.push(html`<a href=${href} target="_blank" rel="noopener noreferrer">${label}</a>`);
-    }
-    last = start + token.length;
-  }
-  if (last < text.length) out.push(html`${text.slice(last)}`);
-  return out;
-}
+const AGENTSPACE_MARKDOWN_CLASSES: MarkdownBlockClasses = {
+  h1: styles.mdH1,
+  h2: styles.mdH2,
+  h3: styles.mdH3,
+  h4: styles.mdH4,
+  paragraph: styles.mdPara,
+  blockquote: styles.mdQuote,
+  ul: styles.mdList,
+  ol: styles.mdOrdered,
+  codeBlock: styles.mdCode,
+  inlineCode: styles.mdInlineCode,
+  tableWrap: styles.tableScroll,
+  table: styles.csvTable,
+};
 
-/** Safe Lit-template Markdown renderer (headings, code fences, blockquotes, lists, paragraphs). */
 function renderSafeMarkdown(source: string): TemplateResult {
-  const lines = source.replace(/\r\n/g, '\n').split('\n');
-  const blocks: TemplateResult[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const raw = lines[i] ?? '';
-    const trimmed = raw.trim();
-    if (trimmed === '') {
-      i += 1;
-      continue;
-    }
-    if (trimmed.startsWith('```')) {
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !(lines[i] ?? '').trim().startsWith('```')) {
-        codeLines.push(lines[i] ?? '');
-        i += 1;
-      }
-      if (i < lines.length) i += 1;
-      blocks.push(html`<pre class=${styles.mdCode}><code>${codeLines.join('\n')}</code></pre>`);
-      continue;
-    }
-    const heading = /^(#{1,4})\s+(.*)$/.exec(trimmed);
-    if (heading) {
-      const level = (heading[1] ?? '#').length;
-      const content = renderInlineMarkdown(heading[2] ?? '');
-      if (level === 1) blocks.push(html`<h1 class=${styles.mdH1}>${content}</h1>`);
-      else if (level === 2) blocks.push(html`<h2 class=${styles.mdH2}>${content}</h2>`);
-      else if (level === 3) blocks.push(html`<h3 class=${styles.mdH3}>${content}</h3>`);
-      else blocks.push(html`<h4 class=${styles.mdH4}>${content}</h4>`);
-      i += 1;
-      continue;
-    }
-    if (trimmed.startsWith('> ')) {
-      const quoteLines: string[] = [];
-      while (i < lines.length && (lines[i] ?? '').trim().startsWith('> ')) {
-        quoteLines.push((lines[i] ?? '').trim().slice(2));
-        i += 1;
-      }
-      blocks.push(html`<blockquote class=${styles.mdQuote}>${renderInlineMarkdown(quoteLines.join(' '))}</blockquote>`);
-      continue;
-    }
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*+]\s+/.test((lines[i] ?? '').trim())) {
-        items.push((lines[i] ?? '').trim().replace(/^[-*+]\s+/, ''));
-        i += 1;
-      }
-      blocks.push(html`
-        <ul class=${styles.mdList} role="list">
-          ${items.map((item) => html`<li>${renderInlineMarkdown(item)}</li>`)}
-        </ul>
-      `);
-      continue;
-    }
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+\.\s+/.test((lines[i] ?? '').trim())) {
-        items.push((lines[i] ?? '').trim().replace(/^\d+\.\s+/, ''));
-        i += 1;
-      }
-      blocks.push(html`
-        <ol class=${styles.mdOrdered} role="list">
-          ${items.map((item) => html`<li>${renderInlineMarkdown(item)}</li>`)}
-        </ol>
-      `);
-      continue;
-    }
-    const paraLines: string[] = [];
-    while (i < lines.length) {
-      const current = (lines[i] ?? '').trim();
-      if (
-        current === ''
-        || current.startsWith('```')
-        || /^#{1,4}\s+/.test(current)
-        || current.startsWith('> ')
-        || /^[-*+]\s+/.test(current)
-        || /^\d+\.\s+/.test(current)
-      ) {
-        break;
-      }
-      paraLines.push(current);
-      i += 1;
-    }
-    blocks.push(html`<p class=${styles.mdPara}>${renderInlineMarkdown(paraLines.join(' '))}</p>`);
-  }
-  return html`<div class=${styles.markdownBody}>${blocks}</div>`;
+  const blocks = parseStreamingMarkdown(source);
+  return html`<div class=${styles.markdownBody}>${renderMarkdownBlocks(blocks, AGENTSPACE_MARKDOWN_CLASSES)}</div>`;
 }
 
 export class DlInspectorAgentspace extends LightElement {

@@ -11,12 +11,13 @@ import {MAX_PROCESS_ENTRIES, type ChatTurnView, type ProcessEntry} from './chat-
 import {applyToolEvent, type ToolEventPayload, type ToolRow} from './tool-events.ts';
 
 /** The phases an Answer Run reports (`engine/agent/run/phases.py`): getting ready, the agent at its work,
- *  and the answer's text being written. */
-type AnswerPhase = 'preparing' | 'working' | 'generating';
+ *  waiting for human input, and the answer's text being written. */
+type AnswerPhase = 'preparing' | 'working' | 'waiting_for_human' | 'generating';
 
 export const ANSWER_PHASE_LABELS = {
   preparing: 'Preparing...',
   working: 'Working...',
+  waiting_for_human: 'Waiting for your input...',
   generating: 'Generating answer...',
 } as const satisfies Record<AnswerPhase, string>;
 
@@ -90,7 +91,7 @@ function settled(
   turn: ChatTurnView,
   patch: Partial<ChatTurnView> & Pick<ChatTurnView, 'state'>,
 ): ChatTurnView {
-  return {...turn, ...patch, processEntries: []};
+  return {...turn, ...patch, processEntries: [], humanWait: null};
 }
 
 /**
@@ -106,6 +107,16 @@ export function applyAnswerEvent(
   switch (event.kind) {
     case 'memory':
       return turn;
+    case 'human_wait':
+      return {
+        ...turn,
+        state: turn.state === 'pending' ? 'streaming' : turn.state,
+        humanWait: event.wait,
+        error: null,
+      };
+    case 'human_wait_resolved':
+      if (turn.humanWait && turn.humanWait.waitId !== event.resolved.waitId) return turn;
+      return {...turn, humanWait: null};
     case 'token':
       return {
         ...turn,

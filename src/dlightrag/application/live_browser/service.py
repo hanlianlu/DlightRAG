@@ -47,10 +47,9 @@ class LiveBrowserService:
 
         This is what a reader is shown when nothing is attached: the live page is gone, and
         its last picture is durable state of the Run rather than anything this reader
-        cached. The corpus visual-asset channel cannot answer it from the client — that
-        channel addresses a chunk image of one workspace, and a Run's attachment has no
-        address a reader is ever told — so the address is resolved here and the bytes are
-        served once, under the same no-store rule as the live routes.
+        cached. Which picture is the last changes while the Run works, so it is looked up on
+        every ask and served under the same no-store rule as the live routes. One the Answer
+        shows is served as any image it places, at an address of its own.
         """
         stored = await self._runs.latest_attachment(
             owner_id=owner_id, run_id=run_id, safe_name=SCREENSHOT_ATTACHMENT_NAME

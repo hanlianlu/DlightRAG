@@ -11,6 +11,7 @@ import tarfile
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -815,6 +816,89 @@ def test_a_declared_source_that_is_missing_refuses_the_attachment(tmp_path: Path
 
     assert raised.value.kind == "missing_file"
     assert "nowhere.py" in raised.value.description
+
+
+def _page_with_a_chart_and_a_source(root: Path) -> ArtifactAttachment:
+    root.mkdir()
+    (root / "report.md").write_text("[numbers](artifact:numbers.csv)", encoding="utf-8")
+    (root / "numbers.csv").write_text("a\n1\n", encoding="utf-8")
+    (root / "build.py").write_text("print('build')\n", encoding="utf-8")
+    return prepare_artifact_attachment(root, path="report.md", sources=["build.py"])
+
+
+def test_a_linked_file_changed_after_attach_is_refused_like_a_changed_root(tmp_path: Path) -> None:
+    root = tmp_path / "artifacts"
+    attachment = _page_with_a_chart_and_a_source(root)
+    (root / "numbers.csv").write_text("a\n2\n", encoding="utf-8")
+
+    plan = validate_publication(root, answer="Done.", attachments=[attachment])
+
+    assert plan.outcome["status"] == "partial"
+    assert [issue.kind for issue in plan.issues] == ["stale_attachment"]
+    assert [item.relative_path for item in plan.artifacts] == ["report.md", "build.py"]
+    assert plan.refused == {artifact_resource_id("numbers.csv")}
+
+
+@pytest.mark.parametrize(
+    ("change", "kind"),
+    [
+        (lambda path: path.write_text("print('other')\n", encoding="utf-8"), "stale_attachment"),
+        (Path.unlink, "missing_file"),
+    ],
+)
+def test_a_source_that_cannot_publish_leaves_the_answers_artifacts_alone(
+    tmp_path: Path, change: Any, kind: str
+) -> None:
+    root = tmp_path / "artifacts"
+    attachment = _page_with_a_chart_and_a_source(root)
+    change(root / "build.py")
+
+    plan = validate_publication(root, answer="Done.", attachments=[attachment])
+
+    assert plan.outcome == {"status": "complete", "issues": []}
+    assert [item["filename"] for item in plan.descriptors] == ["report.md", "numbers.csv"]
+    assert [item.relative_path for item in plan.artifacts] == ["report.md", "numbers.csv"]
+    assert plan.sources_by_root == {artifact_resource_id("report.md"): ()}
+    # It is still told to the author, who can attach the root again.
+    assert [issue.kind for issue in plan.withheld] == [kind]
+    assert plan.refused == {artifact_resource_id("build.py")}
+    assert "build.py" in plan.correction_feedback()
+
+
+def test_a_file_no_attach_checked_is_not_published(tmp_path: Path) -> None:
+    """Linked before it was written: the attach bound nothing, so settlement has nothing to hold
+    the bytes to."""
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    (root / "report.md").write_text("[later](artifact:later.txt)", encoding="utf-8")
+    attachment = prepare_artifact_attachment(root, path="report.md")
+    (root / "later.txt").write_text("written after the attach", encoding="utf-8")
+
+    plan = validate_publication(root, answer="Done.", attachments=[attachment])
+
+    assert [item.relative_path for item in plan.artifacts] == ["report.md"]
+    assert [issue.kind for issue in plan.issues] == ["stale_attachment"]
+
+
+def test_an_attachment_read_back_from_its_row_is_held_to_the_runs_record(tmp_path: Path) -> None:
+    """The row binds the root; the rest of the closure publishes only against the record, however
+    the page names it."""
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    (root / "numbers.csv").write_text("a\n1\n", encoding="utf-8")
+    link = f"[numbers](artifact:{artifact_resource_id('numbers.csv')})"
+    (root / "report.md").write_text(link, encoding="utf-8")
+    attached = prepare_artifact_attachment(root, path="report.md")
+    row = replace(attached, files={})
+    record = {artifact_resource_id(path): digest for path, digest in attached.files.items()}
+
+    recorded = validate_publication(root, answer="Done.", attachments=[row], accepted=record)
+    unrecorded = validate_publication(root, answer="Done.", attachments=[row])
+
+    assert recorded.outcome == {"status": "complete", "issues": []}
+    assert [item.relative_path for item in recorded.artifacts] == ["report.md", "numbers.csv"]
+    assert [item.relative_path for item in unrecorded.artifacts] == ["report.md"]
+    assert [issue.kind for issue in unrecorded.issues] == ["stale_attachment"]
 
 
 def test_multiple_artifacts_with_report_like_names_are_independent(tmp_path: Path) -> None:

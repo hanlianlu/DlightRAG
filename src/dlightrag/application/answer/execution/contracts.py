@@ -81,9 +81,25 @@ class RawRetrieval(Protocol):
         retrieval: RetrievalOptions = RetrievalOptions(),
         bm25_query: str | None = None,
         filters: MetadataFilter | None = None,
+        hl_keywords: Sequence[str] = (),
+        ll_keywords: Sequence[str] = (),
+        skip_planning: bool = False,
         query_images: Sequence[Mapping[str, Any]] = (),
         image_descriptions: Sequence[str] = (),
         model_profile: ModelProfile | None = None,
+    ) -> RetrievalResult: ...
+
+
+class CorpusPassageReader(Protocol):
+    async def __call__(
+        self,
+        *,
+        workspaces: Sequence[str],
+        chunk_id: str | None = None,
+        workspace: str | None = None,
+        full_doc_id: str | None = None,
+        chunk_order_index: int | None = None,
+        window: int = 2,
     ) -> RetrievalResult: ...
 
 

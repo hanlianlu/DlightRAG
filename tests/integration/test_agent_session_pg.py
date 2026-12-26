@@ -22,7 +22,7 @@ from dlightrag.adapters.postgres.answer.session_repository import (
 from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
 from dlightrag.adapters.postgres.runtime.run_store import PGRunStore
 from dlightrag.application.answer.service import build_answers
-from dlightrag.engine.agent.run.execution.restore import held_image_ids
+from dlightrag.engine.agent.run.execution.restore import hold_placed_images
 from dlightrag.engine.agent.run.lanes import ensure_session_lane, reclaim_lane
 from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
 from dlightrag.engine.agent.session.effects import ToolResultEntry
@@ -47,6 +47,7 @@ from dlightrag.engine.agent.session.operation import (
     OperationMeta,
     ProviderRequestPending,
     ToolBatchItem,
+    ToolBatchReady,
     ToolEffectPending,
 )
 from dlightrag.engine.agent.session.plan import AgentRunPlan
@@ -608,9 +609,10 @@ async def test_a_read_only_group_pends_and_recovers_through_postgres(pool) -> No
         holder="run",
     )
     pending = (await fresh.restore(session_id=session_id, operation_id=accepted.operation_id)).state
-    assert isinstance(pending, ToolEffectPending)
-    assert (pending.source_index, pending.attempt_id) == (1, first.attempts[1])
-    assert pending.concurrent_attempt_ids == (first.attempts[2],)
+    # Purely read-only + replayable batches skip the pre-call ToolEffectPending barrier and
+    # recover cleanly from ToolBatchReady at the first unsettled source index.
+    assert isinstance(pending, ToolBatchReady)
+    assert pending.next_source_index == 1
 
     final = await fresh.drive(session_id=session_id, operation_id=accepted.operation_id)
 
@@ -630,9 +632,124 @@ async def test_a_read_only_group_pends_and_recovers_through_postgres(pool) -> No
             " ORDER BY created_at",
             uuid.UUID(session_id.value),
         )
+    # Call 0 persisted before the crash; calls 1 & 2 recover concurrently and coalesce their
+    # cumulative evidence snapshot into one atomic group-commit row ("evidence through call 2").
     assert [bytes(row["content"]) for row in stored] == [
-        f"evidence through call {index}".encode() for index in range(3)
+        b"evidence through call 0",
+        b"evidence through call 2",
     ]
+    assert isinstance(repository, PGAgentSessionRepository)
+    latest = await repository.load_latest_evidence(session_id)
+    assert latest is not None and latest.content == b"evidence through call 2"
+
+
+async def test_a_read_only_never_group_pends_and_recovers_through_postgres(pool) -> None:
+    """A read-only group with ``replay_policy='never'`` still commits ToolEffectPending before
+    execution and settles interrupted positions as ``outcome_unknown`` on recovery."""
+    read_only_never = AgentTool(
+        name="lookup",
+        description="lookup",
+        input_model=Args,
+        execute=_unused,
+        replay_policy="never",
+        read_only=True,
+    )
+    plan = AgentRunPlan.from_tools(
+        [read_only_never], model_role="query", context_policy_revision="v1"
+    )
+
+    class CrashBesideNeighbour(Effects):
+        def __init__(self, *, session_id: SessionId, turns: list[AssistantTurn]) -> None:
+            super().__init__(session_id=session_id)
+            self.turns = turns
+            self.attempts: list[AttemptId] = []
+            self.third_finished = asyncio.Event()
+            self.crash = True
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: ToolBatchItem,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral,
+            in_source_order,
+        ) -> ToolEffectResult[EffectHostUpdate]:
+            self.attempts.append(attempt_id)
+            if self.crash and item.source_index == 1:
+                await self.third_finished.wait()
+                raise asyncio.CancelledError
+            if item.source_index == 2:
+                self.third_finished.set()
+            await in_source_order()
+            return ToolEffectResult(
+                ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="succeeded",
+                    text=f"found {arguments['value']}",
+                ),
+                None,
+            )
+
+    claimed = await _claim(pool)
+    repository = claimed.execution.session_repository
+    epoch = claimed.execution.fencing_epoch
+    session_id = _claimed_session(claimed)
+    calls = tuple(ToolCall(f"c{index}", "lookup", {"value": str(index)}) for index in range(3))
+    first = CrashBesideNeighbour(
+        session_id=session_id,
+        turns=[AssistantTurn(text="", tool_calls=calls, stop_reason="tool_use")],
+    )
+    runtime = AgentSessionRuntime(
+        repository=repository,
+        effects=first,
+        tools=[read_only_never],
+        fencing_epoch=epoch,
+        holder="run",
+    )
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="read-only-never-group",
+        content="question",
+        plan=plan,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(
+            runtime.drive(session_id=session_id, operation_id=accepted.operation_id), timeout=10
+        )
+
+    recovered = CrashBesideNeighbour(
+        session_id=session_id,
+        turns=[AssistantTurn(text="done", tool_calls=(), stop_reason="stop")],
+    )
+    recovered.crash = False
+    fresh = AgentSessionRuntime(
+        repository=repository,
+        effects=recovered,
+        tools=[read_only_never],
+        fencing_epoch=epoch,
+        holder="run",
+    )
+    pending = (await fresh.restore(session_id=session_id, operation_id=accepted.operation_id)).state
+    assert isinstance(pending, ToolEffectPending)
+    assert (pending.source_index, pending.attempt_id) == (1, first.attempts[1])
+    assert pending.concurrent_attempt_ids == (first.attempts[2],)
+
+    final = await fresh.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    results = [
+        entry
+        for entry in (await repository.load(session_id)).entries
+        if isinstance(entry, ToolResultMessageEntry)
+    ]
+    assert [(entry.source_index, entry.result.outcome) for entry in results] == [
+        (0, "succeeded"),
+        (1, "outcome_unknown"),
+        (2, "outcome_unknown"),
+    ]
+    assert recovered.attempts == []
 
 
 async def test_transact_query_work_is_constant_with_large_retained_session(pool) -> None:
@@ -776,7 +893,8 @@ async def test_transact_query_work_is_constant_with_large_retained_session(pool)
     small_calls, small_commit = await measured_append(small_id, small_root.entry_id, 1)
     large_calls, large_commit = await measured_append(large_id, parent_id, 1)
 
-    assert len(small_calls) == len(large_calls) == 10
+    # Skipping redundant _CREATE_SESSION on existing sessions keeps per-txn queries at 9.
+    assert len(small_calls) == len(large_calls) == 9
     assert sum(rows for _method, _query, rows in small_calls) == 6
     assert sum(rows for _method, _query, rows in large_calls) == 6
     assert small_commit.appended_sequences == (2,)
@@ -1662,10 +1780,8 @@ async def test_the_images_a_run_attached_are_the_rows_its_answer_may_place(pool)
     runs = await _store(pool)
     run = SimpleNamespace(owner_id=_OWNER, run_id=claimed.run.run_id)
 
-    held = await held_image_ids(
-        runs,
-        cast(RunSession, run),
-        "![chart](evidence:res-view-held) ![logo](evidence:res-web-image)",
+    held = await hold_placed_images(
+        runs, cast(RunSession, run), {"res-view-held", "res-web-image"}, lineage=None
     )
 
     assert held == {"res-view-held"}
@@ -2996,3 +3112,303 @@ async def test_recoveries_that_commit_something_new_are_not_counted_against_the_
     assert recoveries == turns > MAX_RECLAIMS_WITHOUT_PROGRESS
     run = await store.get_run(owner_id=_OWNER, run_id=claimed.run.run_id)
     assert run is not None and run.status == "running"
+
+
+async def test_terminal_operation_meta_plan_json_is_slimmed_in_postgres(pool) -> None:
+    """Terminalizing an Operation slims its stored ``operation_meta.plan_json`` to ``{}`` while
+    preserving ``idempotency_key``, ``acceptance_digest``, and ``plan_digest``."""
+    claimed = await _claim(pool)
+    repository = claimed.execution.session_repository
+    epoch = claimed.execution.fencing_epoch
+    session_id = _claimed_session(claimed)
+    tool = AgentTool(name="lookup", description="lookup", input_model=Args, execute=_unused)
+    plan = AgentRunPlan.from_tools([tool], model_role="query", context_policy_revision="v1")
+    effects = Effects(session_id=session_id)
+    effects.turns = [AssistantTurn(text="final answer", tool_calls=(), stop_reason="stop")]
+    runtime = AgentSessionRuntime(
+        repository=repository, effects=effects, tools=[tool], fencing_epoch=epoch, holder="run"
+    )
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="slim-meta-op",
+        content="hello",
+        plan=plan,
+    )
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+
+    # Verify the underlying Postgres JSONB row itself was slimmed on terminal commit.
+    async with pool.acquire() as conn:
+        raw_plan = await conn.fetchval(
+            "SELECT payload_json->>'plan_json' FROM dlightrag_agent_session_registers "
+            "WHERE owner_id = $1 AND session_id = $2 "
+            "  AND register_kind = 'operation_meta' AND register_key = $3",
+            _OWNER,
+            uuid.UUID(session_id.value),
+            accepted.operation_id.value,
+        )
+    assert raw_plan == "{}"
+
+    # Idempotent replay still matches the preserved acceptance_digest and plan_digest.
+    replayed = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="slim-meta-op",
+        content="hello",
+        plan=plan,
+    )
+    assert replayed.created is False
+    assert replayed.operation_id == accepted.operation_id
+
+
+async def test_sixteen_parallel_children_commit_without_parent_row_for_update_contention(
+    pool,
+) -> None:
+    """16 concurrent Child Session transactions share-lock ``dlightrag_runs`` (FOR SHARE) so
+    they commit in parallel without serializing on an exclusive FOR UPDATE parent-row lock,
+    while parent reclaim/terminalization still fences them."""
+    store = await _store(pool)
+    claimed = await _claim(pool)
+    run_id = claimed.run.run_id
+    parent_session_id = _claimed_session(claimed)
+    parent_epoch = claimed.run.fencing_epoch
+
+    child_ids = [SessionId.new() for _ in range(16)]
+    child_epochs: list[int] = []
+    for idx, child_id in enumerate(child_ids):
+        assert await store.upsert_child_session(
+            owner_id=_OWNER,
+            run_id=run_id,
+            child_session_id=child_id.value,
+            parent_session_id=parent_session_id.value,
+            parent_call_id=f"call-{idx}",
+            worker_id=_WORKER,
+            fencing_epoch=parent_epoch,
+            objective=f"child-{idx}",
+            context_mode="isolated",
+            model_role="query",
+            context_snapshot={
+                "parent_session_id": parent_session_id.value,
+                "parent_entry_id": EntryId.new().value,
+                "depth": 0,
+                "messages": [],
+            },
+            plan={"schema_version": 4, "tools": []},
+        )
+        epoch = await store.claim_child_session(
+            owner_id=_OWNER,
+            run_id=run_id,
+            child_session_id=child_id.value,
+            worker_id=_WORKER,
+            fencing_epoch=parent_epoch,
+        )
+        assert isinstance(epoch, int)
+        child_epochs.append(epoch)
+
+    # Hold a FOR SHARE lock on the parent run row on a separate connection; if any child txn
+    # tried to take FOR UPDATE on dlightrag_runs or UPDATE dlightrag_runs, it would block
+    # and time out! With FOR SHARE + skipped parent progress update, all 16 commit cleanly.
+    async with pool.acquire() as holder_conn:
+        async with holder_conn.transaction():
+            locked = await holder_conn.fetchval(
+                "SELECT 1 FROM dlightrag_runs WHERE owner_id = $1 AND run_id = $2 FOR SHARE",
+                _OWNER,
+                uuid.UUID(run_id),
+            )
+            assert locked == 1
+
+            async def commit_child(child_id: SessionId, child_epoch: int, idx: int) -> None:
+                parent_repo = claimed.execution.session_repository
+                assert isinstance(parent_repo, PGAgentSessionRepository)
+                child_repo = parent_repo.for_child(child_id, fencing_epoch=child_epoch)
+                entry = UserMessageEntry(
+                    entry_id=EntryId.new(),
+                    session_id=child_id,
+                    timestamp=datetime.now(UTC),
+                    content=f"child work {idx}",
+                )
+                head = LaneHead(LaneId.main(), entry.entry_id)
+                state = LaneState(LaneId.main())
+                outcome = await child_repo.transact(
+                    session_id=child_id,
+                    fencing_epoch=child_epoch,
+                    transaction=SessionTransaction.from_parts(
+                        entries=[entry],
+                        register_writes=[SetRegister(head), SetRegister(state)],
+                        expectations=[
+                            RegisterExpectation(head.ref, None),
+                            RegisterExpectation(state.ref, None),
+                        ],
+                    ),
+                )
+                assert isinstance(outcome, TransactionCommit)
+                assert await store.heartbeat_child_session(
+                    owner_id=_OWNER,
+                    run_id=run_id,
+                    child_session_id=child_id.value,
+                    worker_id=_WORKER,
+                    fencing_epoch=parent_epoch,
+                    child_fencing_epoch=child_epoch,
+                )
+
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        commit_child(cid, ep, i)
+                        for i, (cid, ep) in enumerate(zip(child_ids, child_epochs, strict=True))
+                    )
+                ),
+                timeout=10.0,
+            )
+
+
+async def test_slim_child_status_projection_excludes_large_jsonb_columns(pool) -> None:
+    """``load_child_status`` and ``list_child_statuses`` return lightweight scalar columns and
+    dispatch flags without fetching or deserializing ``context_snapshot_json`` or ``plan_json``."""
+    store = await _store(pool)
+    claimed = await _claim(pool)
+    run_id = claimed.run.run_id
+    parent_session_id = _claimed_session(claimed)
+    child_id = SessionId.new()
+    heavy = "x" * 200_000
+    assert await store.upsert_child_session(
+        owner_id=_OWNER,
+        run_id=run_id,
+        child_session_id=child_id.value,
+        parent_session_id=parent_session_id.value,
+        parent_call_id="call-heavy",
+        parent_intent_id=IntentId.new().value,
+        worker_id=_WORKER,
+        fencing_epoch=claimed.run.fencing_epoch,
+        objective="heavy child",
+        context_mode="parent",
+        model_role="query",
+        context_snapshot={
+            "parent_session_id": parent_session_id.value,
+            "parent_entry_id": EntryId.new().value,
+            "depth": 0,
+            "messages": [{"role": "user", "content": heavy}],
+        },
+        plan={"schema_version": 4, "tools": [{"name": "t", "blob": heavy}]},
+        budget={"provider_attempt_limit": 2},
+        host_state={"wake": "each", "title": "Heavy Child"},
+    )
+
+    slim = await store.load_child_status(
+        owner_id=_OWNER, run_id=run_id, child_session_id=child_id.value
+    )
+    assert slim is not None
+    assert slim["child_session_id"] == child_id.value
+    assert slim["status"] == "running"
+    assert slim["has_dispatch_envelope"] is True
+    assert slim["envelope_parent_session_id"] == parent_session_id.value
+    assert slim["host_state"] == {"wake": "each", "title": "Heavy Child"}
+    for heavy_key in ("context_snapshot", "plan", "budget", "tools", "operation_usage"):
+        assert heavy_key not in slim
+
+    statuses = await store.list_child_statuses(owner_id=_OWNER, run_id=run_id)
+    assert len(statuses) == 1
+    assert statuses[0]["child_session_id"] == child_id.value
+    assert "context_snapshot" not in statuses[0]
+    assert "plan" not in statuses[0]
+
+
+async def test_pg_child_memory_operation_event_uses_parent_fencing_epoch(pool) -> None:
+    """A child session whose fencing_epoch differs from its parent Run's epoch still writes
+    memory_operation_settled events using the parent Run's fencing_epoch."""
+    from dlightrag.engine.agent.session.transactions import HostDeltaSettlement
+    from dlightrag.engine.runtime.settlements import (
+        EffectHostUpdate,
+        MemoryOperationSettlement,
+    )
+
+    store = await _store(pool)
+    first_claim = await _claim(pool)
+    run_id = first_claim.run.run_id
+    # Expire lease and reclaim so parent fencing_epoch becomes 2 (distinct from child epoch 1!).
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dlightrag_runs SET lease_expires_at = NOW() - INTERVAL '1 minute'"
+            " WHERE owner_id = $1 AND run_id = $2",
+            _OWNER,
+            uuid.UUID(run_id),
+        )
+    reclaimed = await store.claim_next(worker_id=_WORKER, run_kinds=("answer",))
+    assert reclaimed is not None
+    assert reclaimed.run.run_id == run_id
+    assert reclaimed.run.fencing_epoch == 2
+
+    parent_session_id = _claimed_session(reclaimed)
+    child_id = SessionId.new()
+    assert await store.upsert_child_session(
+        owner_id=_OWNER,
+        run_id=run_id,
+        child_session_id=child_id.value,
+        parent_session_id=parent_session_id.value,
+        parent_call_id="call-mem",
+        parent_intent_id=IntentId.new().value,
+        worker_id=_WORKER,
+        fencing_epoch=reclaimed.run.fencing_epoch,
+        objective="child memory write",
+        context_mode="isolated",
+        model_role="query",
+        context_snapshot={},
+        plan={"schema_version": 4},
+        budget={},
+        host_state={},
+    )
+    child_epoch = await store.claim_child_session(
+        owner_id=_OWNER,
+        run_id=run_id,
+        child_session_id=child_id.value,
+        worker_id=_WORKER,
+        fencing_epoch=reclaimed.run.fencing_epoch,
+    )
+    assert child_epoch == 1
+    assert child_epoch != reclaimed.run.fencing_epoch
+
+    parent_repo = reclaimed.execution.session_repository
+    assert isinstance(parent_repo, PGAgentSessionRepository)
+    child_repo = parent_repo.for_child(child_id, fencing_epoch=child_epoch)
+    entry = UserMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=child_id,
+        timestamp=datetime.now(UTC),
+        content="remember preference",
+    )
+    head = LaneHead(LaneId.main(), entry.entry_id)
+    state = LaneState(LaneId.main())
+    outcome = await child_repo.transact(
+        session_id=child_id,
+        fencing_epoch=child_epoch,
+        transaction=SessionTransaction.from_parts(
+            entries=[entry],
+            register_writes=[SetRegister(head), SetRegister(state)],
+            expectations=[
+                RegisterExpectation(head.ref, None),
+                RegisterExpectation(state.ref, None),
+            ],
+            host_deltas=[
+                HostDeltaSettlement(
+                    intent_id=IntentId.new(),
+                    value=EffectHostUpdate(
+                        memory_operation=MemoryOperationSettlement(
+                            operation="remember",
+                            outcome="changed",
+                            kind="preference",
+                            body="Prefer concise tables.",
+                            memory_ids=("mem-1",),
+                            change_id="chg-1",
+                        )
+                    ),
+                )
+            ],
+        ),
+    )
+    assert isinstance(outcome, TransactionCommit)
+    events = await store.read_event_page(owner_id=_OWNER, run_id=run_id, after_sequence=0)
+    mem_events = [ev for ev in events if ev.event_type == "memory_operation_settled"]
+    assert len(mem_events) == 1
+    assert mem_events[0].payload["operation"] == "remember"
+    assert mem_events[0].payload["session_id"] == child_id.value

@@ -4,33 +4,22 @@
  *  unless it holds them. */
 
 import {expect} from '@esm-bundle/chai';
-import {RUN_AGENT} from '../lib/agent-id.ts';
-import {activityPage, answeredTurn, overview, roster, row, searchPage, serve, sourceFor, stepSearchPage} from '../testing/traces.ts';
+import {activityPage, answeredTurn, overview, roster, row, serve, sourceFor, stepSearchPage} from '../testing/traces.ts';
 import {mount, restoreDockFixtures, rowFor, rows, session} from '../testing/traces-dock.ts';
 import {waitFor} from '../testing/dom.ts';
 import './inspector-traces.ts';
 
 restoreDockFixtures();
 
-it('shows the words that a Run\'s own agent holds, which the wire calls main', async () => {
-  serve({
+it('shows the words that a Run\'s own agent holds, using only /steps/search (no duplicate /transcript/search)', async () => {
+  const served = serve({
     page: () => roster([row('a', 'succeeded')], null, 'succeeded'),
     transcript: async () => activityPage([{role: 'assistant', content: 'the whole transcript'}]),
+    stepSearch: () => stepSearchPage([
+      {agent: 'main', agent_label: 'main', kind: 'tool', name: 'read', subject: null, excerpt: '…基于德国联邦银行…', sequence: 1},
+    ], {terms: ['基于德国联邦银行'], matched: 1}),
   });
-  const source = {
-    ...sourceFor('run-1', answeredTurn({state: 'succeeded'})).source,
-    search: async (text: string) => ({
-      query: text,
-      terms: ['基于德国联邦银行'],
-      total: 1,
-      match: 'all',
-      messages: [
-        {role: 'tool', name: 'read', content: '…基于德国联邦银行…', snippet: '…基于德国联邦银行…',
-         agent: RUN_AGENT, agentLabel: null, sequence: 1, toolCalls: [], toolCallId: 't1', isError: false},
-      ],
-    }),
-  };
-  const dock = await mount(source as never, 900);
+  const dock = await mount(sourceFor('run-1', answeredTurn({state: 'succeeded'})).source, 900);
   const box = dock.querySelector('input[type="search"]') as HTMLInputElement;
   box.value = '基于德国联邦银行';
   box.dispatchEvent(new Event('input', {bubbles: true}));
@@ -42,29 +31,26 @@ it('shows the words that a Run\'s own agent holds, which the wire calls main', a
     (dock.querySelector('[data-agent-session="main"]')?.textContent ?? '').includes('1 match'),
     'the Run\'s own row carries the count',
   ).to.equal(true);
+  expect(
+    served.filter((request) => request.path.endsWith('/transcript/search')),
+    'never fires redundant /transcript/search alongside /steps/search',
+  ).to.have.length(0);
+  expect(
+    served.filter((request) => request.path.endsWith('/steps/search')),
+    'issues a single /steps/search request',
+  ).to.have.length(1);
 });
 
 it('filters the list and the pane down to what the words were found in', async () => {
   serve({
     page: () => roster([row('a', 'succeeded'), row('b', 'succeeded')], null, 'succeeded'),
     transcript: async () => activityPage([{role: 'assistant', content: 'the whole transcript'}]),
+    stepSearch: () => stepSearchPage([
+      {agent: 'a', agent_label: null, kind: 'say', name: null, subject: null, excerpt: 'the branch question', sequence: 1},
+      {agent: 'main', agent_label: 'main', kind: 'say', name: null, subject: null, excerpt: 'another branch', sequence: 2},
+    ], {terms: ['branch'], matched: 2}),
   });
-  const source = {
-    ...sourceFor('run-1', answeredTurn({state: 'succeeded'})).source,
-    search: async (text: string) => ({
-      query: text,
-      terms: ['branch'],
-      total: 2,
-      match: 'all',
-      messages: [
-        {role: 'assistant', content: 'the branch question', snippet: 'a look at the branch question',
-         agent: {kind: 'child', id: 'a'}, agentLabel: null, sequence: 1, toolCalls: [], toolCallId: '', name: '', isError: false},
-        {role: 'assistant', content: 'another branch', snippet: 'a second branch',
-         agent: RUN_AGENT, agentLabel: null, sequence: 2, toolCalls: [], toolCallId: '', name: '', isError: false},
-      ],
-    }),
-  };
-  const dock = await mount(source as never, 900);
+  const dock = await mount(sourceFor('run-1', answeredTurn({state: 'succeeded'})).source, 900);
   await waitFor(() => rows(dock).length === 2);
 
   const box = dock.querySelector('input[type="search"]') as HTMLInputElement;
@@ -78,7 +64,7 @@ it('filters the list and the pane down to what the words were found in', async (
   const markFold = dock.querySelector('mark')?.closest('details') ?? null;
   expect(markFold === null || markFold.open, 'and what was found is shown, not folded away').to.equal(true);
   expect(dock.querySelectorAll('mark').length, 'every match is marked').to.be.greaterThan(0);
-  const pane = dock.textContent ?? '';
+  const pane = session(dock)?.textContent ?? '';
   expect(pane.includes('the whole transcript'), 'the pane holds the matches, not the transcript').to.equal(false);
   // The Run's own agent answers first, so a reader lands on the matches it holds.
   expect(pane.includes('another branch'), 'and the matches that agent holds').to.equal(true);
@@ -94,24 +80,12 @@ it('shows a child its own matches when the words are in more than one agent', as
   serve({
     page: () => roster([row('a', 'succeeded'), row('b', 'succeeded')], null, 'succeeded'),
     transcript: async () => activityPage([{role: 'assistant', content: 'the whole transcript'}]),
+    stepSearch: () => stepSearchPage([
+      {agent: 'main', agent_label: 'main', kind: 'say', name: null, subject: null, excerpt: '主代理里的德国段落', sequence: 1},
+      {agent: 'a', agent_label: 'Build the QUANTITATIVE SPINE', kind: 'tool', name: 'read', subject: null, excerpt: '子代理里的德国记录', sequence: 2},
+    ], {terms: ['德国'], matched: 2}),
   });
-  const source = {
-    ...sourceFor('run-1', answeredTurn({state: 'succeeded'})).source,
-    search: async (text: string) => ({
-      query: text,
-      terms: ['德国'],
-      total: 2,
-      match: 'all',
-      messages: [
-        {role: 'assistant', content: '主代理里的德国段落', snippet: '…德国…',
-         agent: RUN_AGENT, agentLabel: null, sequence: 1, toolCalls: [], toolCallId: '', name: '', isError: false},
-        {role: 'tool', content: '子代理里的德国记录', snippet: '…德国…',
-         agent: {kind: 'child', id: 'a'}, agentLabel: 'Build the QUANTITATIVE SPINE', sequence: 2,
-         toolCalls: [], toolCallId: 't1', name: 'read', isError: false},
-      ],
-    }),
-  };
-  const dock = await mount(source as never, 900);
+  const dock = await mount(sourceFor('run-1', answeredTurn({state: 'succeeded'})).source, 900);
   await waitFor(() => rows(dock).length === 2);
   const box = dock.querySelector('input[type="search"]') as HTMLInputElement;
   box.value = '德国';
@@ -121,8 +95,9 @@ it('shows a child its own matches when the words are in more than one agent', as
   // The child whose words hold a match must show that match when a reader walks to it.
   rowFor(dock, 'a').click();
   await waitFor(() => (session(dock)?.textContent ?? '').includes('子代理里的德国记录'));
-  expect(dock.textContent ?? '', 'the child shows the message the words were found in').to.contain('子代理里的德国记录');
-  expect(dock.textContent ?? '', 'and not the other agent\'s').to.not.contain('主代理里的德国段落');
+  const pane = session(dock)?.textContent ?? '';
+  expect(pane, 'the child shows the message the words were found in').to.contain('子代理里的德国记录');
+  expect(pane, 'and not the other agent\'s').to.not.contain('主代理里的德国段落');
 });
 
 it('narrows the pane of the child a reader already has open', async () => {
@@ -130,21 +105,11 @@ it('narrows the pane of the child a reader already has open', async () => {
     page: () => roster([row('a', 'succeeded'), row('b', 'succeeded')], null, 'succeeded'),
     transcript: async () => activityPage([{role: 'assistant', content: 'THE WHOLE STEP TEXT',
       toolCalls: [], toolCallId: '', agent: 'a', agentLabel: null, snippet: '', isError: false}]),
+    stepSearch: () => stepSearchPage([
+      {agent: 'a', agent_label: null, kind: 'tool', name: 'read', subject: null, excerpt: '…此处提到联邦…', sequence: 30},
+    ], {terms: ['联邦'], matched: 1}),
   });
-  const source = {
-    ...sourceFor('run-1', answeredTurn({state: 'succeeded'})).source,
-    search: async (text: string) => ({
-      query: text,
-      terms: ['联邦'],
-      total: 1,
-      match: 'all',
-      messages: [
-        {role: 'tool', name: 'read', content: '…此处提到联邦…', snippet: '…此处提到联邦…',
-         agent: {kind: 'child', id: 'a'}, agentLabel: null, sequence: 30, toolCalls: [], toolCallId: 't1', isError: false},
-      ],
-    }),
-  };
-  const dock = await mount(source as never, 900);
+  const dock = await mount(sourceFor('run-1', answeredTurn({state: 'succeeded'})).source, 900);
   await waitFor(() => rows(dock).length === 2);
   // The reader is already reading this child when they search.
   rowFor(dock, 'a').click();
@@ -188,16 +153,11 @@ it('leaves a message that holds the words open, never folded away', async () => 
   serve({
     page: () => roster([row('a', 'succeeded')], null, 'succeeded'),
     transcript: async () => activityPage([{role: 'assistant', content: 'the whole transcript', tool_calls: []}]),
+    stepSearch: () => stepSearchPage([
+      {agent: 'main', agent_label: 'main', kind: 'say', name: null, subject: null, excerpt: `${body}\n提到了联邦\n${body}`, sequence: 1},
+    ], {terms: ['联邦'], matched: 1}),
   });
-  const source = {
-    ...sourceFor('run-1', answeredTurn({state: 'succeeded'})).source,
-    search: async (text: string) => ({
-      query: text, terms: ['联邦'], total: 1, match: 'all',
-      messages: [{role: 'assistant', content: `${body}\n提到了联邦\n${body}`, snippet: '', agent: RUN_AGENT,
-        agentLabel: null, sequence: 1, toolCalls: [], toolCallId: '', name: '', isError: false}],
-    }),
-  };
-  const dock = await mount(source as never, 900);
+  const dock = await mount(sourceFor('run-1', answeredTurn({state: 'succeeded'})).source, 900);
   await waitFor(() => rows(dock).length === 1);
   const box = dock.querySelector('input[type="search"]') as HTMLInputElement;
   box.value = '联邦';
@@ -226,14 +186,9 @@ function match(extra: Record<string, unknown> = {}): Record<string, unknown> {
 }
 
 it('searches the Run\'s steps and opens the agent a match names', async () => {
-  serve({
+  const served = serve({
     page: () => roster([row('a', 'succeeded')], null, 'succeeded'),
     overview: () => Response.json(overview()),
-    // The words are in both agents' transcripts too, so the switcher keeps both pages offered.
-    search: (text) => searchPage([
-      {role: 'assistant', content: 'The cap is 6%.', agent: 'main', snippet: 'the cap'},
-      {role: 'assistant', content: 'The child looked too.', agent: 'a', snippet: 'looked'},
-    ], {terms: [text], total: 2}),
     stepSearch: (text) => stepSearchPage([
       match({marks: ['failed']}),
       // A child row the roster cannot name: the fallback copy, never the Session's id.
@@ -248,6 +203,7 @@ it('searches the Run\'s steps and opens the agent a match names', async () => {
   box.dispatchEvent(new Event('input', {bubbles: true}));
   await new Promise((resolve) => setTimeout(resolve, 260));
   await waitFor(() => dock.querySelectorAll('[data-search-step]').length === 2);
+  expect(served.filter((request) => request.path.endsWith('/transcript/search'))).to.have.length(0);
 
   const panel = dock.querySelector<HTMLElement>('[data-step-search]')!;
   expect(panel.querySelector('[data-search-count]')!.textContent).to.contain('2 matching steps');
@@ -358,9 +314,6 @@ it('clearing the words restores the Run overview the dock holds', async () => {
 it('shows the matching steps above the page in a narrow dock, not folded', async () => {
   serve({
     page: () => roster([row('a', 'succeeded')], null, 'succeeded'),
-    search: (text) => searchPage([
-      {role: 'assistant', content: 'The cap is 6%.', agent: 'main', snippet: 'the cap'},
-    ], {terms: [text], total: 1}),
     stepSearch: () => stepSearchPage([match({sequence: 3})], {matched: 1}),
   });
   const dock = await mount(sourceFor().source, 420);
@@ -380,9 +333,6 @@ it('shows the matching steps above the page in a narrow dock, not folded', async
 it('drops the words and the step list when the Run changes', async () => {
   serve({
     page: () => roster([row('a', 'succeeded')], null, 'succeeded'),
-    search: (text) => searchPage([
-      {role: 'assistant', content: 'The cap is 6%.', agent: 'main', snippet: 'the cap'},
-    ], {terms: [text], total: 1}),
     stepSearch: () => stepSearchPage([match()], {matched: 1}),
   });
   const dock = await mount(sourceFor().source, 900);
@@ -397,4 +347,45 @@ it('drops the words and the step list when the Run changes', async () => {
   await dock.updateComplete;
   await waitFor(() => dock.querySelector('[data-step-search]') === null);
   expect((dock.querySelector('input[type="search"]') as HTMLInputElement).value).to.equal('');
+});
+
+it('renders line 2+ matched snippet with <mark> highlights and uses whole-Run agent_counts for page 2+ agents', async () => {
+  serve({
+    page: () => roster([row('a', 'succeeded'), row('b', 'succeeded')], null, 'succeeded'),
+    transcript: async () => activityPage([{role: 'assistant', content: 'the whole transcript'}]),
+    stepSearch: () => stepSearchPage([
+      {
+        agent: 'main',
+        agent_label: 'main',
+        kind: 'tool',
+        name: 'read',
+        subject: 'filing.pdf',
+        // Excerpt is line 1 (does NOT contain the matched term); snippet holds line 12's match!
+        excerpt: 'Table of Contents',
+        snippet: '…clause 12 defines the covenant ratio at 3.5x…',
+        sequence: 5,
+      },
+    ], {
+      terms: ['covenant'],
+      matched: 4,
+      next_before: 'cursor-page-2',
+      // Agent 'b' has 3 matches on page 2 (not present in page 1's steps array).
+      agent_counts: {main: 1, b: 3},
+    }),
+  });
+  const dock = await mount(sourceFor('run-1', answeredTurn({state: 'succeeded'})).source, 900);
+  await waitFor(() => rows(dock).length === 2);
+
+  const box = dock.querySelector('input[type="search"]') as HTMLInputElement;
+  box.value = 'covenant';
+  box.dispatchEvent(new Event('input', {bubbles: true}));
+  await waitFor(() => dock.querySelectorAll('mark').length > 0);
+
+  // Narrowed timeline renders the matched neighborhood from `snippet` with <mark> highlight.
+  expect(dock.querySelector('mark')?.textContent).to.equal('covenant');
+  expect(session(dock)?.textContent ?? '').to.contain('clause 12 defines the covenant ratio');
+
+  // Switcher keeps agent 'b' visible with its 3 matches from whole-Run `agent_counts` (never 0/hidden).
+  expect(rows(dock).map((one) => one.id)).to.deep.equal(['b']);
+  expect(rows(dock)[0]?.text ?? '').to.contain('3 matches');
 });

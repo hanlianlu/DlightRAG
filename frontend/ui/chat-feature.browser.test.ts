@@ -468,6 +468,7 @@ it('maps every server answer phase and tool name to qualitative deterministic co
     preparing: 'Preparing...',
     working: 'Working...',
     generating: 'Generating answer...',
+    waiting_for_human: 'Waiting for your input...',
   });
   for (const [phase, label] of Object.entries(ANSWER_PHASE_LABELS)) {
     expect(answerPhaseLabel(phase)).to.equal(label);
@@ -653,6 +654,8 @@ it('shows cancel-aware reconnect state and preserves stopping when reconnecting'
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
 
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
@@ -756,6 +759,8 @@ it('frame-batches 2,000 streamed tokens into bounded Chat and Message List updat
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
 
   try {
@@ -863,6 +868,8 @@ it('shows the answer a live done frame carries when no refresh can supply it', a
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
 
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
@@ -920,6 +927,8 @@ it('rolls the reasoning folds and the tool rows into one growing live process tr
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
 
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
@@ -1005,6 +1014,8 @@ it('keeps the first answer of a new conversation when the history refresh after 
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   feature.view = {
     kind: 'ready',
@@ -1087,6 +1098,8 @@ it('hands an open dock every batch of its Run\'s events, and its end', async () 
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
 
   try {
@@ -1162,6 +1175,8 @@ it('announces the end of a run with children that its stored row reports', async
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
 
   try {
@@ -1336,6 +1351,8 @@ it('shows the goal the Agent creates mid-run without a reload', async () => {
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   feature.view = {
@@ -1697,6 +1714,7 @@ it('shows a running answer\'s text and steps once after the reader leaves its co
   conversationStore.adoptCreatedConversation({
     conversationId: 'leave', title: 'Leave', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
     forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+    goalPhase: null, goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   const announced: string[] = [];
@@ -1812,6 +1830,7 @@ function followingOverABrokenNetwork(name: string): {
   conversationStore.adoptCreatedConversation({
     conversationId: name, title: name, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
     forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+    goalPhase: null, goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   feature.view = {kind: 'ready', conversationId: name, lineage: null, history: [running]};
@@ -1889,6 +1908,7 @@ it('offers Retry on a Run the server says has failed, and says when a stop did n
   conversationStore.adoptCreatedConversation({
     conversationId: 'failed', title: 'Failed', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
     forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+    goalPhase: null, goalObjective: null,
   });
   const feature = document.createElement('dl-chat-feature') as DlChatFeature;
   const toasts: string[] = [];
@@ -1907,5 +1927,217 @@ it('offers Retry on a Run the server says has failed, and says when a stop did n
   await waitFor(() => feature.turns[0]?.state === 'failed');
   await settle(feature);
   expect(feature.querySelector('[aria-label="Retry this message"]') !== null).to.equal(true);
+  feature.detachRun();
+});
+
+it('re-attaches SSE on ask_user reply after stream drop, prevents stale history from resurrecting resolved cards, and clears expired cards on authoritative history or 409', async () => {
+  const wait = {
+    waitId: 'wait-sse-drop',
+    waitKind: 'ask_user' as const,
+    prompt: {
+      question: 'Proceed with FY2026?',
+      options: ['Yes', 'No'],
+      allowFreeText: true,
+      url: null,
+      reason: null,
+    },
+    expiresAt: '2026-12-27T00:00:00Z',
+  };
+  const runningTurn: ConversationTurn = {
+    ...storedTurn(),
+    turnId: 'turn-wait',
+    answerRunId: 'run-wait',
+    status: 'running',
+    presentation: null,
+    humanWait: wait,
+  };
+
+  const originalSetTimeout = window.setTimeout;
+  window.setTimeout = ((handler: TimerHandler) => originalSetTimeout(handler, 0)) as typeof window.setTimeout;
+  let streamDropped = true;
+  let eventStreamsOpened = 0;
+  let resumeStream!: () => void;
+  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/runs/run-wait/events')) {
+      eventStreamsOpened += 1;
+      if (streamDropped) {
+        // Initial SSE connection (and automatic reconnect retries) drop (simulating a >60s proxy drop).
+        return Promise.reject(new TypeError('network drop'));
+      }
+      return Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+        start(stream): void {
+          resumeStream = () => {
+            stream.enqueue(new TextEncoder().encode(
+              `id: 2\nevent: done\ndata: ${JSON.stringify({status: 'succeeded', presentation: presentationWire(presentation)})}\n\n`,
+            ));
+            stream.close();
+          };
+          init?.signal?.addEventListener('abort', () => stream.error(new DOMException('Aborted', 'AbortError')), {once: true});
+        },
+      }), {status: 200, headers: {'Content-Type': 'text/event-stream'}}));
+    }
+    if (url.endsWith('/runs/run-wait')) {
+      return Promise.resolve(new Response('{}', {status: 503}));
+    }
+    if (url.endsWith('/answer/run-wait/human-response')) {
+      return Promise.resolve(Response.json({status: 'resumed', run_id: 'run-wait', wait_id: wait.waitId}));
+    }
+    if (url.includes('/history')) {
+      return Promise.resolve(Response.json({
+        conversation: conversationWire({
+          conversationId: 'conv-wait', title: 'Wait', createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z', forkedFromConversationId: null, forkedFromTitle: null,
+          schedule: null, goalPhase: null, goalObjective: null,
+        }),
+        turns: [turnWire({...runningTurn, status: 'succeeded', presentation, humanWait: undefined})],
+        commands: [],
+        messages: [],
+        independent: false,
+        next_cursor: null,
+      }));
+    }
+    return Promise.resolve(new Response('{}', {status: 404}));
+  }) as typeof fetch;
+
+  conversationStore.adoptCreatedConversation({
+    conversationId: 'conv-wait', title: 'Wait', createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z', forkedFromConversationId: null, forkedFromTitle: null,
+    schedule: null, goalPhase: null, goalObjective: null,
+  });
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  try {
+    feature.view = {kind: 'ready', conversationId: 'conv-wait', lineage: null, history: [runningTurn]};
+    document.body.appendChild(feature);
+
+    // Wait for initial SSE connection to drop into retryable state while the wait card stays mounted.
+    await waitFor(() => feature.turns[0]?.state === 'retryable', 4000);
+    await settle(feature);
+    expect(feature.querySelector('dl-human-wait-card') !== null).to.equal(true);
+    const dropsBeforeReply = eventStreamsOpened;
+
+    // Network is reachable again when the user submits their reply -> must immediately re-attach SSE!
+    streamDropped = false;
+    feature.querySelector<HTMLButtonElement>('[data-human-wait-option="Yes"]')!.click();
+    await settle(feature);
+    feature.querySelector<HTMLButtonElement>('[data-human-wait-submit]')!.click();
+
+    await waitFor(() => eventStreamsOpened === dropsBeforeReply + 1);
+    await settle(feature);
+    expect(feature.querySelector('dl-human-wait-card') === null).to.equal(true);
+
+    // Stale in-flight history refresh still carrying the already-answered waitId must NOT resurrect the card!
+    feature.view = {kind: 'ready', conversationId: 'conv-wait', lineage: null, history: [runningTurn]};
+    await settle(feature);
+    expect(feature.querySelector('dl-human-wait-card') === null, 'stale history must not resurrect resolved card').to.equal(true);
+
+    // The re-attached SSE stream delivers the resumed answer live.
+    resumeStream();
+    await waitFor(() => feature.turns[0]?.state === 'succeeded');
+    feature.detachRun();
+  } finally {
+    window.setTimeout = originalSetTimeout;
+  }
+});
+
+it('clears a wait card when authoritative history omits humanWait, on 409 stale, or on Live Browser dock hand-back', async () => {
+  const browserWait = {
+    waitId: 'wait-browser-2',
+    waitKind: 'browser_takeover' as const,
+    prompt: {question: null, options: [], allowFreeText: true, url: 'https://sso.example.test', reason: 'Sign in'},
+    expiresAt: '2026-12-27T00:00:00Z',
+  };
+  const runningTurn: ConversationTurn = {
+    ...storedTurn(),
+    turnId: 'turn-b',
+    answerRunId: 'run-b',
+    status: 'running',
+    presentation: null,
+    humanWait: browserWait,
+  };
+
+  let historyRefreshCalls = 0;
+  const handBackCalls: string[] = [];
+  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/runs/run-b/events')) {
+      return Promise.resolve(new Response(new ReadableStream({
+        start(stream) {
+          init?.signal?.addEventListener('abort', () => stream.error(new DOMException('Aborted', 'AbortError')), {once: true});
+        },
+      }), {status: 200, headers: {'Content-Type': 'text/event-stream'}}));
+    }
+    if (url.endsWith('/answer/run-b/human-response')) {
+      handBackCalls.push(String(init?.body ?? ''));
+      // Simulate live-control hand-back already having resolved the wait on the server (409).
+      return Promise.resolve(Response.json({detail: 'Already resolved'}, {status: 409}));
+    }
+    if (url.includes('/history')) {
+      historyRefreshCalls += 1;
+      return Promise.resolve(Response.json({
+        conversation: conversationWire({
+          conversationId: 'conv-b', title: 'Browser', createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z', forkedFromConversationId: null, forkedFromTitle: null,
+          schedule: null, goalPhase: null, goalObjective: null,
+        }),
+        turns: [turnWire({...runningTurn, humanWait: undefined})],
+        commands: [],
+        messages: [],
+        independent: false,
+        next_cursor: null,
+      }));
+    }
+    return Promise.resolve(new Response('{}', {status: 404}));
+  }) as typeof fetch;
+
+  conversationStore.adoptCreatedConversation({
+    conversationId: 'conv-b', title: 'Browser', createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z', forkedFromConversationId: null, forkedFromTitle: null,
+    schedule: null, goalPhase: null, goalObjective: null,
+  });
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  feature.view = {kind: 'ready', conversationId: 'conv-b', lineage: null, history: [runningTurn]};
+  document.body.appendChild(feature);
+  await settle(feature);
+  expect(feature.querySelector('dl-human-wait-card') !== null).to.equal(true);
+
+  // 1) Authoritative history refresh with humanWait absent clears a wait resolved in another tab / expired.
+  feature.view = {
+    kind: 'ready',
+    conversationId: 'conv-b',
+    lineage: null,
+    history: [{...runningTurn, humanWait: undefined}],
+  };
+  await settle(feature);
+  expect(feature.querySelector('dl-human-wait-card') === null).to.equal(true);
+
+  // 2) Re-show a fresh browser_takeover wait, then hand back from the Live Browser dock -> resolves even on 409.
+  const secondWait = {...browserWait, waitId: 'wait-browser-3'};
+  feature.view = {
+    kind: 'ready',
+    conversationId: 'conv-b',
+    lineage: null,
+    history: [{...runningTurn, humanWait: secondWait}],
+  };
+  await settle(feature);
+  expect(feature.querySelector('dl-human-wait-card') !== null).to.equal(true);
+
+  await feature.handleLiveControlReleased('run-b');
+  await settle(feature);
+  expect(handBackCalls.length).to.equal(1);
+  expect(feature.querySelector('dl-human-wait-card') === null).to.equal(true);
+
+  // 3) Re-show another wait and click Hand back on card when server returns 409 -> dl-human-wait-stale refreshes & clears!
+  const thirdWait = {...browserWait, waitId: 'wait-browser-4'};
+  feature.view = {
+    kind: 'ready',
+    conversationId: 'conv-b',
+    lineage: null,
+    history: [{...runningTurn, humanWait: thirdWait}],
+  };
+  await settle(feature);
+  feature.querySelector<HTMLButtonElement>('[data-human-wait-hand-back]')!.click();
+  await waitFor(() => feature.querySelector('dl-human-wait-card') === null);
+  await waitFor(() => historyRefreshCalls >= 1);
   feature.detachRun();
 });

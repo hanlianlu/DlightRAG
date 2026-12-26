@@ -239,6 +239,85 @@ class TestMergeResults:
         assert ws_a_chunks[0]["file_path"] == "/report.pdf"
         assert ws_b_chunks[0]["file_path"] == "/report.pdf"
 
+    def test_score_aware_merge_ranks_by_relevance_while_preserving_floor(self) -> None:
+        r_high = _make_result(
+            chunks=[{"chunk_id": f"hi-{i}", "score": 0.95 - i * 0.05} for i in range(5)]
+        )
+        r_low = _make_result(
+            chunks=[{"chunk_id": f"lo-{i}", "score": 0.25 - i * 0.05} for i in range(5)]
+        )
+
+        merged = merge_results(
+            [r_high, r_low],
+            ["ws-high", "ws-low"],
+            policy=FederationMergePolicy(chunk_top_k=6, min_chunks_per_workspace=2),
+        )
+
+        # Top 4 from ws-high lead; ws-low keeps its floor of 2 below them without displacing top hits.
+        assert [c["chunk_id"] for c in merged.contexts["chunks"]] == [
+            "hi-0",
+            "hi-1",
+            "hi-2",
+            "hi-3",
+            "lo-0",
+            "lo-1",
+        ]
+        assert merged.trace["per_workspace_chunk_count"] == {"ws-high": 4, "ws-low": 2}
+
+    def test_score_aware_merge_with_zero_floor_is_pure_relevance_order(self) -> None:
+        r_low = _make_result(
+            chunks=[
+                {"chunk_id": "lo-0", "rerank_score": 0.15},
+                {"chunk_id": "lo-1", "rerank_score": 0.10},
+            ]
+        )
+        r_high = _make_result(
+            chunks=[
+                {"chunk_id": "hi-0", "rerank_score": 0.95},
+                {"chunk_id": "hi-1", "rerank_score": 0.88},
+                {"chunk_id": "hi-2", "rerank_score": 0.80},
+            ]
+        )
+
+        merged = merge_results(
+            [r_low, r_high],
+            ["ws-low", "ws-high"],
+            policy=FederationMergePolicy(chunk_top_k=3, min_chunks_per_workspace=0),
+        )
+
+        assert [c["chunk_id"] for c in merged.contexts["chunks"]] == ["hi-0", "hi-1", "hi-2"]
+        assert merged.trace["per_workspace_chunk_count"] == {"ws-high": 3}
+
+    def test_mixed_score_domains_interleave_by_rank_instead_of_comparing_scales(self) -> None:
+        r_reranked = _make_result(
+            chunks=[
+                {"chunk_id": "rr-0", "rerank_score": 0.90},
+                {"chunk_id": "rr-1", "rerank_score": 0.70},
+                {"chunk_id": "rr-2", "rerank_score": 0.50},
+            ]
+        )
+        r_rrf = _make_result(
+            chunks=[
+                {"chunk_id": "rf-0", "score": 0.032},
+                {"chunk_id": "rf-1", "score": 0.016},
+            ]
+        )
+
+        merged = merge_results(
+            [r_reranked, r_rrf],
+            ["ws-rerank", "ws-rrf"],
+            policy=FederationMergePolicy(chunk_top_k=4, min_chunks_per_workspace=0),
+        )
+
+        # Incompatible score domains (rerank_score vs RRF score) must interleave by rank.
+        assert [c["chunk_id"] for c in merged.contexts["chunks"]] == [
+            "rr-0",
+            "rf-0",
+            "rr-1",
+            "rf-1",
+        ]
+        assert merged.trace["merged_chunk_count"] == 4
+
 
 class TestFederatedRetrieve:
     """Test federated_retrieve orchestration."""
@@ -335,6 +414,7 @@ class TestFederatedRetrieve:
             "reranked": True,
             "output_chunk_count": 20,
         }
+        assert result.trace["merged_chunk_count"] == 20
         assert result.trace["federation_cap"] == 20
         # The reranked order is the reversed interleave, so ws-b's top chunk leads.
         assert result.contexts["chunks"][0]["_workspace"] == "ws-b"
@@ -359,6 +439,7 @@ class TestFederatedRetrieve:
         assert result.trace["federated_rerank"]["reranked"] is False
         assert result.trace["federated_rerank"]["error_type"] == "RuntimeError"
         assert result.trace["federation_cap"] == 20
+        assert result.trace["merged_chunk_count"] == 20
 
     @pytest.mark.asyncio
     async def test_federated_rerank_failure_fallback_keeps_the_fairness_lift(self) -> None:
@@ -388,6 +469,36 @@ class TestFederatedRetrieve:
         assert result.trace["federated_rerank"]["error_type"] == "RuntimeError"
 
     @pytest.mark.asyncio
+    async def test_federated_rerank_fallback_preserves_fairness_floor_with_skewed_scores(
+        self,
+    ) -> None:
+        svc_high = AsyncMock()
+        svc_high.aretrieve.return_value = _make_result(
+            chunks=[{"chunk_id": f"hi-{i}", "score": 0.9 - i * 0.05} for i in range(6)]
+        )
+        svc_high._metadata_index = None
+        svc_low = AsyncMock()
+        svc_low.aretrieve.return_value = _make_result(
+            chunks=[{"chunk_id": f"lo-{i}", "score": 0.2 - i * 0.02} for i in range(6)]
+        )
+        svc_low._metadata_index = None
+
+        reranker = AsyncMock(side_effect=RuntimeError("reranker failed"))
+        result = await federated_retrieve(
+            "query",
+            ["ws-high", "ws-low"],
+            _get_service({"ws-high": svc_high, "ws-low": svc_low}),
+            policy=FederationMergePolicy(chunk_top_k=4, min_chunks_per_workspace=2),
+            reranker=reranker,
+        )
+
+        # Fallback must honor min_chunks_per_workspace=2 rather than slicing top-4 from ws-high.
+        assert result.trace["per_workspace_chunk_count"] == {"ws-high": 2, "ws-low": 2}
+        assert result.trace["merged_chunk_count"] == 4
+        assert len(result.contexts["chunks"]) == 4
+        assert result.trace["federated_rerank"]["reranked"] is False
+
+    @pytest.mark.asyncio
     async def test_rerank_ignored_without_a_policy_budget(self) -> None:
         svc = AsyncMock()
         svc.aretrieve.return_value = _make_result(chunks=[{"id": "x1"}])
@@ -409,3 +520,23 @@ class TestFederatedRetrieve:
         reranker.assert_not_awaited()
         assert len(result.contexts["chunks"]) == 2
         assert "federated_rerank" not in result.trace
+
+    @pytest.mark.asyncio
+    async def test_global_federated_reranker_suppresses_per_workspace_rerank_pass(self) -> None:
+        services = _service_map(("ws-a", "ws-b"), chunk_count=5)
+        per_ws_reranker = object()
+        global_reranker = AsyncMock(side_effect=lambda query, chunks, top_k: chunks[:top_k])
+
+        await federated_retrieve(
+            "query",
+            ["ws-a", "ws-b"],
+            _get_service(services),
+            policy=FederationMergePolicy(chunk_top_k=5),
+            reranker=global_reranker,
+            rerank=per_ws_reranker,
+        )
+
+        global_reranker.assert_awaited_once()
+        for service in services.values():
+            assert service.aretrieve.await_args is not None
+            assert service.aretrieve.await_args.kwargs["rerank"] is None

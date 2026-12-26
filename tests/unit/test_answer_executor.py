@@ -59,10 +59,7 @@ from dlightrag.engine.agent.run.execution.agentspace_claim import (
     stage_run_session_head,
 )
 from dlightrag.engine.agent.run.execution.close import close_execution_resources
-from dlightrag.engine.agent.run.execution.restore import (
-    held_image_ids,
-    restore_registry_fetches,
-)
+from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
 from dlightrag.engine.agent.run.lanes import (
     ensure_session_lane,
     reclaim_lane,
@@ -82,9 +79,11 @@ from dlightrag.engine.agent.session.transactions import (
     RegisterExpectation,
     SessionTransaction,
 )
+from dlightrag.engine.agent.skills import SkillsBundleFactory
 from dlightrag.engine.ai.bindings import BrowserStep
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
 from dlightrag.engine.ai.fingerprints import ModelInvocationFingerprint
+from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.reasoning import best_effort_reasoning_profile
 from dlightrag.engine.ai.scheduler import ModelScheduler
 from dlightrag.engine.ai.settings import ModelSettings
@@ -104,6 +103,7 @@ from dlightrag.engine.runtime.records import (
 )
 from dlightrag.engine.web_sources.contracts import WebSearchRequest
 from tests.support.agent_browser import FakeProvider, browser_settings, idle_accounts_binding
+from tests.support.answer_driver import ScriptedRetrieval, answer_world
 from tests.support.answer_service import build_answer_executor, pinned_roles
 from tests.support.assembly import stand_in_for_assembly
 from tests.support.dns import public_dns
@@ -2826,60 +2826,6 @@ async def test_answer_run_attachments_must_match_their_accepted_digest(
     assert await load_attachment() == accepted
 
 
-def _stored_resource(resource_id: str, mime_type: str, kind: str) -> Any:
-    from dlightrag.engine.runtime.records import RunFetchedResource
-
-    return RunFetchedResource(
-        resource_id=resource_id,
-        ordinal=0,
-        digest="digest",
-        filename=resource_id,
-        mime_type=mime_type,
-        source_locator=resource_id.encode(),
-        capabilities={"resource_kind": kind},
-    )
-
-
-async def test_the_images_a_run_holds_are_its_attached_image_rows() -> None:
-    """What an Answer may place is what a tool attached as an image, whichever session attached it.
-
-    The rows are the ones the run-resource route reads, so a viewed picture, a screenshot and a
-    Child's attachment all count; a fetched page's image, a document and a conversion do not.
-    """
-    executor = build_answer_executor()
-    executor._store.list_fetched_resources = AsyncMock(
-        return_value=(
-            _stored_resource("res-view-1", "image/png", "tool_attachment"),
-            _stored_resource("res-shot-1", "image/jpeg", "tool_attachment"),
-            _stored_resource("att_model_1", "IMAGE/WEBP", "tool_attachment"),
-            _stored_resource("res-pdf", "application/pdf", "tool_attachment"),
-            _stored_resource("res-web-image", "image/png", "web"),
-            _stored_resource("res-asset", "image/png", "conversion_asset"),
-        )
-    )
-    session = cast(RunSession, SimpleNamespace(owner_id="owner", run_id="run"))
-
-    held = await held_image_ids(executor._store, session, "![a](evidence:res-view-1)")
-
-    assert held == {"res-view-1", "res-shot-1", "att_model_1"}
-    executor._store.list_fetched_resources.assert_awaited_once_with(owner_id="owner", run_id="run")
-
-
-async def test_an_answer_that_places_no_evidence_reads_no_rows() -> None:
-    executor = build_answer_executor()
-    executor._store.list_fetched_resources = AsyncMock()
-    session = cast(RunSession, SimpleNamespace(owner_id="owner", run_id="run"))
-
-    assert (
-        await held_image_ids(
-            executor._store, session, "A plain answer with a [link](https://x.test)."
-        )
-        == frozenset()
-    )
-
-    executor._store.list_fetched_resources.assert_not_awaited()
-
-
 async def test_a_successful_run_stages_its_session_workspace_head(tmp_path: Any) -> None:
     from types import SimpleNamespace
 
@@ -3222,3 +3168,75 @@ async def test_answer_executor_user_cancellation_records_partial_usage_answer_an
         }
     ]
     assert fork_calls == 1
+
+
+def _sealing_skills(builtin: Path) -> SkillsBundleFactory:
+    """One built-in Skill that declares a sealed `case.json`, and a gate that attests any."""
+    skill = builtin / "case-skill"
+    (skill / "scripts").mkdir(parents=True)
+    (skill / "scripts" / "verify.py").write_text("", encoding="utf-8")
+    (skill / "scripts" / "gate.py").write_text(
+        'print(\'{"claim": "sealed", "sealed": true}\')\n', encoding="utf-8"
+    )
+    (skill / "SKILL.md").write_text(
+        "---\nname: case-skill\ndescription: reference\nattestation: scripts/verify.py\n"
+        "sealed_artifact:\n  name: case.json\n  gate: scripts/gate.py\n"
+        "  unsealed_label: Unsealed memo\n---\nbody\n",
+        encoding="utf-8",
+    )
+    return SkillsBundleFactory(builtin_root=builtin)
+
+
+async def test_a_run_settled_by_another_attempt_publishes_only_what_its_attach_checked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """One attempt attaches a page with its sealed source and loses its worker; the next rewrites
+    the source and settles. What the gate never judged is not published, the page is, and the
+    answer is labelled as one with no sealed artifact is."""
+
+    def write(call_id: str, path: str, content: str) -> ToolCall:
+        return ToolCall(call_id, "write", {"path": f"artifacts/{path}", "content": content})
+
+    def turn(*requests: ToolCall, text: str = "") -> AssistantTurn:
+        return AssistantTurn(
+            text=text, tool_calls=requests, stop_reason="tool_use" if requests else "stop"
+        )
+
+    def lose_the_worker(_call: int) -> None:
+        world.lose_worker()
+
+    world = answer_world(
+        monkeypatch,
+        tmp_path,
+        skills=_sealing_skills(tmp_path / "builtin"),
+        retrieval=ScriptedRetrieval(after_call=lose_the_worker),
+        script=[
+            turn(ToolCall("call-1", "load_skill", {"name": "case-skill"})),
+            turn(
+                write("call-2", "report.md", "The page."),
+                write("call-3", "case.json", '{"v": 1}'),
+            ),
+            turn(
+                ToolCall(
+                    "call-4", "attach_artifact", {"path": "report.md", "sources": ["case.json"]}
+                )
+            ),
+            turn(ToolCall("call-5", "search_knowledge_base", {"query": "anything"})),
+            turn(write("call-6", "case.json", '{"v": 2}')),
+            turn(text="The answer."),
+            turn(text="The answer, corrected."),
+        ],
+    )
+
+    lost = await world.run("Write it up.", run_id="run-1", fails=True)
+    assert lost.result is None
+    settled = await world.run("Write it up.", run_id="run-1", recovered=True)
+
+    assert settled.result is not None
+    assert settled.result["artifact_outcome"] == {"status": "complete", "issues": []}
+    assert [item["filename"] for item in settled.result["artifacts"]] == ["report.md"]
+    assert settled.result["artifacts"][0]["status"] == "available"
+    assert settled.result["answer"].startswith("**Unsealed memo**\n\nThe answer, corrected.")
+    (withheld,) = settled.result["trace"]["artifact_sources_withheld"]
+    assert withheld["kind"] == "stale_attachment"
+    assert "case.json" in withheld["description"]

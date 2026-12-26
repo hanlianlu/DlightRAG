@@ -32,6 +32,7 @@ import {type DlActivity, senderText } from './activity.ts';
 import {agentElapsed, agentGlyph, agentIsCounting, agentStateText} from './agent-status.ts';
 import './answer-feedback.ts';
 import {evidenceFold} from './evidence-fold.ts';
+import './live-elapsed.ts';
 import {tokenCountLabel} from './token-count.ts';
 
 const MINUTE_MILLISECONDS = 60_000;
@@ -172,10 +173,13 @@ export class DlAgentSession extends LightElement {
     }
   }
 
-  /** Whether this page draws a time that still moves, which is the only reason it needs a clock. */
+  /** Whether this page needs its own 1 Hz redraw: only for live child-question expiry countdowns.
+   *  The header's running elapsed duration ticks in its own isolated `<dl-live-elapsed>` leaf so
+   *  `<dl-activity>` never re-projects 1,000+ steps every second. */
   #moving(): boolean {
-    const child = this.#child();
-    return child !== null && agentIsCounting(child);
+    return (this.observation?.questions ?? []).some((question) => (
+      question.status === 'pending' && question.expiresAt !== null && Date.parse(question.expiresAt) > this.#now
+    ));
   }
 
   protected override updated(changed: PropertyValues<this>): void {
@@ -333,7 +337,7 @@ export class DlAgentSession extends LightElement {
   #activity(child: AgentChildStatus | null): TemplateResult {
     return html`
       <dl-activity .source=${this.source} .terms=${this.terms} .found=${this.found}
-        .brief=${child?.summary ?? ''} .now=${this.#now} .focusSequence=${this.#focusSequence()}
+        .brief=${child?.summary ?? ''} .focusSequence=${this.#focusSequence()}
         .focusNonce=${this.#focusNonce()}
         .agent=${this.#main() ? null : this.childSessionId}
         .objective=${this.#main() ? '' : child?.objective ?? ''} .controls=${this.observation?.controls ?? NO_CONTROLS}></dl-activity>
@@ -361,8 +365,13 @@ export class DlAgentSession extends LightElement {
   /** Single cohesive agent header: status/role/metrics on the eyebrow row, distinguishing title
    *  directly beneath with full-objective disclosure only when shortened or clamped. */
   #header(child: AgentChildStatus): TemplateResult {
-    const meta = [agentElapsed(child, this.#now), tokensText(child)]
-      .filter(Boolean).join(' · ');
+    const counting = agentIsCounting(child);
+    const startedMs = counting && child.startedAt !== null ? Date.parse(child.startedAt) : Number.NaN;
+    const liveClock = counting && !Number.isNaN(startedMs);
+    const tokens = tokensText(child);
+    const staticMeta = liveClock
+      ? ''
+      : [agentElapsed(child, this.#now), tokens].filter(Boolean).join(' · ');
     const fullObjective = (child.objective ?? '').trim();
     const displayTitle = this.#main()
       ? (fullObjective || agentName(RUN_AGENT))
@@ -375,7 +384,9 @@ export class DlAgentSession extends LightElement {
           ${agentGlyph(child)}
           ${this.#main() ? html`<span class=${styles.role}>${agentName(RUN_AGENT)}</span>` : nothing}
           <b class=${styles.state}>${agentStateText(child)}</b>
-          ${meta ? html`<span class=${styles.meta}>${meta}</span>` : nothing}
+          ${liveClock
+            ? html`<span class=${styles.meta}><dl-live-elapsed mode="elapsed" .since=${startedMs} .live=${true}></dl-live-elapsed>${tokens ? ` · ${tokens}` : ''}</span>`
+            : staticMeta ? html`<span class=${styles.meta}>${staticMeta}</span>` : nothing}
           ${this.#feedback(child)}
         </div>
         <h3 id="agent-session-title" class="${styles.title} ${this.objectiveOpen ? '' : styles.clamped}"

@@ -9,6 +9,7 @@ thought of its messages. A caller names the one it needs, and a test of one buil
 
 from dataclasses import dataclass
 
+from dlightrag.application.answer.human_wait_notices import HumanWaitNotifier
 from dlightrag.application.answer.service.artifacts import AnswerArtifacts
 from dlightrag.application.answer.service.contracts import (
     AnswerCapabilityPlanner,
@@ -57,6 +58,7 @@ def build_answers(
     modules: Registry,
     access: RunAccess | None = None,
     run_retention_seconds: int = 365 * 24 * 3600,
+    human_wait_notifier: HumanWaitNotifier | None = None,
 ) -> Answers:
     """Build every Answer service over the same store, blob store and scheduler."""
     return Answers(
@@ -76,7 +78,11 @@ def build_answers(
             run_retention_seconds=run_retention_seconds,
         ),
         artifacts=AnswerArtifacts(store=store, blob_store=blob_store),
-        control=AnswerControl(store=store, coordinator=coordinator),
+        control=AnswerControl(
+            store=store,
+            coordinator=coordinator,
+            human_wait_notifier=human_wait_notifier,
+        ),
         observation=AnswerObservation(
             store=store,
             child_roster_cursor_secret=child_roster_cursor_secret,

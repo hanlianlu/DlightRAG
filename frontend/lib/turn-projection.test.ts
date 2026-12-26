@@ -38,7 +38,13 @@ test('phase labels map every server phase and reject unknowns', () => {
   assert.equal(answerPhaseLabel('bogus'), null);
   // Retrieval says it is searching; an answer never does.
   assert.equal(answerPhaseLabel('searching'), null);
-  assert.deepEqual(Object.keys(ANSWER_PHASE_LABELS), ['preparing', 'working', 'generating']);
+  assert.equal(answerPhaseLabel('waiting_for_human'), 'Waiting for your input...');
+  assert.deepEqual(Object.keys(ANSWER_PHASE_LABELS), [
+    'preparing',
+    'working',
+    'waiting_for_human',
+    'generating',
+  ]);
 });
 
 test('tokens accumulate within a batch and settle the stream state', () => {

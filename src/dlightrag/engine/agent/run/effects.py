@@ -32,7 +32,11 @@ from dlightrag.engine.agent.run.session_notes import (
     SessionNotesPlane,
 )
 from dlightrag.engine.agent.session.effects import EffectIntent, ToolResultEntry, canonical_json
-from dlightrag.engine.agent.session.entries import AssistantMessageEntry, CompactionEntry
+from dlightrag.engine.agent.session.entries import (
+    AssistantMessageEntry,
+    CompactionEntry,
+    ToolResultMessageEntry,
+)
 from dlightrag.engine.agent.session.ids import AttemptId, IntentId, SessionId
 from dlightrag.engine.agent.session.operation import (
     ToolBatchItem,
@@ -46,13 +50,16 @@ from dlightrag.engine.agent.session.runtime import (
     AgentSessionEvent,
     AssembledRequest,
     CompactionRequired,
+    CompletionGate,
+    CompletionGateDecision,
     OperationConflictError,
     OperationEffectFailed,
     RuntimeContext,
     SessionLeaseLostError,
     ToolEffectResult,
+    ToolWaitRequested,
 )
-from dlightrag.engine.agent.skill_delivery import DeliveryFindings
+from dlightrag.engine.agent.skill_delivery import DeliveryFindings, label_unsealed
 from dlightrag.engine.agent.tool_content import ToolTextPart, tool_content_attachments
 from dlightrag.engine.agent.tools.capacity import fit_tool_result
 from dlightrag.engine.agent.tools.contracts import (
@@ -457,7 +464,7 @@ def _build_effect_host_update(
     *,
     session_id: SessionId,
     intent: EffectIntent,
-    ledger_state: Callable[[], str],
+    ledger_state: Callable[[], str] | None,
     fetched_buffer: FetchedResourceBuffer,
     execution_scope: str,
     tool_effects: ToolEffects,
@@ -465,20 +472,21 @@ def _build_effect_host_update(
 ) -> EffectHostUpdate:
     """Convert one product Tool result into its typed atomic HostDelta."""
     evidence: tuple[OpaqueEvidenceWrite, ...] = ()
-    encoded_ledger = ledger_state()
-    if encoded_ledger != "{}":
-        content = encoded_ledger.encode("utf-8")
-        evidence = (
-            OpaqueEvidenceWrite(
-                session_id=session_id.value,
-                intent_id=intent.intent_id.value,
-                result_ordinal=0,
-                content_digest=blob_digest(content),
-                locator_digest=blob_digest(b"{}"),
-                content=content,
-                locator=b"{}",
-            ),
-        )
+    if ledger_state is not None:
+        encoded_ledger = ledger_state()
+        if encoded_ledger != "{}":
+            content = encoded_ledger.encode("utf-8")
+            evidence = (
+                OpaqueEvidenceWrite(
+                    session_id=session_id.value,
+                    intent_id=intent.intent_id.value,
+                    result_ordinal=0,
+                    content_digest=blob_digest(content),
+                    locator_digest=blob_digest(b"{}"),
+                    content=content,
+                    locator=b"{}",
+                ),
+            )
     fetched_updates: list[FetchedResourceSettlementUpdate] = []
     fetched_digests: dict[str, str] = {}
     for fetched in fetched_buffer.drain(
@@ -609,6 +617,15 @@ class RunRuntimeEffects:
         self._session_notes = session_notes
         #: What each attempt at compacting this Run's history raised, in order.
         self._compaction_failures: list[str] = []
+        #: Tracks the last EvidenceLedger generation serialized into an EffectHostUpdate so
+        #: untouched tool calls skip full JSON serialization and SHA-256 hashing.
+        prepared_evidence = getattr(prepared, "evidence", None)
+        self._last_evidence_generation: int | None = (
+            prepared_evidence.generation
+            if isinstance(prepared_evidence, EvidenceLedger) and prepared_evidence.is_empty
+            else None
+        )
+        self._last_evidence_intent_id: IntentId | None = None
 
     async def delivery_findings(self, context: RuntimeContext) -> DeliveryFindings:
         """The pre-delivery evidence for this Run, from the attempt's current ledger."""
@@ -619,6 +636,10 @@ class RunRuntimeEffects:
             # reactive wake notification rather than delivering the final answer.
             return DeliveryFindings()
         return self._orchestrator.delivery_findings()
+
+    def completion_gate(self) -> CompletionGate:
+        """Return a :class:`CompletionGate` applying this Run's Skill delivery checks and labels."""
+        return _DeliveryCompletionGate(self.delivery_findings)
 
     async def assemble_request(
         self,
@@ -779,20 +800,35 @@ class RunRuntimeEffects:
         attempt_id: AttemptId,
         emit_ephemeral: Any,
         in_source_order: SourceOrder,
-    ) -> ToolEffectResult[EffectHostUpdate]:
+    ) -> ToolEffectResult[EffectHostUpdate] | ToolWaitRequested:
         await self._check_cancelled()
         self._check_pins()
+        spawn_request: SpawnAgentInput | None = None
         if item.tool_name == "spawn_agent":
-            # Only a spawn hands the parent ancestry to a Child, and capturing it
-            # folds the whole transcript, so no other tool pays for it.
-            self._orchestrator.bind_child_context(self._prepared, context)
+            if isinstance(arguments.get("children"), list):
+                spawn_request = SpawnAgentInput.model_validate(arguments)
+                # Only capture parent transcript/evidence when at least one child requests
+                # context="parent"; isolated children receive a zero-transcript snapshot.
+                self._orchestrator.bind_child_context(
+                    self._prepared,
+                    context,
+                    include_parent_context=any(
+                        child.context == "parent" for child in spawn_request.children
+                    ),
+                )
+            else:
+                self._orchestrator.bind_child_context(self._prepared, context)
         if item.intent_id is None:
             raise RuntimeError("executable Tool item lost its IntentId")
         tool = self._tools.get(item.tool_name)
         if tool is None:
             raise RuntimeError(f"Tool contract unavailable: {item.tool_name}")
-        await self._bind_subagent_intent(item, arguments)
-        validated = tool.input_model.model_validate(arguments)
+        await self._bind_subagent_intent(item, arguments, spawn=spawn_request)
+        validated = (
+            spawn_request
+            if spawn_request is not None
+            else tool.input_model.model_validate(arguments)
+        )
         # The first subject the Tool itself reports for this call; the trace row names what the call
         # acted on without reading its arguments, and the value stays the Tool's own bounded line.
         subject: str | None = None
@@ -814,8 +850,8 @@ class RunRuntimeEffects:
                         "source_index": item.source_index,
                         "text_chars": len(result.text_content),
                         **({"object_label": result.subject} if result.subject else {}),
-                        # The facts a Tool reports about the call it is answering (the Skills whose
-                        # gate attested what attach_artifact attached), and nothing else in details.
+                        # The facts a Tool reports about the call it is answering (the files
+                        # attach_artifact checked), and nothing else in details.
                         **result.progress_facts,
                     },
                     ephemeral=True,
@@ -879,6 +915,14 @@ class RunRuntimeEffects:
         # Everything below reads or writes what the batch shares: the evidence
         # freeze, the trace, the fetched-bytes buffer, and the Session notes.
         await in_source_order()
+        if result.human_wait is not None:
+            wait = result.human_wait
+            return ToolWaitRequested(
+                wait_id=wait.wait_id or item.intent_id.value,
+                wait_kind=wait.wait_kind,
+                prompt_payload=dict(wait.prompt_payload),
+                expires_at=datetime.now(UTC) + timedelta(seconds=wait.ttl_seconds),
+            )
         observation_capacity = CONTEXT_POLICY.observation_capacity(self._prepared.model_profile)
         # The passages the result may add are budgeted against the observation capacity, the
         # room one result is guaranteed. The ceiling the whole result is cut at is that same
@@ -970,15 +1014,25 @@ class RunRuntimeEffects:
                 self._prepared.attachment_snapshots[attachment.resource_id] = attachment.data
                 admissions = self._prepared.attachment_admissions
                 admissions[attachment.resource_id] = admissions.get(attachment.resource_id, 0) + 1
+        if self._last_evidence_intent_id is not None and _intent_fell_back_unrepresentable(
+            context, self._last_evidence_intent_id
+        ):
+            self._last_evidence_generation = None
+            self._last_evidence_intent_id = None
+        current_gen = evidence.generation
+        evidence_dirty = self._last_evidence_generation != current_gen
         delta = _build_effect_host_update(
             session_id=self._session_id,
             intent=intent,
-            ledger_state=lambda: _ledger_state_json(self._prepared.evidence),
+            ledger_state=(lambda: _ledger_state_json(evidence)) if evidence_dirty else None,
             fetched_buffer=self._fetched_buffer,
             execution_scope=self._session_id.value,
             tool_effects=fitted.effects,
             details=fitted.details,
         )
+        if evidence_dirty:
+            self._last_evidence_generation = current_gen
+            self._last_evidence_intent_id = item.intent_id if delta.evidence else None
         await self._promote_session_notes()
         return ToolEffectResult(durable, delta, _elapsed_ms(started))
 
@@ -1033,6 +1087,8 @@ class RunRuntimeEffects:
         self,
         item: ToolBatchItem,
         arguments: Mapping[str, Any],
+        *,
+        spawn: SpawnAgentInput | None = None,
     ) -> None:
         if (
             self._persist_child_intent is None
@@ -1042,8 +1098,8 @@ class RunRuntimeEffects:
             return
         from dlightrag.engine.agent.run.children.subagents import child_session_id
 
-        spawn = SpawnAgentInput.model_validate(arguments)
-        for position, request in enumerate(spawn.children):
+        parsed = spawn if spawn is not None else SpawnAgentInput.model_validate(arguments)
+        for position, request in enumerate(parsed.children):
             child_id = child_session_id(
                 run_id=self._session.run_id,
                 parent_session_id=self._session_id,
@@ -1078,6 +1134,38 @@ class RunRuntimeEffects:
             await self._session.check_cancelled()
         except RunCancellationObserved as exc:
             raise AgentOperationCancelled(exc) from exc
+
+
+def _intent_fell_back_unrepresentable(context: RuntimeContext, intent_id: IntentId) -> bool:
+    """Detect whether the previous evidence-bearing Tool intent settled via synthetic fallback."""
+    snapshot = getattr(context, "snapshot", None)
+    entries = getattr(snapshot, "entries", ()) if snapshot is not None else ()
+    for entry in reversed(entries[-8:]):
+        if isinstance(entry, ToolResultMessageEntry) and entry.intent_id == intent_id:
+            return (
+                entry.result.outcome == "failed"
+                and "returned content the durable store cannot keep" in entry.result.text_content
+            )
+    return False
+
+
+class _DeliveryCompletionGate:
+    """Host CompletionGate bridging Skill delivery findings and unsealed-answer labelling."""
+
+    def __init__(self, check: Callable[[RuntimeContext], Any]) -> None:
+        self._check = check
+
+    async def evaluate(
+        self,
+        context: RuntimeContext,
+        entry: AssistantMessageEntry,
+    ) -> CompletionGateDecision:
+        findings = await self._check(context)
+        rewritten = label_unsealed(entry.content, findings.unsealed_labels)
+        return CompletionGateDecision(
+            warning_findings=findings.lines,
+            rewritten_content=rewritten if rewritten != entry.content else None,
+        )
 
 
 def _ledger_state_json(evidence: EvidenceLedger) -> str:

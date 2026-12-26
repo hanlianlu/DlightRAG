@@ -29,7 +29,8 @@ stale. Statuses are quoted from each ADR's own `## Status` section.
 | [0038](0038-an-interactive-report-is-built-by-a-toolkit.md) | Toolkit-Built Interactive Reports and Deliverable Provenance | Accepted and implemented. |
 | [0122](0122-the-agents-processes-run-in-an-opensandbox-sandbox-and-the-kernel-stays-ours.md) | OpenSandbox Isolation, Tool Settlement, and Region-Addressed Editing | Accepted and implemented. |
 | [0135](0135-a-question-asked-outside-a-run-goes-through-an-inquiry-on-the-kernels-own-loop.md) | A Question Asked Outside a Run Is an Inquiry on the Kernel's Own Loop | Accepted and implemented. |
-| [0136](0136-durable-human-wait-pause-for-ask-user-and-browser-takeover.md) | Durable Human-Wait Pause for `ask_user` and Browser Takeover | Proposed. |
+| [0136](0136-durable-human-wait-pause-for-ask-user-and-browser-takeover.md) | Durable Human-Wait Pause for `ask_user` and Browser Takeover | Accepted and implemented. |
+| [0137](0137-seldom-used-tools-are-listed-by-name-and-loaded-when-wanted.md) | Seldom-Used Tools Are Listed by Name and Loaded When Wanted | Accepted and implemented, for the models that were run through scripts/runtoolchoiceeval.py. |
 
 ## Skills, Delivery & Memory
 

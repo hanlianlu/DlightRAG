@@ -388,6 +388,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     from dlightrag.agent_modules.environment.module import EnvironmentModule
     from dlightrag.agent_modules.goals.goal_service import GoalService
     from dlightrag.agent_modules.goals.module import GoalsModule
+    from dlightrag.agent_modules.human_wait.module import HumanWaitModule
     from dlightrag.agent_modules.profile_memory.module import ProfileMemoryModule
     from dlightrag.agent_modules.resources.module import ResourcesModule
     from dlightrag.agent_modules.schedules.module import SchedulesModule
@@ -405,6 +406,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     from dlightrag.application.answer.continuation.goal_rounds import GoalRoundDriver
     from dlightrag.application.answer.continuation.queued_turns import QueuedTurnDriver
     from dlightrag.application.answer.execution.executor import AnswerExecutor
+    from dlightrag.application.answer.human_wait_notices import HumanWaitNotifier
     from dlightrag.application.answer.model_runtime import (
         AnswerModelRuntime,
         AnswerModelRuntimeSettings,
@@ -1035,6 +1037,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
             flags=schedule_flags,
             own=own_schedule,
         ),
+        HumanWaitModule(),
         SkillsModule(skills_factory),
     )
 
@@ -1042,11 +1045,17 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
     # stops the process here, not at the first Run that spawns a Child.
     check_child_sentence(modules)
 
+    human_wait_notifier = HumanWaitNotifier(
+        notices=notices,
+        conversation_of_run=_conversation_of_run,
+    )
+
     answer_executor = AnswerExecutor(
         store=run_store,
         blob_store=run_blob_store,
         warm=retrieval.warm,
         retrieve=retrieval.retrieve_result,
+        read_passage=retrieval.read_passage,
         models=models,
         capabilities=capabilities,
         resources=resources,
@@ -1073,6 +1082,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         # strings are engine output on a case/page, not reader-facing Skill prose.
         protected_index=lambda: skill_protection.publication_index,
         browser=agent_browser,
+        human_wait_notifier=human_wait_notifier,
         on_dependency_unavailable=health.mark_component_degraded,
         on_dependency_recovered=health.mark_component_healthy,
     )
@@ -1174,7 +1184,18 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         coordinator=coordinator,
         bindings=model_bindings_registry,
     )
-    cancelled_observers: list[Any] = [corpus_mutations.discard_cancelled_run]
+
+    async def _resolve_cancelled_human_wait(view: Any) -> None:
+        if getattr(view, "run_kind", None) == "answer":
+            await human_wait_notifier.wait_resolved(
+                owner_id=str(view.access_scope_id),
+                run_id=str(view.run_id),
+            )
+
+    cancelled_observers: list[Any] = [
+        corpus_mutations.discard_cancelled_run,
+        _resolve_cancelled_human_wait,
+    ]
 
     async def _run_cancelled(view: Any) -> None:
         for observer in tuple(cancelled_observers):
@@ -1209,6 +1230,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         access=access_control,
         child_roster_cursor_secret=child_roster_cursor_secret,
         run_retention_seconds=run_retention_seconds,
+        human_wait_notifier=human_wait_notifier,
     )
     # The live preview exists wherever the Web surface does; without an Agent Browser it
     # answers `not_configured` and still serves the screenshots a Run stored earlier.

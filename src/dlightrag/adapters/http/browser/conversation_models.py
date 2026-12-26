@@ -29,6 +29,8 @@ class ConversationSummary(ClientContractModel):
     forked_from_conversation_id: str | None = None
     forked_from_title: str | None = None
     schedule: ConversationSchedule | None = None
+    goal_phase: str | None = None
+    goal_objective: str | None = None
 
 
 class ConversationPage(ClientContractModel):
@@ -82,6 +84,15 @@ class TurnFeedback(ClientContractModel):
     note: str | None = None
 
 
+class HumanWaitState(ClientContractModel):
+    """Active durable human-wait pause awaiting owner input or browser hand-back (ADR 0136)."""
+
+    wait_id: str
+    wait_kind: Literal["ask_user", "browser_takeover"]
+    prompt: dict[str, Any] = Field(default_factory=dict)
+    expires_at: datetime.datetime | None = None
+
+
 class ConversationTurn(ClientContractModel):
     turn_id: str
     turn_number: int
@@ -104,6 +115,8 @@ class ConversationTurn(ClientContractModel):
     feedback: TurnFeedback | None = None
     # A turn a Schedule's Fire started that told its owner nothing: the page folds it into a quiet line.
     quiet: bool = False
+    # Active durable human-wait prompt while this turn is paused in WaitingForHuman (ADR 0136).
+    human_wait: HumanWaitState | None = None
     created_at: datetime.datetime
 
 
@@ -217,6 +230,7 @@ class ConversationHistory(ClientContractModel):
     turns: list[ConversationTurn]
     commands: list[ConversationCommand] = Field(default_factory=list)
     messages: list[ConversationMessage] = Field(default_factory=list)
+    human_wait: HumanWaitState | None = None
     next_cursor: str | None = None
 
 
@@ -381,6 +395,7 @@ __all__ = [
     "QueueMessageResponse",
     "ReorderQueueRequest",
     "GoalCommandRequest",
+    "HumanWaitState",
     "RenameConversationRequest",
     "AgentspaceFileHistory",
     "AgentspaceFileVersionView",

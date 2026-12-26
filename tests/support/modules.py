@@ -30,6 +30,8 @@ from dlightrag.agent_modules.corpus.module import CorpusHost, CorpusModule
 from dlightrag.agent_modules.environment.module import EnvironmentFacts, EnvironmentModule
 from dlightrag.agent_modules.goals.goal_service import GoalService
 from dlightrag.agent_modules.goals.module import GoalsModule
+from dlightrag.agent_modules.human_wait.module import HumanWaitModule, HumanWaitPin
+from dlightrag.agent_modules.human_wait.tools import ASK_USER_PIN
 from dlightrag.agent_modules.profile_memory.module import (
     MemoryAccess,
     ProfileMemoryModule,
@@ -131,6 +133,7 @@ def registry_of(shape: ToolShape, root: Path) -> Registry:
             flags=AsyncMock() if shape.fire else None,
             own=AsyncMock() if shape.fire else None,
         ),
+        HumanWaitModule(),
     )
     return (*modules, SkillsModule(shape.skills_factory(root)))
 
@@ -199,6 +202,7 @@ def pins_of(shape: ToolShape) -> dict[str, object]:
         pins["goals"] = NO_FACTS
     if shape.schedules:
         pins["schedules"] = SchedulePin(manage=True)
+        pins["human_wait"] = HumanWaitPin(ask_user=True)
     if shape.fire:
         pins["schedules"] = SchedulePin(flag=True)
     if shape.skills != "none":
@@ -222,6 +226,7 @@ def accepted_of(shape: ToolShape, root: Path) -> Accepted:
     if shape.fire:
         prepared = {SCHEDULE_FLAG_PIN: True, "continuation_kind": "scheduled"}
     prepared[CONVERSATIONS_PIN] = shape.environment
+    prepared[ASK_USER_PIN] = shape.schedules
     prepared[MESSAGE_LIMITS_PIN] = (
         {"chain": 20, "per_hour": 60, "per_conversation": 12} if shape.environment else None
     )

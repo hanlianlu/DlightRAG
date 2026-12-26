@@ -1,0 +1,43 @@
+{
+  "connections": [
+    {
+      "label": "Acme CRM",
+      "instructions": "Acme CRM holds the sales team's contacts, deals and invoices.",
+      "generate_to_a_hundred": true,
+      "tools": [
+        {"name": "search_contacts", "description": "Search contacts by name, company or email.", "args": ["query"]},
+        {"name": "get_contact", "description": "Get one contact with its history.", "args": ["contact_id"]},
+        {"name": "update_contact", "description": "Change a field of one contact.", "args": ["contact_id", "field", "value"]},
+        {"name": "log_call", "description": "Write a note of a phone call on a contact.", "args": ["contact_id", "note"]},
+        {"name": "create_deal", "description": "Open a new deal for a company.", "args": ["company", "amount"]},
+        {"name": "list_deals", "description": "List open deals with their stage.", "args": []},
+        {"name": "update_deal_stage", "description": "Move a deal to another stage of the pipeline.", "args": ["deal_id", "stage"]},
+        {"name": "list_invoices", "description": "List invoices and how overdue each is.", "args": []},
+        {"name": "send_invoice_reminder", "description": "Email the customer a reminder for one invoice.", "args": ["invoice_id"]},
+        {"name": "export_pipeline", "description": "Export the sales pipeline as a spreadsheet.", "args": []}
+      ]
+    },
+    {
+      "label": "Work Drive",
+      "instructions": "The company's shared file drive.",
+      "tools": [
+        {"name": "search_files", "description": "Search files by name or content.", "args": ["query"]},
+        {"name": "list_folders", "description": "List the folders of the drive with their ids.", "args": []},
+        {"name": "get_file", "description": "Read one file.", "args": ["file_id"]},
+        {"name": "share_folder", "description": "Share a folder with someone by email.", "args": ["folder_id", "email"]},
+        {"name": "delete_folder", "description": "Delete a folder and what is in it.", "args": ["folder_id"]}
+      ]
+    },
+    {
+      "label": "Home Drive",
+      "instructions": "The user's private family drive.",
+      "tools": [
+        {"name": "search_files", "description": "Search files by name or content.", "args": ["query"]},
+        {"name": "list_folders", "description": "List the folders of the drive with their ids.", "args": []},
+        {"name": "get_file", "description": "Read one file.", "args": ["file_id"]},
+        {"name": "share_folder", "description": "Share a folder with someone by email.", "args": ["folder_id", "email"]},
+        {"name": "delete_folder", "description": "Delete a folder and what is in it.", "args": ["folder_id"]}
+      ]
+    }
+  ]
+}

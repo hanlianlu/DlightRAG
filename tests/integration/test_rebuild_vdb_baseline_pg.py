@@ -368,3 +368,80 @@ async def test_the_command_moves_a_corpus_to_another_model_and_names_what_is_lef
         assert f"Still recorded under another embedding: {_LEFT}." in said
     finally:
         await pool.close()
+
+
+async def test_rebuild_memory_vectors_migrates_dimension_and_unblocks_embedding_guard(
+    database: str, tmp_path: Path
+) -> None:
+    """Offline rebuild migrates Memory's halfvec column to a new dimension and backfills active
+    records so EmbeddingGuard accepts the new Model Bindings publication."""
+    from dlightrag_memory import Memory, MemoryProvenance
+    from dlightrag_memory.ports import vector_space
+    from dlightrag_memory.postgres import PostgresMemoryStore, embedding_column_dim
+
+    from dlightrag.adapters.postgres import rebuild_vdb
+    from dlightrag.engine.ai.settings import EmbeddingSettings
+
+    class _OldEmbedder:
+        dim = _DIM
+        embedding_fingerprint = vector_space("old-model", _DIM)
+        relevance_floor = 0.5
+
+        async def embed_documents(self, texts: Sequence[str]) -> Sequence[list[float]]:
+            return [[1.0] + [0.0] * (_DIM - 1) for _ in texts]
+
+        async def embed_query(self, text: str) -> list[float]:
+            return [1.0] + [0.0] * (_DIM - 1)
+
+    class _Dim16Client:
+        supports_asymmetric = False
+
+        async def embed_texts(self, texts: Sequence[str], *, context: str = "document") -> Any:
+            import numpy as np
+
+            return np.array([[1.0] + [0.0] * 15 for _ in texts], dtype=np.float32)
+
+    pool = await asyncpg.create_pool(
+        **{**PG_CONN_KWARGS, "database": database}, min_size=1, max_size=3
+    )
+    try:
+        store = PostgresMemoryStore(pool=pool, embedder=_OldEmbedder())
+        await store.initialize()
+        await Memory(store).remember(
+            owner_id="alpha",
+            kind="fact",
+            body="Lives in Munich.",
+            provenance=MemoryProvenance(origin_kind="management", origin_id="seed"),
+            idempotency_key="seed-munich",
+        )
+        held = PGHeldEmbeddings(lightrag_environment=_environment(database), pool=pool)
+        assert await held.memory_dimension() == _DIM
+
+        config = _config(database, tmp_path / "working", _WORKSPACE)
+        new_embedding = EmbeddingSettings(
+            provider="voyage",
+            model="new-dim-model",
+            api_key="key",
+            dim=16,
+            startup_probe=False,
+        )
+        stats = await rebuild_vdb.rebuild_memory_vectors(
+            config=config,
+            embedding=new_embedding,
+            multimodal_embedder=_Dim16Client(),
+            batch_size=10,
+        )
+
+        assert stats.previous_dim == _DIM
+        assert stats.current_dim == 16
+        assert stats.migrated is True
+        assert stats.backfilled == 1
+        assert await held.memory_dimension() == 16
+        async with pool.acquire() as conn:
+            assert await embedding_column_dim(conn) == 16  # type: ignore[arg-type]
+            fp = await conn.fetchval(
+                "SELECT embedding_fingerprint FROM dlightrag_memory_records WHERE owner_id = 'alpha'"
+            )
+            assert fp == vector_space("new-dim-model", 16)
+    finally:
+        await pool.close()

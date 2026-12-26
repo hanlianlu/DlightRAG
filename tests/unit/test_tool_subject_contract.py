@@ -25,9 +25,8 @@ _WIRE_SPELLING_OWNERS = {
     Path("src/dlightrag/engine/agent/run/execution/operations.py"),
     Path("src/dlightrag/engine/agent/run/effects.py"),
     Path("src/dlightrag/adapters/http/browser/answer_events.py"),
-    Path("src/dlightrag/application/provenance.py"),
     Path("src/dlightrag/engine/agent/skill_reads.py"),
-    Path("src/dlightrag/adapters/postgres/runtime/run_store.py"),
+    Path("src/dlightrag/adapters/postgres/runtime/_transcript.py"),
 }
 
 

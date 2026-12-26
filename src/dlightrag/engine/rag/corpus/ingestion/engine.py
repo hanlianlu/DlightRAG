@@ -23,7 +23,7 @@ from lightrag.parser.routing import (
 from lightrag.utils import compute_mdhash_id
 from lightrag.utils_pipeline import normalize_document_file_path, resolve_sidecar_uri
 
-from dlightrag.engine.ai.telemetry import Telemetry
+from dlightrag.engine.ai.telemetry import Telemetry, safe_log_text
 from dlightrag.engine.dependencies import ParserUnavailableError, defer_cancellation
 from dlightrag.engine.rag.corpus.ingestion.document_embedding import (
     DocumentEmbeddingInput,
@@ -1123,7 +1123,7 @@ class UnifiedIngestionEngine:
         light_chunks = list((doc_status or {}).get("chunks_list") or [])
         finalized_metadata = dict(metadata_record)
         finalized_metadata[_FINALIZATION_COMPLETE_KEY] = commit_complete
-        await self._overwrite_sidecar_image_vectors(
+        visual_trace = await self._overwrite_sidecar_image_vectors(
             doc_id=doc_id,
             sidecar_location=_mapping_get(full_doc, "sidecar_location"),
             chunk_ids=set(light_chunks),
@@ -1134,13 +1134,18 @@ class UnifiedIngestionEngine:
         # idempotent finalizer fails, so retry re-enters finalization only.
         await self._metadata_index.upsert(doc_id, finalized_metadata)
 
-        return {
+        result: dict[str, Any] = {
             "doc_id": doc_id,
             "source_kind": "document",
             "chunks": light_chunks,
             "parse_engine": parse_engine,
             "process_options": process_options,
         }
+        if isinstance(visual_trace, dict):
+            result["visual_embedding"] = visual_trace
+            if visual_trace.get("warnings"):
+                result["warnings"] = list(visual_trace["warnings"])
+        return result
 
     async def _commit_finalization_complete(
         self,
@@ -1220,15 +1225,15 @@ class UnifiedIngestionEngine:
         doc_id: str,
         sidecar_location: str | None,
         chunk_ids: set[str],
-    ) -> None:
+    ) -> dict[str, Any] | None:
         if not self._document_embedder.image_enabled:
-            return
+            return None
         # A unified multimodal embedder (image support probed at startup) fuses the
         # VLM description with the image into one vector, keeping the visual chunk
         # reachable by text queries.
         artifact_dir = resolve_sidecar_uri(sidecar_location)
         if artifact_dir is None or not artifact_dir.exists():
-            return
+            return None
 
         assets = [
             asset
@@ -1236,7 +1241,7 @@ class UnifiedIngestionEngine:
             if asset.chunk_id in chunk_ids and asset.image_path.exists()
         ]
         if not assets:
-            return
+            return None
 
         descriptions = await self._fetch_chunk_descriptions([a.chunk_id for a in assets])
         inputs = [
@@ -1247,29 +1252,94 @@ class UnifiedIngestionEngine:
             )
             for asset in assets
         ]
-        embedded, trace = await self._document_embedder.aembed_documents(inputs)
-        if (
-            trace.fused != len(inputs)
-            or trace.text
-            or trace.fused_to_text_fallback
-            or trace.failed
-            or any(item.mode != "fused" for item in embedded)
-            or {item.key for item in embedded} != {item.key for item in inputs}
-        ):
-            raise RuntimeError("required sidecar visual fusion did not complete")
-        logger.debug(
-            "Sidecar document embedding outcomes: fused=%d text=%d fallback=%d failed=%d",
-            trace.fused,
-            trace.text,
-            trace.fused_to_text_fallback,
-            trace.failed,
-        )
-        vectors = {item.key: item.vector for item in embedded}
-        if vectors:
-            await self._stores.overwrite_chunk_vectors(
-                vectors,
-                embedding_dim=self._document_embedder.dimension,
+        async with self._telemetry.observe(
+            "ingest-documents",
+            metadata={
+                "stage": "sidecar_visual_embedding",
+                "doc_id": doc_id,
+                "asset_count": len(inputs),
+            },
+        ) as observation:
+            embedded, trace = await self._document_embedder.aembed_documents(inputs)
+            image_rejected = sum(1 for item in embedded if item.fallback_reason == "image_rejected")
+            provider_fallback = sum(
+                1 for item in embedded if item.fallback_reason == "fused_provider_failed"
             )
+            # Fail hard only when no vectors were produced, all items failed, or
+            # failed items occurred with zero fused embeddings. Degraded completion
+            # where trace.failed == 0 and every input received a valid text-fallback
+            # vector succeeds with an explicit warning; hard provider refusals
+            # (MODEL_CALL_REFUSALS) propagate directly out of aembed_documents.
+            all_visual_failed = (
+                not embedded
+                or trace.failed >= len(inputs)
+                or (trace.fused == 0 and trace.failed > 0)
+            )
+            warnings: list[str] = []
+            if image_rejected:
+                warnings.append(
+                    f"{image_rejected} drawing image(s) unreadable or below minimum pixel "
+                    "threshold; fell back to text embedding"
+                )
+            if trace.fused_to_text_fallback:
+                warnings.append(
+                    f"{trace.fused_to_text_fallback} drawing image(s) fell back from fused "
+                    f"to text embedding ({trace.error_type or 'provider_error'})"
+                )
+            if trace.failed:
+                warnings.append(
+                    f"{trace.failed} drawing image(s) could not be embedded "
+                    f"({trace.error_type or 'embedding_error'})"
+                )
+            visual_trace: dict[str, Any] = {
+                "total": len(inputs),
+                "fused": trace.fused,
+                "text": trace.text,
+                "image_rejected": image_rejected,
+                "fused_to_text_fallback": trace.fused_to_text_fallback,
+                "provider_fallback": provider_fallback,
+                "failed": trace.failed,
+                "error_type": trace.error_type,
+                "warnings": warnings,
+            }
+            if all_visual_failed:
+                observation.update(
+                    level="ERROR",
+                    output=visual_trace,
+                    status_message="required sidecar visual fusion failed for all items",
+                )
+                raise RuntimeError("required sidecar visual fusion did not complete")
+
+            if warnings:
+                logger.warning(
+                    "Sidecar visual embedding degraded for doc_id=%s: fused=%d text=%d "
+                    "image_rejected=%d fused_to_text_fallback=%d failed=%d error_type=%s",
+                    safe_log_text(doc_id),
+                    trace.fused,
+                    trace.text,
+                    image_rejected,
+                    trace.fused_to_text_fallback,
+                    trace.failed,
+                    trace.error_type,
+                )
+                observation.update(level="WARNING", output=visual_trace)
+            else:
+                logger.debug(
+                    "Sidecar document embedding outcomes: fused=%d text=%d fallback=%d failed=%d",
+                    trace.fused,
+                    trace.text,
+                    trace.fused_to_text_fallback,
+                    trace.failed,
+                )
+                observation.update(output=visual_trace)
+
+            vectors = {item.key: item.vector for item in embedded}
+            if vectors:
+                await self._stores.overwrite_chunk_vectors(
+                    vectors,
+                    embedding_dim=self._document_embedder.dimension,
+                )
+            return visual_trace
 
     async def _fetch_chunk_descriptions(self, chunk_ids: list[str]) -> dict[str, str]:
         """Return {chunk_id: VLM description} to fuse into visual-chunk vectors."""

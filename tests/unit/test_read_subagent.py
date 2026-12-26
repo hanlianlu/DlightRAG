@@ -4,6 +4,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+from dlightrag.engine.agent.run.children.persistence import InMemoryChildStore
 from dlightrag.engine.agent.run.children.subagents import (
     ChildOutcome,
     ChildStatus,
@@ -140,10 +141,12 @@ def _host(roster: _Roster) -> SubagentHost:
         parent_session_id=PARENT,
         run_id=RUN,
         owner_id="owner",
-        load_child=roster.load_child,
-        list_children=roster.list_children,
-        load_transcript=roster.load_transcript,
-        list_guidance=roster.list_guidance,
+        store=InMemoryChildStore(
+            on_load_child=roster.load_child,
+            on_list_children=roster.list_children,
+            on_load_transcript=roster.load_transcript,
+            on_list_guidance=roster.list_guidance,
+        ),
     )
 
 

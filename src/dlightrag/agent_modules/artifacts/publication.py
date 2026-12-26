@@ -6,6 +6,10 @@ that may read them: structured attachments authorize roots, safe links discover
 dependencies and place outputs. Settlement records document-scoped bindings to
 stable resource ids without rewriting model-authored Markdown or HTML.
 
+What an attach accepted is what is published. The attach check binds every file of the
+attached closure (the root, what it links to and the sources it declares) to the bytes it read,
+and settlement refuses a file of that closure that no longer has them.
+
 Validation scans the Agent Workspace and reads and decodes every candidate file,
 so an event-loop caller runs ``validate_publication`` and
 ``prepare_artifact_attachment`` through ``run_artifact_check``, in a small thread
@@ -27,7 +31,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
@@ -62,6 +66,7 @@ from dlightrag.engine.evidence.citations.contracts import SourceReference
 from dlightrag.engine.evidence.citations.finalization import finalize_answer
 from dlightrag.engine.evidence.citations.projection import link_public_citations
 from dlightrag.engine.evidence.citations.reference import (
+    Reference,
     classify_target,
     html_references,
     inline_references,
@@ -132,6 +137,8 @@ _MEDIA_BY_EXTENSION: dict[str, tuple[str, PresentationCapability]] = {
 # validated.
 _MEDIA_IDENTIFIER: Any = None
 _MEDIA_IDENTIFIER_LOCK = threading.Lock()
+#: The media types whose text links other Artifacts into a closure.
+_LINKING_MEDIA = frozenset({"text/markdown", "text/html"})
 _ANSWER_MARKDOWN = citation_markdown()
 # A check can hold its thread through a whole Workspace scan, so checks queue
 # on a pool of their own rather than take the event loop's default executor
@@ -205,6 +212,10 @@ class ArtifactAttachment:
     #: with the root and never placed in the Answer: a generated deliverable that cannot link
     #: to what produced it would otherwise reach a later turn with nothing that rebuilds it.
     sources: tuple[str, ...] = ()
+    #: The digest of every file of the closure the attach check accepted, by Artifact-root-relative
+    #: path: the root, what it links to and its sources. An attachment read back from its durable
+    #: row has none; the Run's events hold them (``validate_publication``'s ``accepted``).
+    files: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +266,11 @@ class PublicationPlan:
     #: path and its resource id. Recorded on the published product, so reopening it returns the
     #: files that produce it again rather than only the bytes it received (ADR 0038).
     sources_by_root: Mapping[str, tuple[DeclaredSource, ...]] = field(default_factory=dict)
+    #: Sources that could not be published. The delivery never mentions a source, so these are
+    #: no issue of the Answer's: its Artifacts and outcome are what they are without them.
+    withheld: tuple[ArtifactIssue, ...] = ()
+    #: The resource ids of every file settlement refused, delivered or carried.
+    refused: frozenset[str] = frozenset()
 
     @property
     def outcome(self) -> dict[str, object]:
@@ -273,7 +289,9 @@ class PublicationPlan:
             "Artifact links only place successfully attached roots or their validated dependencies; attach_artifact returns the canonical link.",
             "Apply the same inline Citation Contract to evidence-backed factual claims; citations are validated independently for each Markdown Artifact.",
         ]
-        lines.extend(f"- {issue.kind}: {issue.description}" for issue in self.issues)
+        lines.extend(
+            f"- {issue.kind}: {issue.description}" for issue in (*self.issues, *self.withheld)
+        )
         return "\n".join(lines)
 
 
@@ -315,7 +333,7 @@ def prepare_artifact_attachment(
     protected_index: Callable[[], ProtectedTextIndex] | None = None,
     protected_text_exempt_names: Collection[str] = (),
 ) -> ArtifactAttachment:
-    """Validate one model-selected root, the files it declares, and bind the root's digest.
+    """Validate one model-selected root and the files it declares, and bind its closure's digests.
 
     What the root declares is published with it, so it is checked against the same budget the
     closure is: a kit that cannot fit is refused here, where its author is, rather than left
@@ -354,6 +372,7 @@ def prepare_artifact_attachment(
         protected_text_exempt_names=protected_text_exempt_names,
     )
     normalized_sources: list[str] = []
+    accepted = {relative: staged.source_digest}
     for source in sources:
         try:
             normalized = _normalize_reference(source, parent=None)
@@ -395,6 +414,14 @@ def prepare_artifact_attachment(
                 f"it exceed the {limits.max_total_bytes}-byte publication budget.",
             )
         normalized_sources.append(normalized)
+        accepted[normalized] = staged_source.source_digest
+    _bind_closure(
+        artifacts_root,
+        (relative, *normalized_sources),
+        inventory=files,
+        accepted=accepted,
+        limits=limits,
+    )
     normalized_label = " ".join(label.split())[:200]
     return ArtifactAttachment(
         relative_path=relative,
@@ -403,57 +430,66 @@ def prepare_artifact_attachment(
         size_bytes=staged.source_size_bytes,
         presentation=staged.presentation,
         sources=tuple(normalized_sources),
+        files=accepted,
     )
 
 
-def artifact_closure(
+def _bind_closure(
     artifacts_root: Path,
-    roots: Sequence[str],
+    declared: Sequence[str],
     *,
-    limits: PublicationLimits | None = None,
-) -> tuple[str, ...]:
-    """Every Artifact-root-relative file reachable from ``roots`` through safe links and sources.
+    inventory: Mapping[str, Path],
+    accepted: dict[str, str],
+    limits: PublicationLimits,
+) -> None:
+    """Add to ``accepted`` the digest of every file linked from ``declared``, at any depth.
 
-    The attach-time sealed-artifact gate has to judge what will ship, not only the root: a Markdown
-    page may link the sealed case as a dependency, and a root that cannot embed its inputs may
-    declare them as sources. This walks the same two edges publication walks — ``classify_target``
-    references in Markdown/HTML and the already-declared sources — bounded by the same Artifact
-    count, and returns the paths in discovery order. It reads text only; callers that need the bytes
-    read them in their own workspace hold.
+    It follows the links settlement follows, so what ships is what was bound. A linked file
+    that is missing, unreadable or over the per-file limit is not bound, and so cannot publish.
     """
-    budget = limits or PublicationLimits()
-    discovered: list[str] = []
-    pending = deque(roots)
-    while pending and len(discovered) < budget.max_artifacts:
+    paths_by_id = {artifact_resource_id(path): path for path in inventory}
+    pending = deque(declared)
+    seen: set[str] = set()
+    while pending:
         relative = pending.popleft()
-        if relative in discovered:
+        if relative in seen or relative not in inventory:
             continue
+        seen.add(relative)
         try:
-            data, _st = read_confined_file(artifacts_root, parse_relative_parts(relative))
+            data, _st = read_confined_file(
+                artifacts_root,
+                parse_relative_parts(relative),
+                max_bytes=limits.max_file_bytes,
+            )
         except OSError, PathRejected:
             continue
-        discovered.append(relative)
-        suffix = PurePosixPath(relative).suffix.lower()
-        if suffix not in {".md", ".html", ".htm"}:
+        if len(data) > limits.max_file_bytes:
+            continue
+        accepted.setdefault(relative, hashlib.sha256(data).hexdigest())
+        media_type, _capability = _declared_media(relative)
+        if media_type not in _LINKING_MEDIA:
             continue
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        references = (
-            html_references(text) if suffix in {".html", ".htm"} else markdown_references(text)
-        )
-        for reference in references:
+        for reference in _references(text, html=media_type == "text/html"):
             if classify_target(reference.target, image=reference.image) != "artifact":
                 continue
-            raw = reference.target.partition(":")[2]
             try:
-                child = _normalize_reference(raw, parent=relative)
+                child = _reference_path(reference.target, parent=relative, paths_by_id=paths_by_id)
             except ValueError:
                 continue
-            if child not in discovered:
-                pending.append(child)
-    return tuple(discovered)
+            pending.append(child)
+
+
+def _references(text: str, *, html: bool) -> Iterable[Reference]:
+    return html_references(text) if html else markdown_references(text)
+
+
+def _declared_media(relative: str) -> tuple[str, PresentationCapability]:
+    suffix = PurePosixPath(relative).suffix.casefold()
+    return _MEDIA_BY_EXTENSION.get(suffix, ("application/octet-stream", "download"))
 
 
 def validate_publication(
@@ -461,6 +497,7 @@ def validate_publication(
     *,
     answer: str,
     attachments: Sequence[ArtifactAttachment] = (),
+    accepted: Mapping[str, str] | None = None,
     limits: PublicationLimits | None = None,
     evidence: Sequence[EvidenceItem] = (),
     protected_digests: Collection[str] = frozenset(),
@@ -472,6 +509,9 @@ def validate_publication(
     Each document keeps its own target-to-resource map and original source. Links
     place structured attachments or their dependencies; they cannot authorize an
     unattached root. Invalid targets bind to an unavailable descriptor in place.
+
+    ``accepted`` is the digest the Run's attach checks accepted for each file, by resource id,
+    beside what ``attachments`` carry; a file of the closure whose bytes are not those is refused.
 
     ``protected_digests`` names the Skill documents no Run may publish, so a root and
     every dependency it pulls in are refused the same way (ADR 0046). ``protected_index``
@@ -485,6 +525,7 @@ def validate_publication(
     roots: list[str] = []
     attached: dict[str, ArtifactAttachment] = {}
     declared_sources: dict[str, tuple[str, ...]] = {}
+    withheld: list[ArtifactIssue] = []
     invalid_references: dict[tuple[str | None, str], tuple[str, ArtifactIssue]] = {}
     for attachment in attachments:
         try:
@@ -503,27 +544,18 @@ def validate_publication(
             try:
                 normalized = _normalize_reference(source, parent=None)
             except ValueError:
-                invalid_references.setdefault(
-                    (None, source),
-                    (
-                        attachment.label,
-                        ArtifactIssue(
-                            "invalid_reference",
-                            "A declared Artifact source is not a safe relative path.",
-                        ),
-                    ),
+                withheld.append(
+                    ArtifactIssue(
+                        "invalid_reference",
+                        "A declared Artifact source is not a safe relative path.",
+                    )
                 )
                 continue
             if normalized == relative:
-                invalid_references.setdefault(
-                    (None, source),
-                    (
-                        attachment.label,
-                        ArtifactIssue(
-                            "invalid_reference",
-                            f"Artifact {relative} cannot be its own source.",
-                        ),
-                    ),
+                withheld.append(
+                    ArtifactIssue(
+                        "invalid_reference", f"Artifact {relative} cannot be its own source."
+                    )
                 )
                 continue
             if normalized not in sources:
@@ -534,6 +566,15 @@ def validate_publication(
             roots.remove(relative)
         roots.append(relative)
         attached[relative] = attachment
+
+    bound = dict(accepted or {})
+    for attachment in attachments:
+        bound.update(
+            {artifact_resource_id(path): digest for path, digest in attachment.files.items()}
+        )
+    bound.update(
+        {artifact_resource_id(path): item.content_digest for path, item in attached.items()}
+    )
 
     paths_by_id = {artifact_resource_id(path): path for path in roots}
     placed: set[str] = set()
@@ -569,6 +610,8 @@ def validate_publication(
             artifact_bindings=bindings,
             descriptors=tuple(descriptors),
             issues=(issue,),
+            withheld=tuple(withheld),
+            refused=frozenset(bound),
         )
 
     paths_by_id.update({artifact_resource_id(path): path for path in files})
@@ -578,7 +621,7 @@ def validate_publication(
     referenced: set[str] = set(roots)
 
     def collect_references(text: str, *, parent: str | None, html: bool = False) -> list[str]:
-        references = html_references(text) if html else markdown_references(text)
+        references = _references(text, html=html)
         children: list[str] = []
         targets = reference_paths.setdefault(parent, {})
         for reference in references:
@@ -647,14 +690,11 @@ def validate_publication(
         except ArtifactValidationError as exc:
             issues_by_path[relative] = ArtifactIssue(exc.kind, exc.description)
             continue
-        attachment = attached.get(relative)
-        if attachment is not None and (
-            attachment.content_digest != staged.source_digest
-            or attachment.size_bytes != staged.source_size_bytes
-        ):
+        if bound.get(staged.resource_id) != staged.source_digest:
             issues_by_path[relative] = ArtifactIssue(
                 "stale_attachment",
-                f"Attached Artifact {staged.filename} changed and must be attached again.",
+                f"Artifact {staged.filename} changed after it was attached; "
+                "attach the root that ships it again.",
             )
             continue
         if staged.media_type == "text/markdown":
@@ -680,7 +720,7 @@ def validate_publication(
             )
         candidates[relative] = staged
         children: list[str] = []
-        if staged.media_type in {"text/markdown", "text/html"}:
+        if staged.media_type in _LINKING_MEDIA:
             children = collect_references(
                 staged.content.decode("utf-8"),
                 parent=relative,
@@ -773,6 +813,9 @@ def validate_publication(
     ]
     issues: list[ArtifactIssue] = []
     for relative, issue in issues_by_path.items():
+        if relative in carried_only:
+            withheld.append(issue)
+            continue
         resource_id = resource_ids[relative]
         issue = replace(issue, resource_id=resource_id)
         issues.append(issue)
@@ -796,6 +839,8 @@ def validate_publication(
         artifacts=settled_artifacts,
         descriptors=tuple(descriptors),
         issues=tuple(_dedupe_issues(issues)),
+        withheld=tuple(_dedupe_issues(withheld)),
+        refused=frozenset(artifact_resource_id(path) for path in issues_by_path),
         artifact_sources={
             item.resource_id: artifact_sources[item.resource_id]
             for item in settled_artifacts
@@ -923,11 +968,7 @@ def _validate_file(
     protected_text_exempt_names: Collection[str] = (),
 ) -> StagedArtifact:
     suffix = PurePosixPath(relative).suffix.casefold()
-    declared = _MEDIA_BY_EXTENSION.get(suffix)
-    if declared is None:
-        media_type, capability = "application/octet-stream", "download"
-    else:
-        media_type, capability = declared
+    media_type, capability = _declared_media(relative)
     try:
         content, _st = read_confined_file(
             artifacts_root,

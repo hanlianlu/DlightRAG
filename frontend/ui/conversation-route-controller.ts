@@ -10,10 +10,11 @@
  */
 
 import type {ReactiveController, ReactiveControllerHost} from 'lit';
+import type {ConversationSummary} from '../api/conversations.ts';
 import {conversationRoute, newChatRoute, type WebRoute} from '../lib/router.ts';
 import type {AppHandles} from '../stores/app-handles.ts';
 import type {ConversationStore} from '../stores/conversation-store.ts';
-import type {ChatView, ChatViewActionDetail} from './chat-message-list.ts';
+import type {ChatChildFork, ChatView, ChatViewActionDetail} from './chat-message-list.ts';
 import {webRouter} from './router.ts';
 
 /** The Chat as the route meets it: what moving away would lose, and what must stop first. */
@@ -49,6 +50,64 @@ interface ConversationRouteOptions {
   ui: ConversationRouteUi;
 }
 
+interface LineageMetadata {
+  readonly lineage: string | null;
+  readonly lineageConversationId: string | null;
+  readonly childForks: readonly ChatChildFork[];
+}
+
+function lineageMetadata(
+  store: ConversationStore,
+  conversationId: string,
+  historyConversation: ConversationSummary,
+): LineageMetadata {
+  const summary = store.conversations.find(
+    (candidate) => candidate.conversationId === conversationId,
+  );
+  const lineageConversationId =
+    summary?.forkedFromConversationId ?? historyConversation.forkedFromConversationId ?? null;
+  const parentSummary = lineageConversationId === null
+    ? undefined
+    : store.conversations.find(
+        (candidate) => candidate.conversationId === lineageConversationId,
+      );
+  const lineage =
+    parentSummary?.title
+    ?? summary?.forkedFromTitle
+    ?? historyConversation.forkedFromTitle
+    ?? null;
+  const childForks = store.conversations
+    .filter((candidate) => candidate.forkedFromConversationId === conversationId)
+    .map((candidate) => ({
+      conversationId: candidate.conversationId,
+      title: candidate.title,
+    }));
+  return {lineage, lineageConversationId, childForks};
+}
+
+function sameLineageMetadata(
+  view: Extract<ChatView, {kind: 'ready'}>,
+  next: LineageMetadata,
+): boolean {
+  if (
+    view.lineage !== next.lineage
+    || (view.lineageConversationId ?? null) !== next.lineageConversationId
+  ) {
+    return false;
+  }
+  const existing = view.childForks ?? [];
+  if (existing.length !== next.childForks.length) return false;
+  for (let i = 0; i < existing.length; i += 1) {
+    if (
+      existing[i]?.conversationId !== next.childForks[i]?.conversationId
+      || existing[i]?.title !== next.childForks[i]?.title
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** What the store holds, as the Chat is told it. Every projection is a view of its own, even one that reads
  *  as the last did: the Chat draws again for each thing that happened, and a new chat opened over a new
  *  chat whose answer is on show must clear it. A conversation that is ready but whose history is not
@@ -62,14 +121,18 @@ function project(store: ConversationStore, current: ChatView): ChatView {
     case 'ready': {
       const history = store.history;
       if (!history) return current;
-      const lineage = store.conversations.find(
-        (summary) => summary.conversationId === history.conversation.conversationId,
-      )?.forkedFromTitle ?? null;
+      const {lineage, lineageConversationId, childForks} = lineageMetadata(
+        store,
+        history.conversation.conversationId,
+        history.conversation,
+      );
       return {
         kind: 'ready',
         conversationId: history.conversation.conversationId,
         history: history.turns,
         lineage,
+        lineageConversationId,
+        childForks,
         independent: history.independent,
         olderMessages: store.olderMessages,
       };
@@ -84,6 +147,7 @@ function project(store: ConversationStore, current: ChatView): ChatView {
 interface Projection {
   store: ConversationStore;
   revision: number;
+  listRevision: number;
   notFound: boolean;
   view: ChatView;
 }
@@ -119,19 +183,36 @@ export class ConversationRouteController implements ReactiveController {
   }
 
   /** The Chat's view of the conversation now open. It changes identity only when the store publishes a
-   *  new view, so binding it to the Chat sets the Chat's input once for each thing that happened. */
+   *  new view, or when a sidebar list mutation changes the active conversation's `lineage` or
+   *  `childForks` (preserving the exact `history` reference so `DlChatFeature` skips turn reset). */
   get view(): ChatView {
     const store = this.#options.handles().conversations;
     const revision = store.viewRevision;
+    const listRevision = store.listRevision;
     const notFound = this.#notFoundAt === revision;
     const held = this.#projection;
     if (held && held.store === store && held.revision === revision && held.notFound === notFound) {
-      return held.view;
+      if (held.listRevision === listRevision || held.view.kind !== 'ready' || !store.history) {
+        return held.view;
+      }
+      const nextMeta = lineageMetadata(store, held.view.conversationId, store.history.conversation);
+      if (sameLineageMetadata(held.view, nextMeta)) {
+        held.listRevision = listRevision;
+        return held.view;
+      }
+      const updatedView: ChatView = {
+        ...held.view,
+        lineage: nextMeta.lineage,
+        lineageConversationId: nextMeta.lineageConversationId,
+        childForks: nextMeta.childForks,
+      };
+      this.#projection = {store, revision, listRevision, notFound, view: updatedView};
+      return updatedView;
     }
     const view: ChatView = notFound
       ? {kind: 'unavailable', hasRecent: false}
       : project(store, held?.view ?? {kind: 'new'});
-    this.#projection = {store, revision, notFound, view};
+    this.#projection = {store, revision, listRevision, notFound, view};
     return view;
   }
 

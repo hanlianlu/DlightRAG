@@ -38,6 +38,8 @@ const first: ConversationSummary = {
   forkedFromConversationId: null,
   forkedFromTitle: null,
   schedule: null,
+  goalPhase: null,
+  goalObjective: null,
 };
 
 function media(desktop: boolean): (query: string) => MediaQueryList {

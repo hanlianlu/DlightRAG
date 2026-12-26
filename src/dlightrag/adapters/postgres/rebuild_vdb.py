@@ -20,6 +20,9 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, Literal
 
+import asyncpg
+from dlightrag_memory.ports import vector_space
+from dlightrag_memory.postgres import EmbeddingRebuildStats, PostgresMemoryStore
 from dlightrag_observability.otlp import OtlpTelemetry
 from lightrag.base import DocStatus
 from lightrag.config_store import resolve_configuration_storage
@@ -28,6 +31,7 @@ from lightrag.namespace import NameSpace
 from lightrag.tools.rebuild_vdb import DEFAULT_BATCH_SIZE, RebuildTool
 from lightrag.utils import get_env_value
 
+from dlightrag.adapters.postgres.core._connection import pg_connection_kwargs
 from dlightrag.adapters.postgres.core._pool import pg_pool
 from dlightrag.adapters.postgres.corpus.corpus import chunk_vector_store
 from dlightrag.adapters.postgres.corpus.lightrag_environment import (
@@ -358,6 +362,67 @@ async def restore_sidecar_image_vectors(
     return stats
 
 
+class _RebuildMemoryEmbedder:
+    """Adapt the rebuild's embedding client to Memory's ``TextEmbedder`` port."""
+
+    def __init__(self, embedding: EmbeddingSettings, client: Any) -> None:
+        self._embedding = embedding
+        self._client = client
+
+    @property
+    def dim(self) -> int:
+        return int(self._embedding.dim)
+
+    @property
+    def embedding_fingerprint(self) -> str:
+        return vector_space(self._embedding.model, self._embedding.dim)
+
+    @property
+    def relevance_floor(self) -> float | None:
+        return None
+
+    async def embed_documents(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
+        if hasattr(self._client, "embed_documents"):
+            vectors = await self._client.embed_documents(texts)
+        else:
+            vectors = await self._client.embed_texts(texts, context="document")
+        return [
+            [float(value) for value in (vector.tolist() if hasattr(vector, "tolist") else vector)]
+            for vector in vectors
+        ]
+
+    async def embed_query(self, text: str) -> Sequence[float]:
+        (vector,) = await self.embed_documents((text,))
+        return vector
+
+
+async def rebuild_memory_vectors(
+    *,
+    config: DlightragConfig,
+    embedding: EmbeddingSettings,
+    multimodal_embedder: Any,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+) -> EmbeddingRebuildStats:
+    """Migrate Memory's vector column if needed and backfill active records under ``embedding``.
+
+    Uses an owned short-lived pool so calling this during a rebuild never closes a caller's
+    process-wide ``pg_pool``.
+    """
+    pool = await asyncpg.create_pool(
+        **pg_connection_kwargs(config.storage.postgres),
+        min_size=1,
+        max_size=2,
+    )
+    try:
+        store = PostgresMemoryStore(
+            pool=pool,
+            embedder=_RebuildMemoryEmbedder(embedding, multimodal_embedder),
+        )
+        return await store.rebuild_embeddings(batch_size=batch_size)
+    finally:
+        await pool.close()
+
+
 async def run_rebuild(
     *,
     embedding: EmbeddingSettings,
@@ -495,6 +560,32 @@ async def run_rebuild(
                 if any(item["errors"] for item in all_stats):
                     print(_RESTORATION_FAILED, file=sys.stderr)
                     exit_code = 1
+
+        if exit_code == 0 and target == "all" and multimodal_embedder is not None:
+            memory_stats = await rebuild_memory_vectors(
+                config=resolved_config,
+                embedding=resolved_embedding,
+                multimodal_embedder=multimodal_embedder,
+                batch_size=batch_size,
+            )
+            if memory_stats.migrated:
+                from_label = (
+                    "none"
+                    if memory_stats.previous_dim is None
+                    else f"halfvec({memory_stats.previous_dim})"
+                )
+                print(
+                    f"Profile Memory vectors: migrated {from_label} -> "
+                    f"halfvec({memory_stats.current_dim}), "
+                    f"backfilled {memory_stats.backfilled} active record(s) under "
+                    f"{memory_stats.embedding_fingerprint}"
+                )
+            elif memory_stats.backfilled:
+                print(
+                    "Profile Memory vectors: "
+                    f"backfilled {memory_stats.backfilled} active record(s) under "
+                    f"{memory_stats.embedding_fingerprint}"
+                )
     return exit_code
 
 
@@ -591,10 +682,17 @@ async def _rebuild(config: DlightragConfig, args: argparse.Namespace) -> int:
     async with _held_embeddings(config) as held:
         column = await held.memory_dimension()
     if column is not None and column != embedding.dim:
-        raise SystemExit(
-            f"Nothing was rebuilt: Memory's vector column holds {column} dimensions and the "
-            f"embedding has {embedding.dim}; the column is created once and cannot change."
-        )
+        if args.target == "check":
+            print(
+                f"Profile Memory's vector column holds {column} dimensions while the embedding "
+                f"has {embedding.dim}; run --target all --yes to migrate and backfill Memory."
+            )
+        elif args.target != "all":
+            raise SystemExit(
+                f"Nothing was rebuilt: Memory's vector column holds {column} dimensions and the "
+                f"embedding has {embedding.dim}; run --target all --yes to migrate Memory's "
+                "vector column together with the corpus."
+            )
     exit_code = await run_rebuild(
         config=config,
         embedding=embedding,
@@ -748,6 +846,7 @@ __all__ = [
     "bindings_embedding",
     "build_parser",
     "main",
+    "rebuild_memory_vectors",
     "restore_sidecar_image_vectors",
     "run_rebuild",
     "validate_args",

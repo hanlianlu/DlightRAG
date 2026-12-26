@@ -16,6 +16,7 @@ from dlightrag.engine.agent.environment.sandbox import (
 from dlightrag.engine.agent.run.continuation_handles import RUN_NOTES_TOOL, SESSION_NOTE_DIRECTORY
 from dlightrag.engine.agent.run.contract import (
     ENVIRONMENT,
+    EVERY_REQUEST,
     RESOURCES,
     SKILLS,
     Accepted,
@@ -203,22 +204,29 @@ class EnvironmentModule:
         tools = [
             # What a read returns of a Skill's document is what a delivery preview can state about
             # a required read.
-            DeclaredTool(_stated(read_declaration(), skills), ToolTraits(records_delivery=True)),
+            DeclaredTool(
+                _stated(read_declaration(), skills),
+                EVERY_REQUEST,
+                ToolTraits(records_delivery=True),
+            ),
             # The shell's command line is what a delivery preview can state about a verifier.
             DeclaredTool(
                 _stated(bash_declaration(), self._shell_facts(pin, shape), skills),
+                EVERY_REQUEST,
                 ToolTraits(records_delivery=True),
             ),
-            DeclaredTool(edit_declaration()),
-            DeclaredTool(write),
+            DeclaredTool(edit_declaration(), EVERY_REQUEST),
+            DeclaredTool(write, EVERY_REQUEST),
             # Only a Run that can read Resources has any to copy.
             *(
-                (DeclaredTool(stating(materialize_declaration(), MATERIALIZE_FACT)),)
+                (DeclaredTool(stating(materialize_declaration(), MATERIALIZE_FACT), EVERY_REQUEST),)
                 if RESOURCES in shape.held
                 else ()
             ),
-            DeclaredTool(_stated(grep_declaration(), _skills_fact(shape, search=True))),
-            DeclaredTool(find_declaration()),
+            DeclaredTool(
+                _stated(grep_declaration(), _skills_fact(shape, search=True)), EVERY_REQUEST
+            ),
+            DeclaredTool(find_declaration(), EVERY_REQUEST),
         ]
         # Writing notes needs a workspace, and a Child, which does not keep the Run's notes, is
         # told nothing about them.

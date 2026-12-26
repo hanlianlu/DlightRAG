@@ -221,6 +221,8 @@ class RunSession:
         #: an executor before a Run fails or is cancelled, so non-succeeded Runs keep accurate
         #: cost accounting and partial drafts.
         self._partial_result: Mapping[str, Any] | None = None
+        self._on_control_wake: Callable[[], None] | None = None
+        self._on_child_cancel: Callable[[str], Any] | None = None
 
     @property
     def partial_result(self) -> Mapping[str, Any] | None:
@@ -252,6 +254,26 @@ class RunSession:
 
     def observe_lease_loss(self) -> None:
         self._lease_lost = True
+
+    def register_wake_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register one in-process callback woken when a control arrives for this Run."""
+        self._on_control_wake = callback
+
+    def register_child_cancel_callback(self, callback: Callable[[str], Any] | None) -> None:
+        """Register one in-process callback cancelling a running Child task by session id."""
+        self._on_child_cancel = callback
+
+    def notify_control(self) -> None:
+        """Wake any in-process wait loop on this Run after a durable control write."""
+        callback = self._on_control_wake
+        if callback is not None:
+            callback()
+
+    def cancel_local_child(self, child_session_id: str) -> None:
+        """Cancel a locally running Child task immediately after durable cancellation."""
+        callback = self._on_child_cancel
+        if callback is not None:
+            callback(child_session_id)
 
     async def check_cancelled(self) -> None:
         """Raise at a control boundary once the owner asked to cancel."""
@@ -562,6 +584,8 @@ class RunSession:
                 self._pending_reasoning_chars = 0
                 self._flush_deadline = None
             self._sealed = True
+            self._on_control_wake = None
+            self._on_child_cancel = None
         if failure is not None:
             raise failure
 
@@ -761,6 +785,22 @@ class RunCoordinator:
             # cleanup can distinguish user cancellation from process detach.
             session.observe_cancellation()
             task.cancel()
+
+    def notify_local(self, owner_id: str, run_id: str) -> None:
+        """Wake an in-process wait loop on a locally leased Run after a durable control write."""
+        session = self._sessions.get(run_id)
+        if session is not None and session.owner_id == owner_id:
+            session.notify_control()
+
+    def cancel_local_child(self, owner_id: str, run_id: str, child_session_id: str) -> None:
+        """Cancel a locally running Child task on a leased Run after durable cancellation."""
+        session = self._sessions.get(run_id)
+        if session is not None and session.owner_id == owner_id:
+            session.cancel_local_child(child_session_id)
+
+    def notify_event(self, owner_id: str, run_id: str) -> None:
+        """Wake local SSE subscribers after a durable run event commit outside a worker lease."""
+        self._broker.notify(owner_id, run_id)
 
     def wake(self, lane: RunLane | None = None) -> None:
         """Wake idle scheduler lane(s) immediately; the fallback sweep remains the safety net."""
@@ -965,6 +1005,7 @@ class RunCoordinator:
                     fencing_epoch=session.fencing_epoch,
                     checkpoint=outcome.checkpoint,
                     next_attempt_at=outcome.next_attempt_at,
+                    phase=outcome.phase,
                 )
                 self.wake(claimed.run.lane)
             elif isinstance(outcome, WaitingForRepair):

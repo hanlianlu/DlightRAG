@@ -159,3 +159,19 @@ class LightRAGStores:
 
     async def update_chunk_bm25_languages(self, labels: dict[str, str]) -> None:
         await self._chunk_store.update_chunk_bm25_languages(labels)
+
+    async def read_chunk_window(
+        self,
+        *,
+        chunk_id: str | None = None,
+        full_doc_id: str | None = None,
+        chunk_order_index: int | None = None,
+        window: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Read a visibility-guarded window of adjacent chunks from the corpus store."""
+        return await self._chunk_store.read_chunk_window(
+            chunk_id=chunk_id,
+            full_doc_id=full_doc_id,
+            chunk_order_index=chunk_order_index,
+            window=window,
+        )

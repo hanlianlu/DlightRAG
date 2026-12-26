@@ -881,8 +881,254 @@ async def test_federated_rerank_flag_resolves_the_pinned_revisions_reranker_for_
     assert rerankers.resolved == [_BINDINGS.revision] * 2
     for call in federated.await_args_list:
         assert call.kwargs["reranker"] is reranker.func
-        # Each workspace of the federation reranks on the same revision's reranker.
-        assert call.kwargs["rerank"] is reranker
+        # Single-pass global reranking: per-workspace rerank is skipped (1 pass, not N + 1).
+        assert call.kwargs["rerank"] is None
+
+
+async def test_federated_without_flag_keeps_per_workspace_reranker() -> None:
+    reranker = SimpleNamespace(func=AsyncMock())
+    service = _federated_service(rerankers=StaticRerankers(reranker))
+
+    with _patched_federated_retrieve() as federated:
+        await _execute_request(service, _flagged_request(federated_rerank=False))
+
+    assert federated.await_args is not None
+    assert federated.await_args.kwargs["reranker"] is None
+    assert federated.await_args.kwargs["rerank"] is reranker
+
+
+async def test_planner_is_skipped_when_caller_supplies_explicit_filters_and_keywords() -> None:
+    planner = AsyncMock()
+    runtime = AsyncMock()
+    runtime.aretrieve.return_value = RetrievalResult()
+    pool = AsyncMock()
+    pool.acquire.return_value = runtime
+    schema_lookup = AsyncMock(return_value={"filters": ["author"]})
+    service = RetrievalService(
+        rerankers=StaticRerankers(),
+        pool=pool,
+        planners=_Planners(planner),
+        schema_lookup=schema_lookup,
+        image_preparer=AsyncMock(return_value=[]),
+        projector=Mock(),
+        settings=_FEDERATION_SETTINGS,
+        telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
+    )
+    explicit = MetadataFilter(author="Ada")
+
+    await service.retrieve_result(
+        "revenue growth",
+        bindings=_BINDINGS,
+        workspaces=("finance",),
+        filters=explicit,
+        hl_keywords=("revenue growth",),
+        ll_keywords=("Q4",),
+    )
+
+    planner.plan.assert_not_awaited()
+    schema_lookup.assert_not_awaited()
+    kwargs = runtime.aretrieve.await_args.kwargs
+    assert kwargs["filters"] is explicit
+    assert kwargs["filter_source"] == "explicit"
+    assert kwargs["hl_keywords"] == ("revenue growth",)
+    assert kwargs["ll_keywords"] == ("Q4",)
+
+
+async def test_planner_is_skipped_when_schema_has_no_filters_and_keywords_provided() -> None:
+    planner = AsyncMock()
+    runtime = AsyncMock()
+    runtime.aretrieve.return_value = RetrievalResult()
+    pool = AsyncMock()
+    pool.acquire.return_value = runtime
+    service = RetrievalService(
+        rerankers=StaticRerankers(),
+        pool=pool,
+        planners=_Planners(planner),
+        schema_lookup=AsyncMock(return_value={}),
+        image_preparer=AsyncMock(return_value=[]),
+        projector=Mock(),
+        settings=_FEDERATION_SETTINGS,
+        telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
+    )
+
+    await service.retrieve_result(
+        "revenue growth",
+        bindings=_BINDINGS,
+        workspaces=("finance",),
+        hl_keywords=("revenue growth",),
+        ll_keywords=("Q4",),
+    )
+
+    planner.plan.assert_not_awaited()
+    assert runtime.aretrieve.await_args.kwargs["hl_keywords"] == ("revenue growth",)
+    assert runtime.aretrieve.await_args.kwargs["ll_keywords"] == ("Q4",)
+
+
+async def test_single_sided_caller_keywords_do_not_auto_skip_planner() -> None:
+    planner = _Planner(
+        SimpleNamespace(
+            standalone_query="revenue growth",
+            metadata_filter=None,
+            metadata_filter_source=None,
+            bm25_query=None,
+            hl_keywords=("financial performance",),
+            ll_keywords=("NVDA",),
+            outcome="planned",
+        )
+    )
+    runtime = AsyncMock()
+    runtime.aretrieve.return_value = RetrievalResult()
+    pool = AsyncMock()
+    pool.acquire.return_value = runtime
+    service = RetrievalService(
+        rerankers=StaticRerankers(),
+        pool=pool,
+        planners=_Planners(planner),
+        schema_lookup=AsyncMock(return_value={}),
+        image_preparer=AsyncMock(return_value=[]),
+        projector=Mock(),
+        settings=_FEDERATION_SETTINGS,
+        telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
+    )
+
+    await service.retrieve_result(
+        "revenue growth",
+        bindings=_BINDINGS,
+        workspaces=("finance",),
+        hl_keywords=("revenue growth",),
+    )
+
+    assert runtime.aretrieve.await_args.kwargs["hl_keywords"] == ("revenue growth",)
+    assert runtime.aretrieve.await_args.kwargs["ll_keywords"] == ("NVDA",)
+
+
+async def test_failed_schema_lookup_does_not_auto_skip_planner() -> None:
+    planner = AsyncMock()
+    planner.plan.return_value = SimpleNamespace(
+        standalone_query="revenue growth",
+        metadata_filter=None,
+        metadata_filter_source=None,
+        bm25_query=None,
+        hl_keywords=(),
+        ll_keywords=(),
+        outcome="planned",
+    )
+    runtime = AsyncMock()
+    runtime.aretrieve.return_value = RetrievalResult()
+    pool = AsyncMock()
+    pool.acquire.return_value = runtime
+    service = RetrievalService(
+        rerankers=StaticRerankers(),
+        pool=pool,
+        planners=_Planners(planner),
+        schema_lookup=AsyncMock(side_effect=RuntimeError("db hiccup")),
+        image_preparer=AsyncMock(return_value=[]),
+        projector=Mock(),
+        settings=_FEDERATION_SETTINGS,
+        telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
+    )
+
+    await service.retrieve_result(
+        "revenue growth",
+        bindings=_BINDINGS,
+        workspaces=("finance",),
+        hl_keywords=("revenue growth",),
+        ll_keywords=("NVDA",),
+    )
+
+    planner.plan.assert_awaited_once()
+
+
+async def test_planner_keywords_forward_once_across_federated_workspaces() -> None:
+    planner = _Planner(
+        SimpleNamespace(
+            standalone_query="revenue growth",
+            metadata_filter=None,
+            metadata_filter_source=None,
+            bm25_query="revenue",
+            hl_keywords=("financial performance",),
+            ll_keywords=("NVDA",),
+            outcome="planned",
+        )
+    )
+    service = RetrievalService(
+        rerankers=StaticRerankers(),
+        pool=AsyncMock(),
+        planners=_Planners(planner),
+        schema_lookup=AsyncMock(return_value={"filters": ["filename"]}),
+        image_preparer=AsyncMock(return_value=[]),
+        projector=Mock(),
+        settings=_FEDERATION_SETTINGS,
+        telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
+    )
+
+    with _patched_federated_retrieve() as federated:
+        await service.retrieve_result(
+            "revenue growth",
+            bindings=_BINDINGS,
+            workspaces=("reports", "legal"),
+        )
+
+    assert federated.await_args is not None
+    assert federated.await_args.kwargs["hl_keywords"] == ("financial performance",)
+    assert federated.await_args.kwargs["ll_keywords"] == ("NVDA",)
+
+
+async def test_read_passage_enforces_workspace_authorization_and_locates_chunk() -> None:
+    from dlightrag.application.retrieval.service import RetrievalInputError
+
+    ws_empty = AsyncMock()
+    ws_empty.aread_passage.return_value = RetrievalResult()
+    ws_hit = AsyncMock()
+    ws_hit.aread_passage.return_value = RetrievalResult(
+        contexts={
+            "chunks": [{"chunk_id": "c-2", "content": "expanded", "_workspace": "legal"}],
+            "entities": [],
+            "relationships": [],
+        },
+        trace={"workspace": "legal", "passage_read": True},
+    )
+    runtimes = {"reports": ws_empty, "legal": ws_hit}
+    pool = AsyncMock()
+    pool.acquire.side_effect = lambda ws: runtimes[ws]
+    service = RetrievalService(
+        rerankers=StaticRerankers(),
+        pool=pool,
+        planners=_Planners(),
+        schema_lookup=AsyncMock(return_value={}),
+        image_preparer=AsyncMock(return_value=[]),
+        projector=Mock(),
+        settings=_FEDERATION_SETTINGS,
+        telemetry=NoopTelemetry(),
+        bindings=static_source(),
+        model_profile_for_role=lambda _bindings, _role: ModelProfile(context_window_tokens=200_000),
+    )
+
+    with pytest.raises(RetrievalInputError, match="not in this request's authorized workspaces"):
+        await service.read_passage(workspaces=("reports",), workspace="secret", chunk_id="c-2")
+
+    found = await service.read_passage(
+        workspaces=("reports", "legal"),
+        chunk_id="c-2",
+        window=3,
+    )
+    assert [c["chunk_id"] for c in found.contexts["chunks"]] == ["c-2"]
+    ws_hit.aread_passage.assert_awaited_once_with(
+        chunk_id="c-2",
+        full_doc_id=None,
+        chunk_order_index=None,
+        window=3,
+    )
 
 
 async def test_a_workspace_retrieval_reranks_without_the_federated_flag() -> None:

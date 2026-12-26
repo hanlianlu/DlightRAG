@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+from dlightrag_observability.otlp import incoming_traceparent
 from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
@@ -141,13 +142,23 @@ class RequestBodyLimitMiddleware:
 
 
 class RequestIdMiddleware(BaseHTTPMiddleware):
-    """Inject a unique request ID into each request for log correlation."""
+    """Inject a unique request ID into each request for log correlation.
+
+    On authenticated ``/web/api/*`` routes (already gated by the outer
+    ``WebAuthMiddleware``), also bind any strictly valid W3C ``traceparent``
+    header so request-scoped logs and in-request root observations link cleanly
+    back to the browser RUM trace that triggered them.
+    """
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
         token = request_id_var.set(rid)
+        traceparent = (
+            request.headers.get("traceparent") if request.url.path.startswith("/web/api/") else None
+        )
         try:
-            response = await call_next(request)
+            with incoming_traceparent(traceparent):
+                response = await call_next(request)
             response.headers["X-Request-Id"] = rid
             return response
         finally:

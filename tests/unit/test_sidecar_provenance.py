@@ -76,3 +76,70 @@ def test_block_ids_for_multimodal_item_tolerates_missing_or_bad_file(tmp_path: P
     # Unparseable file is skipped rather than raising.
     (tmp_path / "doc.tables.json").write_text("{ not json", encoding="utf-8")
     assert _block_ids(tmp_path, _mm_sidecar("table", "tb-1")) == []
+
+
+def test_sidecar_artifact_index_lru_caches_by_dir_mtime_and_bounds_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from dlightrag.engine.rag.corpus.ingestion import sidecar_provenance as module
+
+    SidecarArtifactIndex.clear_cache()
+    parse_calls = 0
+    real_load_blocks = SidecarArtifactIndex._load_blocks
+
+    def counted_load_blocks(self: SidecarArtifactIndex, artifact_dir: Path) -> None:
+        nonlocal parse_calls
+        parse_calls += 1
+        real_load_blocks(self, artifact_dir)
+
+    monkeypatch.setattr(SidecarArtifactIndex, "_load_blocks", counted_load_blocks)
+
+    artifact = tmp_path / "doc-a.parsed"
+    artifact.mkdir()
+    (artifact / "doc.blocks.jsonl").write_text(
+        json.dumps({"blockid": "b1", "positions": [{"anchor": 2}]}) + "\n",
+        encoding="utf-8",
+    )
+
+    first = SidecarArtifactIndex.load(artifact)
+    second = SidecarArtifactIndex.load(artifact)
+    assert first is second
+    assert parse_calls == 1
+    assert first.block_provenance["b1"].page_number == 2
+
+    # Bumping directory mtime_ns invalidates the cached entry and reparses.
+    stat = artifact.stat()
+    os.utime(artifact, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    third = SidecarArtifactIndex.load(artifact)
+    assert third is not first
+    assert parse_calls == 2
+
+    # In-place modification of a sidecar file invalidates the cache even when directory mtime_ns
+    # is unchanged (the common POSIX case for in-place writes).
+    dir_stat_before = artifact.stat()
+    blocks_file = artifact / "doc.blocks.jsonl"
+    blocks_file.write_text(
+        json.dumps({"blockid": "b1", "positions": [{"anchor": 7}]}) + "\n",
+        encoding="utf-8",
+    )
+    file_stat = blocks_file.stat()
+    os.utime(blocks_file, ns=(file_stat.st_atime_ns, file_stat.st_mtime_ns + 1_000_000))
+    os.utime(artifact, ns=(dir_stat_before.st_atime_ns, dir_stat_before.st_mtime_ns))
+    fourth = SidecarArtifactIndex.load(artifact)
+    assert fourth is not third
+    assert fourth.block_provenance["b1"].page_number == 7
+    assert parse_calls == 3
+
+    # Bounded LRU eviction caps cache entries at _SIDECAR_INDEX_CACHE_MAX_ENTRIES.
+    monkeypatch.setattr(module, "_SIDECAR_INDEX_CACHE_MAX_ENTRIES", 3)
+    SidecarArtifactIndex.clear_cache()
+    dirs = []
+    for i in range(5):
+        d = tmp_path / f"dir-{i}"
+        d.mkdir()
+        dirs.append(d)
+        SidecarArtifactIndex.load(d)
+    assert SidecarArtifactIndex.cache_size() == 3
+    SidecarArtifactIndex.clear_cache()

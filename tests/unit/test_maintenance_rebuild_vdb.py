@@ -423,7 +423,7 @@ async def test_runner_addresses_the_workspace_by_its_canonical_id(
     ("target", "expected"),
     [
         ("chunks", ["probe", "chunks", "restore"]),
-        ("all", ["probe", "graph", "chunks", "restore"]),
+        ("all", ["probe", "graph", "chunks", "restore", "memory"]),
     ],
 )
 async def test_rebuild_settles_the_embedding_mode_before_rewriting_any_vector(
@@ -586,6 +586,18 @@ def _stub_rebuild(
         events.append(label)
         return [{"label": label, "errors": []}]
 
+    async def rebuild_memory(**_kwargs: Any) -> Any:
+        from dlightrag_memory.postgres import EmbeddingRebuildStats
+
+        events.append("memory")
+        return EmbeddingRebuildStats(
+            previous_dim=8,
+            current_dim=1536,
+            embedding_fingerprint="space:text-embedding-3-small@1536",
+            migrated=True,
+            backfilled=2,
+        )
+
     async def fake_setup(self) -> bool:
         self.graph = AsyncMock()
         self.entities_vdb = AsyncMock()
@@ -598,6 +610,7 @@ def _stub_rebuild(
 
     monkeypatch.setattr(module, "resolve_direct_image_embedding_enabled", probe or recording_probe)
     monkeypatch.setattr(module, "restore_sidecar_image_vectors", restore)
+    monkeypatch.setattr(module, "rebuild_memory_vectors", rebuild_memory)
     monkeypatch.setattr(module.DlightRAGRebuildTool, "setup_storages", fake_setup)
     monkeypatch.setattr(
         module.DlightRAGRebuildTool,
@@ -935,7 +948,7 @@ async def test_the_command_hands_the_flags_on_and_names_the_workspaces_still_to_
     assert "Still recorded under another embedding: sales." in said
 
 
-async def test_the_command_refuses_a_dimension_memory_cannot_take_before_any_work(
+async def test_the_command_allows_dimension_change_with_target_all(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dlightrag.adapters.postgres import rebuild_vdb as module
@@ -943,7 +956,36 @@ async def test_the_command_refuses_a_dimension_memory_cannot_take_before_any_wor
     _resolved, run = _run_harness(monkeypatch, module, held=_Held(column=8))
     args = _args("--target", "all", "--yes", "--embedding-dim", "16")
 
-    with pytest.raises(SystemExit, match="Memory's vector column holds 8 dimensions"):
+    assert await module._run(_fake_config(), args) == 0
+
+    run.assert_awaited_once()
+
+
+async def test_the_command_reports_dimension_mismatch_on_check_without_aborting(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from dlightrag.adapters.postgres import rebuild_vdb as module
+
+    _resolved, run = _run_harness(monkeypatch, module, held=_Held(column=8))
+    args = _args("--target", "check")
+
+    assert await module._run(_fake_config(), args) == 0
+
+    run.assert_awaited_once()
+    said = capsys.readouterr().out
+    assert "Profile Memory's vector column holds 8 dimensions while the embedding has 16" in said
+    assert "--target all --yes" in said
+
+
+async def test_the_command_requires_target_all_when_memory_dimension_differs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dlightrag.adapters.postgres import rebuild_vdb as module
+
+    _resolved, run = _run_harness(monkeypatch, module, held=_Held(column=8))
+    args = _args("--target", "chunks", "--yes")
+
+    with pytest.raises(SystemExit, match="run --target all --yes"):
         await module._run(_fake_config(), args)
 
     run.assert_not_awaited()

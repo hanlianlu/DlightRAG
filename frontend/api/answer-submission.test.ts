@@ -41,6 +41,8 @@ const accepted: AcceptedAnswer = {
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   },
   turn: {
     turnId: 'turn-1',

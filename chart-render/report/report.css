@@ -1007,6 +1007,19 @@ table[data-whatif] tr[data-current] td {
   background: var(--color-accent-ghost);
 }
 
+/* Several inputs that act together (`[data-scenario]`): their sliders one close under the other, one readout under them. */
+[data-scenario] {
+  margin: 1rem 0 0.75rem;
+}
+
+[data-scenario] .whatif {
+  margin: 1rem 0 0;
+}
+
+[data-scenario] .whatif-readout {
+  margin-top: 1.25rem;
+}
+
 /* ---- tables ------------------------------------------------------------------------------------ */
 
 .table-wrap {

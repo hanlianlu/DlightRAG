@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 from dlightrag.engine.agent.context import ContextContribution
 from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
+from dlightrag.engine.agent.run.tool_loading import OnDemandTools
 from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
 from dlightrag.engine.ai.capacity import ContextPolicy, ModelProfile
 from dlightrag.engine.evidence.ledger import EvidenceLedger
@@ -92,6 +93,8 @@ class RequestContextFactory(Protocol):
         session_notes: Sequence[SessionNoteRecord] = (),
         instructions: str = "",
         references: Sequence[str] = (),
+        # What no request declares: each definition is placed beside the load that asked for it.
+        on_demand: OnDemandTools = OnDemandTools(),
     ) -> RequestContext: ...
 
 

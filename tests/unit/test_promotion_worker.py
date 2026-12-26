@@ -444,3 +444,51 @@ async def test_cancelled_current_worker_cleans_its_staging_once(
     # In-gate cleanup ran once; the guarded failed/retry transition it then
     # commits runs against PostgreSQL in test_promotion_worker_pg.py.
     worker._cleanup_artifacts_on.assert_awaited_once_with(conn, "ws_alpha")  # type: ignore[attr-defined]
+
+
+async def test_worker_skips_poll_loop_when_both_thresholds_are_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When both doc_threshold and chunk_threshold are None, start() logs once and never polls."""
+    import asyncio
+    import logging
+
+    job_store = SimpleNamespace(claim_next=AsyncMock(return_value=None))
+    registry = MagicMock()
+    worker = PGPromotionWorker(
+        job_store=cast(Any, job_store),
+        registry=cast(Any, registry),
+        lease_seconds=300,
+        retry_backoff_seconds=60,
+        claim_poll_seconds=0.01,
+        doc_threshold=None,
+        chunk_threshold=None,
+    )
+    with caplog.at_level(logging.INFO, logger=worker_module.__name__):
+        worker.start()
+        worker.start()
+        await asyncio.sleep(0.05)
+        await worker.aclose()
+
+    assert worker._task is None  # noqa: SLF001
+    job_store.claim_next.assert_not_awaited()
+    disabled_logs = [
+        rec.getMessage() for rec in caplog.records if "skipping promotion poll loop" in rec.message
+    ]
+    assert len(disabled_logs) == 1
+
+
+def test_build_promotion_worker_wires_configured_thresholds() -> None:
+    """_build_promotion_worker passes both thresholds so unset thresholds disable polling."""
+    from dlightrag.adapters.postgres.corpus.corpus import _build_promotion_worker
+    from dlightrag.application.config.sections import DlightragConfig
+
+    default_cfg = DlightragConfig()
+    default_worker = _build_promotion_worker(default_cfg)
+    assert default_worker is not None
+    assert default_worker._polling_enabled is False  # noqa: SLF001
+
+    enabled_cfg = DlightragConfig.model_validate({"corpus": {"promotion": {"doc_threshold": 50}}})
+    enabled_worker = _build_promotion_worker(enabled_cfg)
+    assert enabled_worker is not None
+    assert enabled_worker._polling_enabled is True  # noqa: SLF001

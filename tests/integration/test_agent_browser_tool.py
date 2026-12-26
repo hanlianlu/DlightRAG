@@ -566,7 +566,7 @@ async def test_a_huge_snapshot_with_no_workspace_to_keep_it_is_reported_without_
         assert shown.protected_text == ""
 
 
-async def test_a_screenshot_spends_the_image_budget_and_is_never_evidence() -> None:
+async def test_a_screenshot_spends_the_image_budget_and_is_shown_but_never_evidence() -> None:
     async with browsing(images=1) as web:
         await web.call(action="navigate", url=f"{SHOP}/")
 
@@ -580,7 +580,10 @@ async def test_a_screenshot_spends_the_image_budget_and_is_never_evidence() -> N
         assert (stored.source_locator, stored.resource_kind) == ("shop.example/", "tool_attachment")
         assert shot.effects.evidence_sources == ()
         assert "Screenshot of the visible page" in shot.text_content
-        assert "this screenshot is context" in shot.text_content
+        assert shot.text_content.endswith(
+            "To show the reader this image: "
+            f"![Screenshot of shop.example](evidence:{attachment.resource_id})"
+        )
         # The Run's one image is spent: a second screenshot is refused, and attaches nothing.
         assert again.is_error and "remaining image budget" in again.text_content
         assert tool_content_attachments(again.parts) == ()

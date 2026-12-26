@@ -15,12 +15,15 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from dlightrag.adapters.http.server import create_app
+from dlightrag.application.answer.service.observation import StepSearchResult
 from dlightrag.application.answer.views.timeline import (
     RunStepSearch,
     RunTimelinePosition,
     RunTimelineStep,
 )
 from dlightrag.application.config.sections import DlightragConfig
+from dlightrag.engine.agent.skill_protection import ReaderView
+from tests.support.answer_service import ANSWER_OWNER, FakeRunStore, run_record
 from tests.support.application_double import application_double
 from tests.unit.web.answer_run_fixtures import RUN_ID, linked_turn
 
@@ -37,6 +40,7 @@ _SEARCH_ROW_KEYS = {
     "outcome",
     "duration_ms",
     "excerpt",
+    "snippet",
     "marks",
 }
 
@@ -150,11 +154,20 @@ async def test_step_search_states_the_matching_page_and_its_cursor(
     assert response.status_code == 200
     assert response.headers["cache-control"] == "private, no-store"
     body = response.json()
-    assert set(body) == {"run_id", "steps", "next_before", "matched", "terms", "match"}
+    assert set(body) == {
+        "run_id",
+        "steps",
+        "next_before",
+        "matched",
+        "terms",
+        "match",
+        "agent_counts",
+    }
     assert body["run_id"] == RUN_ID
     assert body["matched"] == 7
     assert body["terms"] == ["filings"]
     assert body["match"] == "all"
+    assert body["agent_counts"] == {"main": 1, "child-a": 1}
     assert body["steps"] == [
         {
             "agent": "main",
@@ -167,6 +180,7 @@ async def test_step_search_states_the_matching_page_and_its_cursor(
             "outcome": "succeeded",
             "duration_ms": 1234,
             "excerpt": "stdout:",
+            "snippet": None,
             "marks": ["degraded"],
         },
         {
@@ -180,6 +194,7 @@ async def test_step_search_states_the_matching_page_and_its_cursor(
             "outcome": None,
             "duration_ms": None,
             "excerpt": "Clause 9.2 caps it.",
+            "snippet": None,
             "marks": [],
         },
     ]
@@ -276,3 +291,135 @@ async def test_step_search_refuses_a_page_it_cannot_state(
 
     assert response.status_code == 422
     application.answers.observation.search_steps.assert_not_awaited()
+
+
+async def test_step_search_carries_match_centered_snippet_agent_counts_and_thinking_hits(
+    client: AsyncClient, application: Any
+) -> None:
+    """Snippets from search_traces, whole-run agent_counts, and thinking-only hits travel on wire."""
+    from dlightrag.application.answer.service.observation import AnswerObservation
+
+    main_sid = "00000000-0000-7000-8000-000000000001"
+    child_sid = "00000000-0000-7000-8000-000000000002"
+    long_body = ("intro line\n" + ("padding " * 40)) + "deep needle match here"
+    store = FakeRunStore(
+        run=run_record(status="succeeded", accepted_input={"agent_session_id": main_sid})
+    )
+    store.child_page_rows = (
+        {"child_session_id": child_sid, "status": "succeeded", "objective": "Child audit"},
+    )
+    store.timeline_steps = (
+        # Thinking-only turn (tool_calls=1, has_content=False, has_reasoning=True)
+        {
+            "session_id": main_sid,
+            "is_main": True,
+            "sequence": 1,
+            "at": _at(0),
+            "entry_type": "assistant_message",
+            "tool_calls": 1,
+            "has_content": False,
+            "has_reasoning": True,
+            "call_id": None,
+            "tool_name": None,
+            "failed": False,
+            "degraded": False,
+            "tool_call_ids": ("call-1",),
+            "tool_call_fingerprints": {},
+        },
+        {
+            "session_id": main_sid,
+            "is_main": True,
+            "sequence": 2,
+            "at": _at(1),
+            "entry_type": "tool_result",
+            "tool_calls": 0,
+            "has_content": False,
+            "has_reasoning": False,
+            "call_id": "call-1",
+            "tool_name": "read",
+            "failed": False,
+            "degraded": False,
+            "tool_call_ids": (),
+            "tool_call_fingerprints": {},
+        },
+        {
+            "session_id": child_sid,
+            "is_main": False,
+            "sequence": 1,
+            "at": _at(2),
+            "entry_type": "assistant_message",
+            "tool_calls": 0,
+            "has_content": True,
+            "has_reasoning": False,
+            "call_id": None,
+            "tool_name": None,
+            "failed": False,
+            "degraded": False,
+            "tool_call_ids": (),
+            "tool_call_fingerprints": {},
+        },
+    )
+    store.timeline_entries = {
+        (main_sid, 1): {"role": "assistant", "content": ""},
+        (main_sid, 2): {
+            "role": "tool",
+            "content": long_body,
+            "tool_call_id": "call-1",
+            "name": "read",
+        },
+        (child_sid, 1): {"role": "assistant", "content": "Child saw needle too."},
+    }
+    store.transcript_rows = (
+        {"sequence": 1, "role": "assistant", "content": "Reasoning about needle", "agent": "main"},
+        {"sequence": 2, "role": "tool", "content": long_body, "agent": "main"},
+        {
+            "sequence": 1,
+            "role": "assistant",
+            "content": "Child saw needle too.",
+            "agent": child_sid,
+        },
+    )
+    obs = AnswerObservation(store=store, child_roster_cursor_secret=b"secret")
+
+    # Request only limit=1 (newest page): agent_counts MUST still reflect ALL 3 hits across pages!
+    read = await obs.search_steps(
+        owner_id=ANSWER_OWNER,
+        run_id="run-1",
+        query="needle",
+        limit=1,
+        reader=ReaderView.administrator(),
+    )
+    assert isinstance(read, StepSearchResult)
+    assert read.matched == 3
+    assert dict(read.agent_counts) == {"main": 2, child_sid: 1}
+    assert len(read.page) == 1
+
+    # Full page includes the thinking-only hit AND the deep match-centered snippet.
+    full = await obs.search_steps(
+        owner_id=ANSWER_OWNER,
+        run_id="run-1",
+        query="needle",
+        limit=10,
+        reader=ReaderView.administrator(),
+    )
+    assert isinstance(full, StepSearchResult)
+    assert [(s.agent, s.sequence, s.kind) for s in full.page] == [
+        ("main", 1, "thinking"),
+        ("main", 2, "tool"),
+        (child_sid, 1, "answer"),
+    ]
+    assert "needle" in full.snippets[("main", 1)]
+    assert "deep needle match here" in full.snippets[("main", 2)]
+
+    # Verify HTTP route serializes both snippet and whole-run agent_counts accurately.
+    application.answers.observation.search_steps.return_value = full
+    response = await client.get(
+        f"/web/api/answer/{RUN_ID}/steps/search", params={"q": "needle", "limit": 10}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["agent_counts"] == {"main": 2, child_sid: 1}
+    assert body["steps"][0]["kind"] == "thinking"
+    assert "needle" in body["steps"][0]["snippet"]
+    assert body["steps"][1]["excerpt"] == "intro line"
+    assert "deep needle match here" in body["steps"][1]["snippet"]

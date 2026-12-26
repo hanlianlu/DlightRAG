@@ -11,10 +11,12 @@ from __future__ import annotations
 from dlightrag.engine.agent.skill_reads import (
     FACT_KEYS,
     Activation,
+    AttachedFile,
     RequiredRead,
     SkillRead,
     SkillRecord,
     activation_from_facts,
+    attached_files_from_events,
     documents_read_to_end,
     fact_values,
     missing_required_reads,
@@ -320,3 +322,16 @@ def test_a_path_read_in_another_skill_does_not_satisfy_this_one() -> None:
     assert missing_required_reads({_SKILL: [entry]}, [_SKILL], frozenset({("other", _DOC)})) == (
         (_SKILL, entry),
     )
+
+
+def test_a_failed_attach_call_records_no_file() -> None:
+    def call(call_id: str, outcome: str, digest: str) -> list[tuple[str, dict[str, object]]]:
+        base = {"call_id": call_id, "tool_name": "attach_artifact"}
+        return [
+            ("tool_progress", {**base, "attached_file": "artifact-a", "attached_digest": digest}),
+            ("tool_end", {**base, "outcome": outcome}),
+        ]
+
+    events = [*call("c1", "succeeded", _SHA), *call("c2", "failed", _MD)]
+
+    assert attached_files_from_events(events) == (AttachedFile("artifact-a", _SHA),)

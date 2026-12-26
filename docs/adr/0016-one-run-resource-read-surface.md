@@ -42,8 +42,10 @@ Parameters and formats are in [Resource Reading](../resource-reading.md).
   origin and any other becomes a link, so third-party URL expiry never breaks history. Link-card covers and
   video posters do load from outside ([Security](../security.md#images-in-an-answer)).
 - **Held Images**: an image a Run holds appears in the answer only when the model places
-  `![label](evidence:<id>)`; it is checked against the Run's own rows and is an observation, not a citable
-  source.
+  `![label](evidence:<id>)`, which the result of `view` and of the browser's `screenshot` names beside the
+  pixels; it is checked against the Run's own rows and is an observation, not a citable source. An answer
+  is kept as long as its Run, so the Run holds what its answer shows: an image of an earlier turn is adopted
+  (§4) where the answer places it.
 
 ### 3. Public Web Resource Acquisition and Provider-Neutral Web Sources
 
@@ -60,9 +62,9 @@ Parameters and formats are in [Resource Reading](../resource-reading.md).
 
 ### 4. Lineage Adoption and Published Products as Resources
 
-- **Lazy adoption**: a later Run of the same owner and Session adopts earlier Resources on first use (fetched
-  bodies, tool attachments, Published Artifacts, adopted Resources), gated by
-  `answer.generation.lineage_adoption` (default on).
+- **Lazy adoption**: a later Run of the same owner and Session adopts earlier Resources (fetched bodies, tool
+  attachments, Published Artifacts, adopted Resources) on first use, which is a read, a view, a copy or an
+  image its answer places, gated by `answer.generation.lineage_adoption` (default on).
 - **No retroactive reparse**: adoption verifies the origin digest, reuses the stored conversion verbatim,
   registers the Run's own row under the earlier handle and charges this Run's budgets; recovery restores adopted
   rows without re-reading lineage.
@@ -79,7 +81,8 @@ The Answer is the default deliverable; Published Artifacts are optional separate
   [ADR 0019](0019-turn-accurate-forking-and-the-carry-point.md)).
 - **Closure and correction**: publication cleans citations once, resolves dependencies (`artifact:` links, HTML
   `href`/`src`, declared `sources`) without rewriting authored bytes, sends unresolved references into a bounded
-  correction pass and appends omitted roots.
+  correction pass and appends omitted roots. It publishes only the bytes attach checked
+  ([ADR 0038 §4](0038-an-interactive-report-is-built-by-a-toolkit.md)).
 
 ### 6. Video Artifacts, Narrow Autolinking, Video Link Cards, and Reader-Activated Players
 

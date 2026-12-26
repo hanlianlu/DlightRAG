@@ -87,6 +87,8 @@ export function continuationDescriptor(conversationId: string): AcceptedAnswer {
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
     },
     turn: {
       ...storedTurn(),

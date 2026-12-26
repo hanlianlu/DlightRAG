@@ -3,9 +3,10 @@
 
 It is one tool with an ``action`` because its actions share one piece of state, the active
 page and the refs of its latest snapshot. Actions that change the page answer with a bounded
-snapshot; ``capture`` and a file a page downloads become Resources, and everything else a
-page yields is context, never evidence. The tool is not read-only and never replays: each
-call runs alone, and a call pending at a crash settles its outcome as unknown.
+snapshot; ``capture`` and a file a page downloads become Resources a claim can cite, and
+everything else a page yields is context, never evidence: a ``screenshot`` is an image the Answer
+can show, and no source. The tool is not read-only and never replays: each call runs alone, and a
+call pending at a crash settles its outcome as unknown.
 """
 
 from __future__ import annotations
@@ -114,7 +115,9 @@ from dlightrag.engine.agent.tools.files import (
     within_result_bounds,
 )
 from dlightrag.engine.agent.tools.listing import escape_path
+from dlightrag.engine.ai.media import image_size
 from dlightrag.engine.credential_cipher import UnreadableEnvelope
+from dlightrag.engine.evidence.citations.media import held_image_placement
 from dlightrag.engine.public_http import (
     PublicHttpPolicyError,
     avalidate_public_http_url,
@@ -168,8 +171,8 @@ _ACTION_LINES: dict[str, str] = {
     "scroll": "scroll (direction, ref): scroll the page, or the container under the element, "
     "up or down.",
     "upload": "upload (ref, files): put workspace files into a file input.",
-    "screenshot": "screenshot (full_page): attach the page's pixels; spends the Run's image "
-    "budget.",
+    "screenshot": "screenshot (full_page): attach the page's pixels, which the Answer can show the "
+    "reader; spends the Run's image budget.",
     "capture": "capture: admit the current page as a new citable Web Resource and return its "
     "first window.",
     "register": "register (password_refs, email_ref, username_ref, length): fill a generated "
@@ -613,6 +616,8 @@ class BrowserToolHost:
     """The Skill documents no file leaves the workspace as: an upload is refused on them (ADR 0046)."""
     protected_index: Callable[[], ProtectedTextIndex] | None = None
     """Asked for the fingerprints of their words only when a file is actually checked (ADR 0046)."""
+    on_takeover_wait: Callable[[bool], Awaitable[None]] | None = None
+    """Optional hook notified when a call starts (True) and finishes (False) waiting for takeover."""
 
 
 NEW_PAGE = "A new tab opened and is now the active page."
@@ -673,11 +678,11 @@ NO_IMAGE = (
     "does not accept images."
 )
 SHOT = (
-    "Screenshot of the {extent} page ({media}, {size:,} model bytes). Treat its pixels as an "
-    "observation of the page rather than as a citable source: quote the page's own text for a "
-    "claim. To show the reader the page itself, fetch or view it: a Resource is what an Answer can "
-    "place, and this screenshot is context."
+    "Screenshot of the {extent} page ({media}, {size:,} model bytes{scaled}). Treat its pixels as "
+    "an observation of the page rather than as a citable source: quote the page's own text for a "
+    "claim. {placement}"
 )
+SCALED = ", scaled down from {taken} to {kept} pixels"
 NO_KEY_RING = (
     "Agent Accounts are unavailable: this deployment has no credential key ring, so no "
     "password can be stored or read."
@@ -718,6 +723,12 @@ MAILBOX_FAILED = "The Agent Mailbox could not be read ({code})."
 DROVE = (
     "[browser: a person drove this page since your last call | it may have moved, and a form "
     "may hold what they typed; snapshot before acting on what you remember]"
+)
+#: Said beside DROVE when a call waited for human takeover and returned the post-takeover page
+#: observation instead of executing the stale pre-takeover action.
+TAKEOVER_ACTION_SKIPPED = (
+    "[browser: your pre-takeover {action!r} action was not executed because human takeover "
+    "intervened; review this current page observation before deciding your next action]"
 )
 #: Progress message emitted while a ``browser`` call waits for a person to finish driving.
 WAITING_FOR_TAKEOVER = "Waiting for user takeover to finish..."
@@ -817,26 +828,59 @@ class _Call:
         self._owner = ResourceEffectOwner(self._scope, runtime.intent_id)
 
     async def run(self) -> ToolResult:
+        waited_for_takeover = False
         if self._host.browser.taken_over():
-            if refused := await self._wait_for_takeover():
-                return refused
+            waited_for_takeover = True
+            if self._host.on_takeover_wait is not None:
+                try:
+                    await self._host.on_takeover_wait(True)
+                except Exception:
+                    logger.warning("Failed to raise browser takeover notice", exc_info=True)
+            try:
+                if refused := await self._wait_for_takeover():
+                    return refused
+            finally:
+                if self._host.on_takeover_wait is not None:
+                    try:
+                        await self._host.on_takeover_wait(False)
+                    except Exception:
+                        logger.warning("Failed to resolve browser takeover notice", exc_info=True)
         if subject := self._subject():
             await self._runtime.emit_update(ToolResult.text("", subject=subject))
         before = self._host.browser.headed
+        substituted_snapshot = False
         try:
-            result = await self._act()
+            if waited_for_takeover and self._host.browser.current_url(self._scope) is not None:
+                # Never execute a stale pre-takeover action onto the human's newly driven page
+                # (e.g. an authenticated dashboard or popup tab). Capture the current active
+                # page observation instead so the model sees where the human left the browser.
+                substituted_snapshot = True
+                result = await self._acting(lambda p: p.snapshot(), action="snapshot")
+            else:
+                result = await self._act()
         except AgentBrowserError as exc:
             return ToolResult.text(exc.public_message, is_error=True)
         except ResourceRegistryError as exc:
             return ToolResult.text(str(exc), is_error=True)
-        if self._request.headed and before is False and self._host.browser.headed is True:
+        if (
+            not substituted_snapshot
+            and self._request.headed
+            and before is False
+            and self._host.browser.headed is True
+        ):
             # The call moved the Run to a browser with a display, and its answer says so.
             result = self._noted(result, f"{HEADED}\n{HEADED_CARRIED}")
-        if not result.is_error and self._host.browser.take_drive_notice():
-            # A person drove this page and handed the seat back: the page is not the one the
-            # agent last saw, and the first call that learns it says so. A call that failed
-            # spent nothing, so the next one that reaches the page still carries the notice.
-            result = self._noted(result, DROVE)
+        if not result.is_error:
+            notes: list[str] = []
+            if self._host.browser.take_drive_notice():
+                # A person drove this page and handed the seat back: the page is not the one the
+                # agent last saw, and the first call that learns it says so. A call that failed
+                # spent nothing, so the next one that reaches the page still carries the notice.
+                notes.append(DROVE)
+            if substituted_snapshot and self._request.action != "snapshot":
+                notes.append(TAKEOVER_ACTION_SKIPPED.format(action=self._request.action))
+            if notes:
+                result = self._noted(result, "\n".join(notes))
         return result
 
     async def _wait_for_takeover(self) -> ToolResult | None:
@@ -968,13 +1012,24 @@ class _Call:
         *,
         open_page: bool = False,
         headed: bool = False,
+        action: str | None = None,
     ) -> ToolResult:
         """A call that answers with the page and its snapshot."""
-        return await self._reported(await self._on_page(call, open_page=open_page, headed=headed))
+        return await self._reported(
+            await self._on_page(call, open_page=open_page, headed=headed),
+            action=action,
+        )
 
-    async def _reported(self, observation: PageObservation, *lines: str) -> ToolResult:
+    async def _reported(
+        self,
+        observation: PageObservation,
+        *lines: str,
+        action: str | None = None,
+    ) -> ToolResult:
         """The frame and notes of what a call left, then ``lines``, then its bounded snapshot."""
-        report = "\n".join((await self._report(observation.page, observation.events), *lines))
+        report = "\n".join(
+            (await self._report(observation.page, observation.events, action=action), *lines)
+        )
         if observation.snapshot is None:
             return ToolResult.text(report)
         return await self._bounded(report, observation.snapshot)
@@ -1014,10 +1069,17 @@ class _Call:
                 f"{self._scope}\0{self._runtime.intent_id.value}\0{digest}".encode()
             ).hexdigest()[:32]
         )
+        # The caption names the site alone: a page writes its own path, and a bracket in one would
+        # break the marker.
+        host = urlsplit(shot.page.url).hostname
+        caption = f"Screenshot of {host}" if host else "Screenshot"
+        taken, kept = ("{}x{}".format(*image_size(image)) for image in (shot.png, prepared.data))
         text = SHOT.format(
             extent="whole" if request.full_page else "visible",
             media=prepared.media_type,
             size=len(prepared.data),
+            scaled="" if kept == taken else SCALED.format(taken=taken, kept=kept),
+            placement=held_image_placement(resource_id, caption),
         )
         return ToolResult(
             parts=(
@@ -1315,20 +1377,26 @@ class _Call:
             media_type=media_type,
         )
 
-    async def _report(self, page: PageState | None, events: PageEvents) -> str:
+    async def _report(
+        self,
+        page: PageState | None,
+        events: PageEvents,
+        *,
+        action: str | None = None,
+    ) -> str:
         """The frame that names the page, then a note for everything the pages did.
 
         The files they downloaded are admitted as Resources of this call as they are noted.
         """
-        action = self._request.action
+        reported_action = action or self._request.action
         if page is None:
-            frame = f"[browser: {action} | the page closed]"
+            frame = f"[browser: {reported_action} | the page closed]"
         else:
             url = elide(page.url, _FRAME_URL_CHARS)
             status = ""
             if events.http_status is not None and events.http_status >= 400:
                 status = f" | HTTP {events.http_status}"
-            frame = f"[browser: {action} | page: {url} | title: {page.title}{status}]"
+            frame = f"[browser: {reported_action} | page: {url} | title: {page.title}{status}]"
         notes = [
             note
             for flag, note in (

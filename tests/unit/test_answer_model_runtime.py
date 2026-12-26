@@ -143,6 +143,21 @@ async def test_a_run_holding_its_tool_model_sees_a_rotation_on_the_next_call() -
     assert used == ["key-1", "rotated"]
 
 
+async def test_a_held_tool_model_says_whether_its_model_loads_tools_and_takes_no_key() -> None:
+    """A Child of a loading Run asks its own model, which it holds as the Run does: composing it
+    must not fail the parent's call where the Child's Connection was revoked."""
+    runtime = _runtime()
+    loads = ModelSettings(
+        model="deepseek-flash", base_url="https://api.deepseek.com", api_family="response"
+    )
+    bindings = _bindings(query=loads)
+    bindings.fail_with = ConnectionRevokedError("revoked")
+
+    assert runtime.live_tool_model(bindings, "query").loads_tools is True
+    assert runtime.live_tool_model(bindings, "extract").loads_tools is False
+    await runtime.aclose()
+
+
 async def test_close_is_idempotent_and_prevents_recreation() -> None:
     runtime = _runtime()
     bindings = _bindings()

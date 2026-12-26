@@ -1,0 +1,169 @@
+/* Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0 */
+
+/* Inline human-wait prompt card above the composer (ui/human-wait-card.ts).
+ * Aligns cleanly with the composer and goal-bar column (`--layout-content-width`),
+ * presenting either a structured `ask_user` clarification prompt or a `browser_takeover`
+ * hand-off control with optimistic submission and error recovery. */
+
+@layer features {
+  dl-human-wait-card {
+    display: block;
+  }
+
+  .region {
+    display: flex;
+    justify-content: center;
+    padding: 0 var(--space-section) var(--space-tight);
+  }
+
+  .card {
+    background: var(--color-bg-surface);
+    border: 1px solid var(--color-accent-border);
+    border-radius: var(--radius-card);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-tight);
+    max-width: var(--layout-content-width);
+    min-width: 0;
+    padding: var(--space-component);
+    width: 100%;
+  }
+
+  .header {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-tight);
+    justify-content: space-between;
+  }
+
+  .badge {
+    align-items: center;
+    background: var(--color-accent-ghost);
+    border-radius: var(--radius-pill);
+    color: var(--color-accent-text);
+    display: inline-flex;
+    font-size: var(--font-size-caption);
+    font-weight: 600;
+    gap: var(--space-inline);
+    line-height: var(--line-height-control);
+    padding: var(--space-3xs) var(--space-tight);
+  }
+
+  .pulse {
+    --pulse-mid-opacity: 1;
+    --pulse-mid-scale: 1;
+    --pulse-start-opacity: 0.25;
+
+    animation: var(--duration-pulse) global(dl-pulse) ease-in-out infinite;
+    display: inline-flex;
+  }
+
+  .question {
+    color: var(--color-text-primary);
+    font-size: var(--font-size-body);
+    font-weight: 500;
+    line-height: var(--line-height-message);
+    margin: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .url {
+    color: var(--color-text-muted);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-caption);
+    line-height: var(--line-height-control);
+    margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+  }
+
+  .optionChip {
+    align-items: center;
+    background: var(--color-control-surface);
+    border: 1px solid var(--color-border-subtle);
+    border-radius: var(--radius-pill);
+    color: var(--color-text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    font: inherit;
+    font-size: var(--font-size-detail);
+    gap: var(--space-inline);
+    line-height: var(--line-height-control);
+    min-block-size: var(--size-button);
+    padding: var(--space-3xs) var(--space-component);
+    text-align: start;
+    transition: background var(--duration-control), border-color var(--duration-control), color var(--duration-control);
+  }
+
+  .optionChip:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+  }
+
+  .optionChip:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+
+  .optionChip:hover:not(:disabled) {
+    background: var(--color-bg-hover);
+    border-color: var(--color-control-border-hover);
+    color: var(--color-text-primary);
+  }
+
+  .optionChip[aria-pressed='true'] {
+    background: var(--color-accent-ghost);
+    border-color: var(--color-accent-border-strong);
+    color: var(--color-accent-text);
+    font-weight: 600;
+  }
+
+  .replyRow {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+  }
+
+  .replyInput {
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+
+  .actions {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+    justify-content: flex-end;
+  }
+
+  .takeoverActions {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+  }
+
+  .submitBtn {
+    align-items: center;
+    display: inline-flex;
+    gap: var(--space-inline);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .card,
+    .pulse {
+      animation: none;
+    }
+  }
+}

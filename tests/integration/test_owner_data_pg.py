@@ -144,13 +144,17 @@ async def _seed(pool: Any, *, workspace_root: Path, skills_root: Path) -> str:
         goal_revision=1,
         goal_round=1,
     )
-    memory = Memory(PostgresMemoryStore(pool=pool))
+    memory_store = PostgresMemoryStore(pool=pool)
+    memory = Memory(memory_store)
     await memory.remember(
         owner_id=OWNER,
         kind="preference",
         body=_MEMORY_BODY,
         provenance=MemoryProvenance(origin_kind="management", origin_id=run_id),
         idempotency_key=f"seed:{run_id}",
+    )
+    assert await memory_store.acquire_consolidation_lease(
+        owner_id=OWNER, holder="seed-lease", lease_seconds=60.0
     )
     await store.write_privacy_settings(owner_id=OWNER, contribute=True)
     async with pool.acquire() as conn:

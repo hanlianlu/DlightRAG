@@ -314,6 +314,7 @@ make ci-e2e      # plus E2E smoke
 | [Web Theme Design](docs/web-theme-design.md) | Web appearance and interaction decisions |
 | [Skills Routing Eval](docs/skills-routing-eval.md) | The built-in Skills' routing suite and its CI half |
 | [Memory Pass Eval](docs/memory-pass-eval.md) | What the Session Memory Pass would remember, graded across models and prompts |
+| [Tool Choice Eval](docs/tool-choice-eval.md) | Whether tools loaded when wanted are picked as well as declared ones, and what each takes |
 
 Domain-grouped [decision records](docs/adr/README.md) explain why DlightRAG is
 shaped this way; they are not required reading for operating it.

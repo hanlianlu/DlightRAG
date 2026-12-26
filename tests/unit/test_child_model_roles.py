@@ -26,17 +26,24 @@ from dlightrag.application.policies.service import (
 from dlightrag.engine.agent.run.agent_browser.run import (
     RunBrowsing,
 )
-from dlightrag.engine.agent.run.children.runner import run_child_session
+from dlightrag.engine.agent.run.children.runner import (
+    bound_child_dispatch_preparer,
+    run_child_session,
+)
 from dlightrag.engine.agent.run.children.subagents import (
     ChildRequest,
     SpawnAgentInput,
     SubagentHost,
 )
+from dlightrag.engine.agent.run.contract import Accepted
 from dlightrag.engine.agent.run.effects import FetchedResourceBuffer
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
+from dlightrag.engine.agent.run.tool_loading import load_tools_declaration
 from dlightrag.engine.agent.session.fold import PriorTurns
 from dlightrag.engine.agent.session.ids import OperationId, SessionId
 from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
+from dlightrag.engine.agent.session.plan import AgentRunPlan
+from dlightrag.engine.ai.bindings import ConnectionRevokedError
 from dlightrag.engine.ai.capacity import (
     ModelCapabilityError,
     ModelProfile,
@@ -204,6 +211,7 @@ async def _prepared_executor(
     effort_ceiling: AnswerEffort = "max",
     bindings: StaticBindings | None = None,
     reasoning: ReasoningProfile | None = _EVERY_LEVEL,
+    accepted: Accepted = ACCEPTED,
 ):
     bindings = bindings or _bindings()
     pins = _pins(bindings, reasoning)
@@ -250,7 +258,7 @@ async def _prepared_executor(
         agent_effort=agent_effort,
         effort_ceiling=effort_ceiling,
         browsing=browsing,
-        accepted=ACCEPTED,
+        accepted=accepted,
     )
     assert run.orchestrator is not None
     return executor, run.orchestrator, provider, pins
@@ -460,3 +468,53 @@ async def test_a_child_checks_the_connection_of_its_own_role_before_each_effect(
     # The check the Child's effects make is for the Child's role, not the Run's answering one.
     cast(Any, run.await_args).kwargs["validate_pins"]()
     assert checked == ["vlm"]
+
+
+async def test_a_child_on_a_revoked_role_fails_alone_where_its_run_loads_tools(monkeypatch):
+    """Composing a Child asks no key: the parent's call that spawns it goes on, and the Child
+    fails at its own."""
+    bindings = _bindings()
+    loader = AgentRunPlan.from_tools(
+        (load_tools_declaration(),), model_role="query", context_policy_revision="x"
+    )
+    executor, orchestrator, provider, _ = await _prepared_executor(
+        monkeypatch, bindings=bindings, accepted=replace(ACCEPTED, plan=loader)
+    )
+    bindings.fail_with = ConnectionRevokedError("revoked")
+    bindings.fail_roles = frozenset({"extract"})
+    parent, child = SessionId.new(), SessionId.new()
+    context = _context_snapshot(parent)
+    request = ChildRequest(
+        objective="Read it", model_role="extract", tools=("search_knowledge_base",)
+    )
+    row: dict[str, Any] = {
+        "operation_key": "first",
+        "operation_id": OperationId.deterministic(idempotency_key="first").value,
+    }
+
+    async def persist(**kw):
+        row.update(plan=kw["plan"], model_role=kw["model_role"])
+
+    try:
+        # What ``spawn_agent`` makes of the request inside the parent's own call.
+        bound_child_dispatch_preparer(orchestrator)(child, request, context)
+        outcome = await run_child_session(
+            telemetry=NOOP_TELEMETRY,
+            orchestrator=orchestrator,
+            repository=MemoryAgentSessionRepository[EffectHostUpdate](),
+            session=cast(Any, _FakeSession(run_id=parent.value)),
+            fetched_buffer=FetchedResourceBuffer(),
+            child_id=child,
+            request=request,
+            parent_call_id="call",
+            parent_session_id=parent,
+            context_snapshot=context,
+            persist_child_runtime=persist,
+            claim_child=AsyncMock(return_value=1),
+            load_child=AsyncMock(side_effect=lambda **_: dict(row)),
+        )
+    finally:
+        await executor._models.aclose()
+
+    assert outcome.status == "failed"
+    provider.complete_tool_turn.assert_not_awaited()

@@ -769,7 +769,15 @@ forked_from_conversation_id::text AS forked_from_conversation_id,
       AND fire.conversation_id = web_conversations.conversation_id
     ORDER BY fire.slot DESC
     LIMIT 1
-) AS schedule
+) AS schedule,
+(
+    -- The Session's current Goal as [phase, objective], via the PK (owner_id, session_id)
+    -- lookup so the sidebar displays active/paused/blocked/complete Goals without N+1 queries.
+    SELECT ARRAY[goal.phase, goal.objective]
+    FROM dlightrag_answer_goals AS goal
+    WHERE goal.owner_id = web_conversations.principal_id
+      AND goal.session_id = web_conversations.agent_session_id
+) AS _goal_summary
 """
 
 _CREATE_CONVERSATION = f"""
@@ -907,7 +915,13 @@ SELECT
     created_at,
     updated_at,
     -- Whether its newest turn's Run was accepted as independent: every later turn is too.
-    {independence_sql("web_conversations.principal_id", "web_conversations.conversation_id")} AS independent
+    {independence_sql("web_conversations.principal_id", "web_conversations.conversation_id")} AS independent,
+    (
+        SELECT ARRAY[goal.phase, goal.objective]
+        FROM dlightrag_answer_goals AS goal
+        WHERE goal.owner_id = web_conversations.principal_id
+          AND goal.session_id = web_conversations.agent_session_id
+    ) AS _goal_summary
 FROM web_conversations
 WHERE principal_id = $1
   AND conversation_id = $2::text::uuid
@@ -1266,11 +1280,30 @@ _SUBMISSION_KEY_INDEXES = frozenset(
 )
 
 
+def _unpack_goal_summary(value: Any) -> tuple[str | None, str | None]:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        phase = str(value[0]) if value[0] is not None else None
+        objective = str(value[1]) if value[1] is not None else None
+        return phase, objective
+    return None, None
+
+
 def _row_dict(row: Any) -> dict[str, Any]:
-    return dict(row)
+    data = dict(row)
+    if "_goal_summary" in data:
+        phase, objective = _unpack_goal_summary(data.pop("_goal_summary"))
+        data["goal_phase"] = phase
+        data["goal_objective"] = objective
+    else:
+        data.setdefault("goal_phase", None)
+        data.setdefault("goal_objective", None)
+    return data
 
 
 def _conversation_head(row: Any) -> ConversationHead:
+    goal_phase, goal_objective = _unpack_goal_summary(
+        row["_goal_summary"] if "_goal_summary" in row else None
+    )
     return ConversationHead(
         principal_id=str(row["principal_id"]),
         conversation_id=str(row["conversation_id"]),
@@ -1281,6 +1314,8 @@ def _conversation_head(row: Any) -> ConversationHead:
         agent_session_id=str(row["agent_session_id"]),
         agent_lane_id=str(row["agent_lane_id"]),
         independent=bool(row["independent"]),
+        goal_phase=goal_phase,
+        goal_objective=goal_objective,
     )
 
 

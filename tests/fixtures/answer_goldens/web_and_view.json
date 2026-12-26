@@ -50,20 +50,245 @@
             "tool_choice": "auto",
             "tools": [
               {
-                "description": "Search the knowledge-base workspaces selected for this conversation. Each passage it returns names the document it came from.",
+                "description": "Search the knowledge-base workspaces selected for this conversation. Each passage it returns names the document it came from. Use read_corpus_passage to expand surrounding pages or tables around a returned passage.",
                 "name": "search_knowledge_base",
                 "parameters": {
+                  "$defs": {
+                    "MetadataFilter": {
+                      "additionalProperties": false,
+                      "description": "Structured filter for document metadata queries.",
+                      "properties": {
+                        "author": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "creation_date_from": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "creation_date_to": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "custom": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": true,
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "file_extension": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "filename": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "title": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
                   "additionalProperties": false,
                   "properties": {
+                    "filters": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/MetadataFilter"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Optional structured document metadata filter (filename, file_extension, title, author, creation_date_from, creation_date_to, custom)."
+                    },
+                    "hl_keywords": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Optional high-level conceptual or thematic keywords for knowledge-graph relationship retrieval."
+                    },
+                    "ll_keywords": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Optional low-level specific entities, identifiers, tickers, or terms for knowledge-graph entity retrieval."
+                    },
                     "query": {
                       "description": "One concrete unresolved question or fact to search for, in natural language. Search one angle per call rather than combining several.",
                       "minLength": 1,
                       "type": "string"
+                    },
+                    "workspaces": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Optional subset of the conversation's authorized workspaces to search. Omit to search all selected workspaces."
                     }
                   },
                   "required": [
                     "query"
                   ],
+                  "type": "object"
+                }
+              },
+              {
+                "description": "Read adjacent chunks surrounding a passage returned by search_knowledge_base (expanding chunk_order_index +/- window) to inspect full tables, surrounding pages, or continued context from the same document.",
+                "name": "read_corpus_passage",
+                "parameters": {
+                  "additionalProperties": false,
+                  "description": "Identify one corpus chunk to expand into its surrounding document window.",
+                  "properties": {
+                    "chunk_id": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Chunk identifier to expand around."
+                    },
+                    "chunk_order_index": {
+                      "anyOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "0-based chunk position inside full_doc_id."
+                    },
+                    "citation": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Citation marker of a previously returned corpus passage (e.g. '1-2' or '[1-2]') to expand its surrounding chunks automatically."
+                    },
+                    "full_doc_id": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Document identifier when addressing by chunk_order_index."
+                    },
+                    "window": {
+                      "default": 2,
+                      "description": "Number of adjacent chunks before and after the target chunk to return (default 2, max 10).",
+                      "maximum": 10,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "workspace": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Authorized workspace name containing the document."
+                    }
+                  },
                   "type": "object"
                 }
               },
@@ -1353,20 +1578,245 @@
             "tool_choice": "auto",
             "tools": [
               {
-                "description": "Search the knowledge-base workspaces selected for this conversation. Each passage it returns names the document it came from.",
+                "description": "Search the knowledge-base workspaces selected for this conversation. Each passage it returns names the document it came from. Use read_corpus_passage to expand surrounding pages or tables around a returned passage.",
                 "name": "search_knowledge_base",
                 "parameters": {
+                  "$defs": {
+                    "MetadataFilter": {
+                      "additionalProperties": false,
+                      "description": "Structured filter for document metadata queries.",
+                      "properties": {
+                        "author": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "creation_date_from": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "creation_date_to": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "custom": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": true,
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "file_extension": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "filename": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        },
+                        "title": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
                   "additionalProperties": false,
                   "properties": {
+                    "filters": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/MetadataFilter"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Optional structured document metadata filter (filename, file_extension, title, author, creation_date_from, creation_date_to, custom)."
+                    },
+                    "hl_keywords": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Optional high-level conceptual or thematic keywords for knowledge-graph relationship retrieval."
+                    },
+                    "ll_keywords": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Optional low-level specific entities, identifiers, tickers, or terms for knowledge-graph entity retrieval."
+                    },
                     "query": {
                       "description": "One concrete unresolved question or fact to search for, in natural language. Search one angle per call rather than combining several.",
                       "minLength": 1,
                       "type": "string"
+                    },
+                    "workspaces": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Optional subset of the conversation's authorized workspaces to search. Omit to search all selected workspaces."
                     }
                   },
                   "required": [
                     "query"
                   ],
+                  "type": "object"
+                }
+              },
+              {
+                "description": "Read adjacent chunks surrounding a passage returned by search_knowledge_base (expanding chunk_order_index +/- window) to inspect full tables, surrounding pages, or continued context from the same document.",
+                "name": "read_corpus_passage",
+                "parameters": {
+                  "additionalProperties": false,
+                  "description": "Identify one corpus chunk to expand into its surrounding document window.",
+                  "properties": {
+                    "chunk_id": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Chunk identifier to expand around."
+                    },
+                    "chunk_order_index": {
+                      "anyOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "0-based chunk position inside full_doc_id."
+                    },
+                    "citation": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Citation marker of a previously returned corpus passage (e.g. '1-2' or '[1-2]') to expand its surrounding chunks automatically."
+                    },
+                    "full_doc_id": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Document identifier when addressing by chunk_order_index."
+                    },
+                    "window": {
+                      "default": 2,
+                      "description": "Number of adjacent chunks before and after the target chunk to return (default 2, max 10).",
+                      "maximum": 10,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "workspace": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Authorized workspace name containing the document."
+                    }
+                  },
                   "type": "object"
                 }
               },
@@ -2786,7 +3236,7 @@
                 ]
               },
               "outcome": "succeeded",
-              "session_commit_sequence": 7,
+              "session_commit_sequence": 6,
               "source_index": 0,
               "tool_name": "search_web"
             }
@@ -2814,7 +3264,7 @@
               "call_id": "call-2",
               "entry_sequence": 4,
               "outcome": "succeeded",
-              "session_commit_sequence": 8,
+              "session_commit_sequence": 7,
               "source_index": 1,
               "tool_name": "view"
             }

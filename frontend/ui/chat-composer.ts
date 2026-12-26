@@ -44,6 +44,7 @@ import {
   type AttachmentPolicy,
 } from '../lib/attachment-policy.ts';
 import {detectDropItems, type RelativeFile} from './folder-upload.ts';
+import {requestToast} from './toast-request.ts';
 import {
   clearAllConversationDrafts,
   readConversationDraft,
@@ -52,6 +53,8 @@ import {
 
 /** How long typing settles before the draft is written; a page going away writes at once. */
 const DRAFT_WRITE_MILLISECONDS = 400;
+/** Time window for a second Escape key press to confirm stopping an active Run. */
+const ESCAPE_STOP_WINDOW_MS = 1500;
 
 /** One glyph per level: the lucide dial with its needle at that level's stop.
 
@@ -115,6 +118,7 @@ export class DlChatComposer extends LightElement {
     skillNotice: {state: true},
     skillMenuOpen: {state: true},
     skillActive: {state: true},
+    escapeConfirm: {state: true},
   };
 
   declare handles: AppHandles;
@@ -137,10 +141,12 @@ export class DlChatComposer extends LightElement {
   declare skillNotice: boolean;
   declare skillMenuOpen: boolean;
   declare skillActive: number;
+  declare escapeConfirm: boolean;
 
   #dragCounter = 0;
   #allowNextLineBreak = false;
   #draftWrite: ReturnType<typeof setTimeout> | null = null;
+  #escapeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   #draftRestored = false;
   #activeDraftConversationId: string | null = null;
   #requestEffort: AgentEffort | null = null;
@@ -166,6 +172,7 @@ export class DlChatComposer extends LightElement {
     this.skillNotice = false;
     this.skillMenuOpen = false;
     this.skillActive = -1;
+    this.escapeConfirm = false;
     // Attachment store reads: list(), size, imageCount.
     new StoreController(this, () => [this.handles.attachments]);
   }
@@ -182,6 +189,9 @@ export class DlChatComposer extends LightElement {
         this.skillActive = -1;
         void this.updateComplete.then(() => this.#resize());
       }
+    }
+    if ((changed.has('running') || changed.has('stopping')) && (!this.running || this.stopping)) {
+      this.#clearEscapeConfirm();
     }
     if (this.#effortInitialized || offeredLevels(this.agentEffortOffer).length === 0) return;
     this.#effortInitialized = true;
@@ -217,6 +227,7 @@ export class DlChatComposer extends LightElement {
       clearTimeout(this.#draftWrite);
       this.#draftWrite = null;
     }
+    this.#clearEscapeConfirm();
   }
 
   focusInput(): void {
@@ -304,6 +315,8 @@ export class DlChatComposer extends LightElement {
     const attachmentsAvailable = this.attachmentPolicy
       ? attachmentsEnabled(this.attachmentPolicy)
       : false;
+    const attachmentsBlockedByLive = this.live;
+    const canAttach = attachmentsAvailable && !attachmentsBlockedByLive;
     // The box keeps focus while the slash menu is open, so it points at the menu and at the row the
     // arrows are on. A textarea may not take role=combobox or aria-expanded (ARIA in HTML), so it
     // states the list it completes from and where the highlight is; one status says how many skills
@@ -364,9 +377,13 @@ export class DlChatComposer extends LightElement {
           <form id="query-form" class="composer-form ${this.multiline ? 'multiline' : ''}"
                 @submit=${this.#submitForm}>
             <button type="button" class="composer-plus" id="composer-plus" aria-label=${msg('Attach files', {id: 'chatComposer.attachFiles'})}
-                    ?disabled=${!attachmentsAvailable}
-                    aria-disabled=${attachmentsAvailable ? 'false' : 'true'}
-                    title=${attachmentsAvailable ? nothing : msg('Attachments are currently unavailable.', {id: 'chatComposer.attachmentsUnavailable'})}
+                    ?disabled=${!canAttach}
+                    aria-disabled=${canAttach ? 'false' : 'true'}
+                    title=${!attachmentsAvailable
+                      ? msg('Attachments are currently unavailable.', {id: 'chatComposer.attachmentsUnavailable'})
+                      : attachmentsBlockedByLive
+                        ? msg('Wait for the current answer to finish before attaching files.', {id: 'chatComposer.attachmentsUnavailableLive'})
+                        : nothing}
                     @click=${this.#openAttachmentPicker}>
               ${icon('attach', {size: 'lg', className: 'composer-plus-icon'})}
             </button>
@@ -381,10 +398,22 @@ export class DlChatComposer extends LightElement {
                         @input=${this.#inputChanged}
                         @keydown=${this.#inputKeydown}
                         @beforeinput=${this.#beforeInput}
-                        @keyup=${this.#inputKeyup}></textarea>
+                        @keyup=${this.#inputKeyup}
+                        @blur=${this.#clearEscapeConfirm}></textarea>
             </div>
             ${this.#deliveryControl(delivery)}
             ${this.#effortControl()}
+            ${this.running && hasText ? html`
+              <button type="button"
+                      class="composer-stop-inline"
+                      data-composer-stop
+                      aria-label=${msg('Stop', {id: 'chatComposer.stop'})}
+                      title=${msg('Stop', {id: 'chatComposer.stop'})}
+                      ?disabled=${this.stopping}
+                      @click=${this.#stopClicked}>
+                ${icon('stop', {size: 'sm'})}
+              </button>
+            ` : nothing}
             <button type="submit"
                     class="composer-send ${stop ? 'is-stop' : ''}"
                     aria-label=${this.submissionPending
@@ -397,12 +426,16 @@ export class DlChatComposer extends LightElement {
                           ? msg('Stop', {id: 'chatComposer.stop'})
                           : msg('Send', {id: 'chatComposer.send'})}
                     ?disabled=${this.submissionPending
-                      || (!hasText && !this.live && !this.running) || this.stopping}
+                      || (!hasText && !this.running) || this.stopping}
                     @click=${this.#sendClicked}>
               ${icon('send', {size: 'md', className: 'composer-send-icon composer-send-icon--send'})}
               ${icon('stop', {size: 'sm', className: 'composer-send-icon composer-send-icon--stop'})}
             </button>
           </form>
+          ${this.escapeConfirm && this.running && !this.stopping ? html`
+            <div class="composer-escape-hint" role="status" aria-live="polite" data-escape-stop-hint>
+              ${msg('Press Esc again to stop', {id: 'chatComposer.escapeConfirm'})}
+            </div>` : nothing}
           ${this.#commandHint()}
           ${this.skillNotice ? html`
             <div class="skill-notice" role="alert">
@@ -447,6 +480,7 @@ export class DlChatComposer extends LightElement {
   #inputChanged(event: Event): void {
     this.draft = (event.currentTarget as HTMLTextAreaElement).value;
     this.#scheduleDraftWrite();
+    this.#clearEscapeConfirm();
     this.skillNotice = false;
     const skillMenuOpen = skillDirectiveState(this.draft) !== null;
     const menuOpening = skillMenuOpen && !this.skillMenuOpen;
@@ -484,13 +518,28 @@ export class DlChatComposer extends LightElement {
     const menuItems = this.#menuItems();
     const menuOpen = this.skillMenuOpen && menuItems.length > 0;
     if (event.key === 'Escape') {
-      // The innermost open thing takes the key: the menu first, then the Run. A key taken here is spent, so the
-      // panels around the box do not close on it too.
-      if (menuOpen || this.running) event.preventDefault();
-      if (!menuOpen && this.running) this.#cancelIntent();
-      this.skillMenuOpen = false;
+      // The innermost open thing takes the key: the menu first, then a two-step confirmation before
+      // stopping an active Run so a single reflex Escape never cancels a long-running task.
+      if (menuOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.skillMenuOpen = false;
+        this.#clearEscapeConfirm();
+        return;
+      }
+      if (this.running && !this.stopping) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (this.escapeConfirm) {
+          this.#clearEscapeConfirm();
+          this.#cancelIntent();
+        } else {
+          this.#armEscapeConfirm();
+        }
+      }
       return;
     }
+    this.#clearEscapeConfirm();
     const highlighted = this.skillActive >= 0 ? menuItems[this.skillActive] : undefined;
     if (event.key === 'Tab' && menuOpen) {
       event.preventDefault();
@@ -686,31 +735,73 @@ export class DlChatComposer extends LightElement {
     return this.skills.filter((skill) => skill.name.startsWith(state.prefix));
   }
 
+  #armEscapeConfirm(): void {
+    this.escapeConfirm = true;
+    if (this.#escapeConfirmTimer !== null) clearTimeout(this.#escapeConfirmTimer);
+    this.#escapeConfirmTimer = setTimeout(() => {
+      this.#escapeConfirmTimer = null;
+      this.escapeConfirm = false;
+    }, ESCAPE_STOP_WINDOW_MS);
+  }
+
+  #clearEscapeConfirm = (): void => {
+    if (this.#escapeConfirmTimer !== null) {
+      clearTimeout(this.#escapeConfirmTimer);
+      this.#escapeConfirmTimer = null;
+    }
+    if (this.escapeConfirm) this.escapeConfirm = false;
+  };
+
+  #stopClicked = (): void => {
+    this.#clearEscapeConfirm();
+    this.#cancelIntent();
+  };
+
   #cancelIntent(): void {
     raise(this, 'dl-composer-cancel');
   }
 
   #openAttachmentPicker = (): void => {
+    if (this.live) {
+      this.#notifyAttachmentsBlockedWhileLive();
+      return;
+    }
     this.querySelector<HTMLInputElement>('input[type="file"]')?.click();
   };
 
+  #notifyAttachmentsBlockedWhileLive(): void {
+    requestToast(this, {
+      tone: 'error',
+      message: msg('Wait for the current answer to finish before attaching files.', {
+        id: 'chatComposer.attachmentsUnavailableLive',
+      }),
+    });
+  }
+
   #attachmentInputChanged = (event: Event): void => {
     const input = event.currentTarget as HTMLInputElement;
+    if (this.live) {
+      if ((input.files?.length ?? 0) > 0) this.#notifyAttachmentsBlockedWhileLive();
+      input.value = '';
+      return;
+    }
     for (const file of Array.from(input.files ?? [])) this.#addAttachment(file);
     input.value = '';
   };
 
-  #addAttachment(file: File): void {
+  #addAttachment(file: File): boolean {
+    if (this.live) return false;
     const policy = this.attachmentPolicy;
-    if (!policy) return;
+    if (!policy) return false;
     const kind = classifyAttachmentFile(file, policy.extensions);
-    if (kind === 'unsupported') return;
+    if (kind === 'unsupported') return false;
     if (!acceptsAttachmentUpload(
       file,
       {total: this.handles.attachments.size, images: this.handles.attachments.imageCount},
       policy,
-    )) return;
+    )) return false;
     this.handles.attachments.add(file, kind);
+    return true;
   }
 
   /** The reader's one switch while a Run is live and they are writing: hold the words for the next
@@ -825,19 +916,22 @@ export class DlChatComposer extends LightElement {
     this.skillActive = -1;
   };
 
-  /** Whether a global drop/paste event belongs to a modal dialog, an inert composer, or the
-   *  Workspace Files panel rather than this composer. */
+  /** Whether a global drop/paste event belongs to a modal dialog, an inert composer, the
+   *  Workspace Files panel, or the Live Browser dock rather than this composer. */
   #ignoresGlobalEvent(event: Event): boolean {
     if (this.inert || this.closest('[inert]') !== null) return true;
     if (document.querySelector('dialog[open]') !== null) return true;
     const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
     for (const node of path) {
-      if (node instanceof Element && node.tagName.toLowerCase() === 'dl-inspector-files') {
-        return true;
+      if (node instanceof Element) {
+        const tag = node.tagName.toLowerCase();
+        if (tag === 'dl-inspector-files' || tag === 'dl-inspector-live') {
+          return true;
+        }
       }
     }
     const target = event.target instanceof Element ? event.target : null;
-    return target !== null && target.closest('dl-inspector-files') !== null;
+    return target !== null && target.closest('dl-inspector-files, dl-inspector-live') !== null;
   }
 
   #dragEnter = (event: DragEvent): void => {
@@ -884,7 +978,15 @@ export class DlChatComposer extends LightElement {
     this.dragActive = false;
     const items = event.dataTransfer?.items;
     if (!items || items.length === 0) return;
-    void detectDropItems(items, (image) => this.#addAttachment(image)).then((result) => {
+    let blockedImage = false;
+    void detectDropItems(items, (image) => {
+      if (this.live) {
+        blockedImage = true;
+        return;
+      }
+      this.#addAttachment(image);
+    }).then((result) => {
+      if (blockedImage) this.#notifyAttachmentsBlockedWhileLive();
       if (result.files.length === 0) return;
       raise(this, 'dl-composer-workspace-drop', result);
     });
@@ -894,11 +996,17 @@ export class DlChatComposer extends LightElement {
     if (this.#ignoresGlobalEvent(event)) return;
     const items = event.clipboardData?.items;
     if (!items) return;
+    let blockedImage = false;
     for (const item of Array.from(items)) {
       if (!item.type.startsWith('image/')) continue;
+      if (this.live) {
+        blockedImage = true;
+        continue;
+      }
       const file = item.getAsFile();
       if (file) this.#addAttachment(file);
     }
+    if (blockedImage) this.#notifyAttachmentsBlockedWhileLive();
   };
 }
 

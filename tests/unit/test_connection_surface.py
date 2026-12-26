@@ -20,8 +20,9 @@ from dlightrag.engine.agent.run.bindings import (
     RunConnectionBinding,
     RunToolClaim,
 )
-from dlightrag.engine.agent.tools.contracts import ToolResult, declaration_tokens
+from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.ai.messages import ToolDefinition
+from dlightrag.engine.ai.tokens import declaration_tokens
 from dlightrag.engine.credential_cipher import CredentialCipher
 from tests.support.tool_helpers import tool_runtime
 

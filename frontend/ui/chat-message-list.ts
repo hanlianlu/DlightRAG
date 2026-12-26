@@ -35,12 +35,15 @@ import {
 } from '../lib/tool-events.ts';
 import {toolVerbText} from '../lib/tool-display.ts';
 import {answerPhaseLabel} from '../lib/turn-projection.ts';
-import {TURN_PLACEHOLDER_MIN_PX, visibleTurnWindow} from '../lib/turn-window.ts';
 import {
-  parseStreamingMarkdown,
-  type StreamingBlock,
-  type StreamingInline,
-} from '../lib/streaming-markdown.ts';
+  EMPTY_TURN_WINDOW,
+  isTurnMounted,
+  sameTurnWindow,
+  TURN_PLACEHOLDER_MIN_PX,
+  type TurnWindow,
+  visibleTurnWindow,
+} from '../lib/turn-window.ts';
+import {StreamingMarkdownParser} from '../lib/streaming-markdown.ts';
 import {safeImageSrc, safeSameOriginHref} from '../lib/urls.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import chatStyles from '../styles/chat.module.css';
@@ -48,10 +51,28 @@ import './answer-feedback.ts';
 import './answer-presentation.ts';
 import './memory-notice.ts';
 import {loadOlderControl} from './load-older.ts';
+import {renderMarkdownBlocks} from './markdown-blocks.ts';
 import {requestToast} from './toast-request.ts';
 import {tokenCountLabel} from './token-count.ts';
 
 const NO_OLDER_PAGES: KeysetPagerStatus = {state: 'idle', starting: false, hasOlder: false, outcome: null};
+const MAX_PREPEND_ANCHOR_PASSES = 4;
+
+interface PrependAnchor {
+  readonly turnId: string;
+  readonly offset: number;
+  anchoring: boolean;
+  passes: number;
+}
+
+export interface ChatChildFork {
+  readonly conversationId: string;
+  readonly title: string | null;
+}
+
+export interface ChatOpenConversationDetail {
+  readonly conversationId: string;
+}
 
 export type ChatView =
   | {kind: 'new'}
@@ -61,6 +82,10 @@ export type ChatView =
       conversationId: string;
       history: readonly ConversationTurn[];
       lineage: string | null;
+      /** Parent conversation id when this conversation was forked, enabling direct navigation. */
+      lineageConversationId?: string | null;
+      /** Child conversations forked from the conversation currently on show. */
+      childForks?: readonly ChatChildFork[];
       /** The conversation began independent of the owner's others: the top bar says so. */
       independent?: boolean;
       /** A snapshot of the history's next-page state, taken with this view. */
@@ -244,10 +269,11 @@ export class DlChatMessageList extends LightElement {
   #elapsedTick = 0;
   #now = performance.now();
   #pendingTurnAnchor: string | null = null;
-  #pendingPrependAnchor: {turnId: string; offset: number} | null = null;
+  #pendingPrependAnchor: PrependAnchor | null = null;
   #restoreOlderFocus = false;
-  #range = {start: 0, end: -1};
+  #range: TurnWindow = EMPTY_TURN_WINDOW;
   readonly #heights = new Map<string, number>();
+  readonly #streamParsers = new Map<string, StreamingMarkdownParser>();
   #scrollArea: HTMLElement | null = null;
   #copiedTurnId: string | null = null;
   #copyResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -311,11 +337,13 @@ export class DlChatMessageList extends LightElement {
       this.#pendingPrependAnchor = null;
       this.#restoreOlderFocus = false;
       this.#heights.clear();
-      this.#range = {start: 0, end: Number.MAX_SAFE_INTEGER};
+      this.#streamParsers.clear();
+      this.#range = EMPTY_TURN_WINDOW;
     }
     const area = this.querySelector<HTMLElement>('#chat-area');
-    this.#stickAfterUpdate = changed.has('scrollRequest') || !area
-      || area.scrollHeight - area.scrollTop - area.clientHeight <= STICK_TO_BOTTOM_PX;
+    this.#stickAfterUpdate = this.#pendingPrependAnchor === null
+      && (changed.has('scrollRequest') || !area
+        || area.scrollHeight - area.scrollTop - area.clientHeight <= STICK_TO_BOTTOM_PX);
     if (changed.has('turns')) {
       const previous = (changed.get('turns') as readonly ChatTurnView[] | undefined) ?? [];
       this.#pendingTurnAnchor = newlyCompletedTurn(previous, this.turns)
@@ -359,7 +387,7 @@ export class DlChatMessageList extends LightElement {
       viewportHeight: area?.clientHeight ?? 800,
       alwaysOn: this.#liveIndices(),
     });
-    if (next.start === this.#range.start && next.end === this.#range.end) return false;
+    if (sameTurnWindow(next, this.#range)) return false;
     this.#range = next;
     return true;
   }
@@ -374,7 +402,7 @@ export class DlChatMessageList extends LightElement {
   }
 
   #mounted(index: number): boolean {
-    return index >= this.#range.start && index <= this.#range.end;
+    return isTurnMounted(this.#range, index);
   }
 
   protected override updated(changed: PropertyValues<this>): void {
@@ -402,6 +430,12 @@ export class DlChatMessageList extends LightElement {
       for (const id of this.#processFollow.keys()) {
         if (!currentTurnIds.has(id)) this.#processFollow.delete(id);
       }
+      for (const id of this.#streamParsers.keys()) {
+        const turn = this.turns.find((candidate) => candidate.id === id);
+        if (!turn || (turn.state === 'succeeded' && turn.presentation !== null) || turn.state === 'failed') {
+          this.#streamParsers.delete(id);
+        }
+      }
     }
     this.#measureSlots();
     this.#followProcessTraces();
@@ -413,28 +447,13 @@ export class DlChatMessageList extends LightElement {
       && this.view.kind === 'ready'
       && previousView.olderMessages?.state === 'loading'
       && this.view.olderMessages?.state !== 'loading';
-    if (this.#pendingPrependAnchor && olderFlightSettled) {
-      if (this.#scrollFrame) cancelAnimationFrame(this.#scrollFrame);
-      const pending = this.#pendingPrependAnchor;
-      this.#pendingPrependAnchor = null;
-      this.#scrollFrame = requestAnimationFrame(() => {
+    if (this.#pendingPrependAnchor && (olderFlightSettled || this.#pendingPrependAnchor.anchoring)) {
+      if (this.#scrollFrame) {
+        cancelAnimationFrame(this.#scrollFrame);
         this.#scrollFrame = 0;
-        const area = this.querySelector<HTMLElement>('#chat-area');
-        const anchor = Array.from(
-          this.querySelectorAll<HTMLElement>('[data-turn-id]'),
-        ).find((element) => element.dataset.turnId === pending.turnId);
-        if (area && anchor) {
-          const nextOffset = anchor.getBoundingClientRect().top
-            - area.getBoundingClientRect().top;
-          area.scrollTop += nextOffset - pending.offset;
-        }
-        if (this.#restoreOlderFocus) {
-          this.#restoreOlderFocus = false;
-          const button = this.querySelector<HTMLButtonElement>('[data-load-older="messages"]');
-          if (button) button.focus({preventScroll: true});
-          else this.querySelector<HTMLElement>('#chat-messages')?.focus({preventScroll: true});
-        }
-      });
+      }
+      this.#pendingPrependAnchor.anchoring = true;
+      this.#alignPrependAnchor(this.#pendingPrependAnchor);
       return;
     }
     if (this.#pendingTurnAnchor && this.#scrollFrame) {
@@ -509,18 +528,82 @@ export class DlChatMessageList extends LightElement {
     `;
   }
 
+  #findPrependAnchor(turnId: string): HTMLElement | null {
+    return Array.from(this.querySelectorAll<HTMLElement>('[data-turn-slot][data-turn-id]'))
+      .find((element) => element.dataset.turnId === turnId)
+      ?? Array.from(this.querySelectorAll<HTMLElement>('[data-turn-id]'))
+        .find((element) => element.dataset.turnId === turnId)
+      ?? null;
+  }
+
+  #finishPrependAnchor(): void {
+    this.#pendingPrependAnchor = null;
+    if (this.#restoreOlderFocus) {
+      this.#restoreOlderFocus = false;
+      const button = this.querySelector<HTMLButtonElement>('[data-load-older="messages"]');
+      if (button) button.focus({preventScroll: true});
+      else this.querySelector<HTMLElement>('#chat-messages')?.focus({preventScroll: true});
+    }
+  }
+
+  /** Keep the prepend anchor pinned across multi-phase virtualization expansion: when jumping
+   *  `scrollTop` down to the anchor mounts previously-unmeasured placeholder turns above it,
+   *  absorb their measured height delta on the follow-up render pass before clearing the anchor. */
+  #alignPrependAnchor(pending: PrependAnchor): void {
+    const area = this.querySelector<HTMLElement>('#chat-area');
+    const anchor = this.#findPrependAnchor(pending.turnId);
+    if (!area || !anchor) {
+      this.#finishPrependAnchor();
+      return;
+    }
+    const nextOffset = anchor.getBoundingClientRect().top - area.getBoundingClientRect().top;
+    const delta = nextOffset - pending.offset;
+    if (Math.abs(delta) > 0.25) {
+      area.scrollTop += delta;
+    }
+    if (this.#recomputeWindow() && pending.passes < MAX_PREPEND_ANCHOR_PASSES) {
+      pending.passes += 1;
+      this.requestUpdate();
+      return;
+    }
+    this.#scrollFrame = requestAnimationFrame(() => {
+      this.#scrollFrame = 0;
+      if (this.#pendingPrependAnchor !== pending) return;
+      const currentArea = this.querySelector<HTMLElement>('#chat-area');
+      const currentAnchor = this.#findPrependAnchor(pending.turnId);
+      if (currentArea && currentAnchor) {
+        const settledOffset = currentAnchor.getBoundingClientRect().top
+          - currentArea.getBoundingClientRect().top;
+        const settledDelta = settledOffset - pending.offset;
+        if (Math.abs(settledDelta) > 0.25) {
+          currentArea.scrollTop += settledDelta;
+        }
+        if (this.#recomputeWindow() && pending.passes < MAX_PREPEND_ANCHOR_PASSES) {
+          pending.passes += 1;
+          this.requestUpdate();
+          return;
+        }
+      }
+      this.#finishPrependAnchor();
+    });
+  }
+
   #loadOlderMessages = (event: Event): void => {
     const button = event.currentTarget as HTMLButtonElement;
     const area = this.querySelector<HTMLElement>('#chat-area');
     if (area) {
       const areaTop = area.getBoundingClientRect().top;
       const anchor = Array.from(
-        this.querySelectorAll<HTMLElement>('[data-turn-id]'),
-      ).find((element) => element.getBoundingClientRect().bottom > areaTop);
+        this.querySelectorAll<HTMLElement>('[data-turn-slot][data-turn-id], [data-quiet-turn][data-turn-id]'),
+      ).find((element) => element.getBoundingClientRect().bottom > areaTop)
+        ?? Array.from(this.querySelectorAll<HTMLElement>('[data-turn-id]'))
+          .find((element) => element.getBoundingClientRect().bottom > areaTop);
       if (anchor?.dataset.turnId) {
         this.#pendingPrependAnchor = {
           turnId: anchor.dataset.turnId,
           offset: anchor.getBoundingClientRect().top - areaTop,
+          anchoring: false,
+          passes: 0,
         };
       }
     }
@@ -533,12 +616,52 @@ export class DlChatMessageList extends LightElement {
       && (this.view.kind === 'new' || this.view.kind === 'ready');
   }
 
+  #openConversation(conversationId: string): void {
+    raise(this, 'dl-chat-open-conversation', {conversationId});
+  }
+
   #lineage(): TemplateResult | typeof nothing {
-    if (this.view.kind !== 'ready' || !this.view.lineage) return nothing;
-    return html`<div class=${chatStyles.conversationLineage}>${msg(
-      str`Forked from ${this.view.lineage}`,
-      {id: 'chatMessageList.forkedFrom'},
-    )}</div>`;
+    if (this.view.kind !== 'ready') return nothing;
+    const hasParent = Boolean(this.view.lineage);
+    const childForks = this.view.childForks ?? [];
+    if (!hasParent && childForks.length === 0) return nothing;
+    const parentId = this.view.lineageConversationId ?? null;
+    const parentLabel = this.view.lineage
+      ? msg(str`Forked from ${this.view.lineage}`, {id: 'chatMessageList.forkedFrom'})
+      : '';
+    return html`
+      <div class=${chatStyles.conversationLineage}>
+        ${hasParent
+          ? (parentId
+            ? html`
+              <button
+                type="button"
+                class="dl-text-action ${chatStyles.lineageButton}"
+                data-fork-parent=${parentId}
+                @click=${() => this.#openConversation(parentId)}
+              >${parentLabel}</button>
+            `
+            : html`<span>${parentLabel}</span>`)
+          : nothing}
+        ${childForks.length > 0 ? html`
+          <div class=${chatStyles.childForks} data-child-forks>
+            <span class="dl-note">
+              ${childForks.length === 1
+                ? msg('1 fork:', {id: 'chatMessageList.oneChildFork'})
+                : msg(str`${childForks.length} forks:`, {id: 'chatMessageList.manyChildForks'})}
+            </span>
+            ${childForks.map((fork) => html`
+              <button
+                type="button"
+                class="dl-text-action ${chatStyles.childForkButton}"
+                data-child-fork=${fork.conversationId}
+                @click=${() => this.#openConversation(fork.conversationId)}
+              >${fork.title || msg('Untitled fork', {id: 'chatMessageList.untitledFork'})}</button>
+            `)}
+          </div>
+        ` : nothing}
+      </div>
+    `;
   }
 
   #viewState(): TemplateResult | typeof nothing {
@@ -803,64 +926,17 @@ export class DlChatMessageList extends LightElement {
     `;
   }
 
-  #renderStreamingInlines(inlines: readonly StreamingInline[]): (string | TemplateResult)[] {
-    return inlines.map((token) => {
-      switch (token.kind) {
-        case 'text':
-          return token.text;
-        case 'code':
-          return html`<code>${token.text}</code>`;
-        case 'strong':
-          return html`<strong>${this.#renderStreamingInlines(token.children)}</strong>`;
-        case 'em':
-          return html`<em>${this.#renderStreamingInlines(token.children)}</em>`;
-        case 'link':
-          return html`<a href=${token.href} target="_blank" rel="noopener noreferrer">${token.label}</a>`;
-        default:
-          return '';
-      }
-    });
-  }
-
-  #renderStreamingLines(lines: readonly (readonly StreamingInline[])[]): (string | TemplateResult)[] {
-    const out: (string | TemplateResult)[] = [];
-    for (let index = 0; index < lines.length; index += 1) {
-      if (index > 0) out.push(html`<br>`);
-      out.push(...this.#renderStreamingInlines(lines[index]));
+  #renderStreamTail(turnId: string, text: string): TemplateResult {
+    let parser = this.#streamParsers.get(turnId);
+    if (!parser) {
+      parser = new StreamingMarkdownParser();
+      this.#streamParsers.set(turnId, parser);
     }
-    return out;
-  }
-
-  #renderStreamingBlock(block: StreamingBlock): TemplateResult {
-    switch (block.kind) {
-      case 'heading': {
-        const content = this.#renderStreamingInlines(block.inlines);
-        if (block.level === 1) return html`<h1>${content}</h1>`;
-        if (block.level === 2) return html`<h2>${content}</h2>`;
-        if (block.level === 3) return html`<h3>${content}</h3>`;
-        return html`<h4>${content}</h4>`;
-      }
-      case 'code':
-        return html`<pre><code>${block.code}</code></pre>`;
-      case 'blockquote':
-        return html`<blockquote><p>${this.#renderStreamingLines(block.lines)}</p></blockquote>`;
-      case 'ul':
-        return html`<ul role="list">${block.items.map((item) => html`<li>${this.#renderStreamingInlines(item)}</li>`)}</ul>`;
-      case 'ol':
-        return html`<ol role="list">${block.items.map((item) => html`<li>${this.#renderStreamingInlines(item)}</li>`)}</ol>`;
-      case 'hr':
-        return html`<hr>`;
-      case 'paragraph':
-        return html`<p>${this.#renderStreamingLines(block.lines)}</p>`;
-    }
-  }
-
-  #renderStreamTail(text: string): TemplateResult {
-    const blocks = parseStreamingMarkdown(text);
+    const blocks = parser.parse(text);
     if (blocks.length === 0) {
       return html`<span class="stream-tail" aria-live="off">${text}</span>`;
     }
-    return html`<div class="stream-tail ${chatStyles.markdownContent}" aria-live="off">${blocks.map((block) => this.#renderStreamingBlock(block))}</div>`;
+    return html`<div class="stream-tail ${chatStyles.markdownContent}" aria-live="off">${renderMarkdownBlocks(blocks)}</div>`;
   }
 
   #answer(turn: ChatTurnView): TemplateResult | typeof nothing {
@@ -882,7 +958,7 @@ export class DlChatMessageList extends LightElement {
           ? html`<dl-answer-presentation .presentation=${turn.presentation}
                                          .runId=${turn.runId ?? null}></dl-answer-presentation>`
           : turn.streamText
-            ? this.#renderStreamTail(turn.streamText)
+            ? this.#renderStreamTail(turn.id, turn.streamText)
             : nothing}
         ${showsProcess ? this.#processGroup(turn, summary) : nothing}
         <div class=${chatStyles.stoppedNote}>${msg('Stopped', {id: 'chatMessageList.stopped'})}</div>
@@ -893,7 +969,7 @@ export class DlChatMessageList extends LightElement {
     // grows: the tail and the dots opt out, and the status under the answer says how the turn ended.
     // The Thinking folds opt out too, for the same reason.
     return html`
-      ${turn.streamText ? this.#renderStreamTail(turn.streamText) : nothing}
+      ${turn.streamText ? this.#renderStreamTail(turn.id, turn.streamText) : nothing}
       ${activity ? html`
         <span class="${chatStyles.streamingDot} ${chatStyles.progressPhase}" aria-live="off"
               data-phase=${activity}></span>
@@ -1332,6 +1408,7 @@ declare global {
     'dl-chat-reconnect': CustomEvent<ChatReconnectDetail>;
     'dl-chat-retry-turn': CustomEvent<ChatRetryTurnDetail>;
     'dl-chat-view-action': CustomEvent<ChatViewActionDetail>;
+    'dl-chat-open-conversation': CustomEvent<ChatOpenConversationDetail>;
   }
 }
 
@@ -1376,6 +1453,7 @@ export function storedTurnView(stored: ConversationTurn): ChatTurnView {
     sequence: stored.turnNumber,
     answerSequence: stored.answerSequence,
     feedback: stored.feedback,
+    humanWait: stored.humanWait ?? null,
     quiet: stored.quiet,
     createdAt: stored.createdAt,
   };

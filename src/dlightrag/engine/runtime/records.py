@@ -394,10 +394,11 @@ class Failed:
 
 @dataclass(frozen=True, slots=True)
 class Deferred:
-    """Execution yielded its local slot until a durable retry time."""
+    """Execution yielded its local slot until a durable retry time or human wake."""
 
     checkpoint: Mapping[str, Any]
     next_attempt_at: datetime.datetime
+    phase: RunPhase = "deferred"
 
 
 @dataclass(frozen=True, slots=True)

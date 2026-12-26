@@ -130,13 +130,107 @@ describe('following the address', () => {
     // A change to the list is not a change to the view: the Chat's input is not set again for it.
     productionHandles().conversations.upsertSummary({
       conversationId: 'z', title: 'Z', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-03T00:00:00Z',
-      forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+      forkedFromConversationId: null, forkedFromTitle: null, schedule: null, goalPhase: null, goalObjective: null,
     });
     expect(routes.view).to.equal(ready);
 
     await productionHandles().conversations.refreshActive();
     expect(routes.view, 'the view was published again').not.to.equal(ready);
     expect(routes.view).to.include({kind: 'ready', conversationId: 'a'});
+  });
+
+  it('updates childForks and lineage on sidebar list mutations without resetting DlChatFeature turns', async () => {
+    const bag = createAppHandles();
+    let parentTitle = 'Parent';
+    let forkTitle = 'Initial Fork';
+    let forkDeleted = false;
+    window.fetch = async (input, init) => {
+      const url = String(input);
+      if (url === '/web/api/conversations') {
+        return Response.json({
+          items: [
+            wire('parent', parentTitle),
+            {
+              ...wire('a', 'Active'),
+              forked_from_conversation_id: 'parent',
+              forked_from_title: parentTitle,
+            },
+            ...(forkDeleted ? [] : [{
+              ...wire('fork-1', forkTitle),
+              forked_from_conversation_id: 'a',
+              forked_from_title: 'Active',
+            }]),
+          ],
+          next_cursor: null,
+        });
+      }
+      if (url === '/web/api/conversations/a/history') {
+        return Response.json({
+          conversation: wire('a', 'Active'),
+          turns: [{
+            turn_id: 'turn-1', turn_number: 1, answer_run_id: 'run-1', submission_id: 'sub-1',
+            status: 'succeeded', cancel_requested: false, user_text: 'Hi', assistant_text: 'Hello',
+            user_attachments: [], steering_messages: [],
+            presentation: {
+              answer_text: 'Hello', parts: [], sources: [], link_cards: [], video_links: [],
+              evidence_images: [], artifacts: [], artifact_outcome: {status: 'complete', issues: []},
+              ended_early: null,
+            },
+            usage: {}, error_kind: null, error_message: null, quiet: false, created_at: '2026-01-01T00:00:00Z',
+          }],
+          commands: [],
+          messages: [],
+          independent: false,
+          next_cursor: null,
+        });
+      }
+      if (url === '/web/api/conversations/fork-1' && init?.method === 'PATCH') {
+        forkTitle = 'Renamed Fork';
+        return Response.json({
+          ...wire('fork-1', forkTitle),
+          forked_from_conversation_id: 'a',
+          forked_from_title: 'Active',
+        });
+      }
+      if (url === '/web/api/conversations/parent' && init?.method === 'PATCH') {
+        parentTitle = 'Renamed Parent';
+        return Response.json(wire('parent', parentTitle));
+      }
+      if (url === '/web/api/conversations/fork-1' && init?.method === 'DELETE') {
+        forkDeleted = true;
+        return new Response(null, {status: 204});
+      }
+      return Response.json({detail: 'not found'}, {status: 404});
+    };
+
+    const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+    feature.handles = bag;
+    document.body.appendChild(feature);
+    const routes = followConversationView(feature, {handles: bag});
+    routes.start();
+    await webRouter.navigate(conversationRoute('a'));
+    await waitFor(() => feature.view.kind === 'ready' && feature.turns.length === 1);
+    const initialTurnsRef = feature.turns;
+    const initialHistoryRef = feature.view.kind === 'ready' ? feature.view.history : null;
+    expect(feature.view.kind === 'ready' ? feature.view.childForks : []).to.deep.equal([
+      {conversationId: 'fork-1', title: 'Initial Fork'},
+    ]);
+
+    // Rename child fork -> childForks updates immediately while turns reference stays untouched (no turn reset).
+    expect(await bag.conversations.rename('fork-1', 'Renamed Fork')).to.equal('ok');
+    await waitFor(() => feature.view.kind === 'ready' && feature.view.childForks?.[0]?.title === 'Renamed Fork');
+    expect(feature.turns, 'metadata-only view update must not reset DlChatFeature turns').to.equal(initialTurnsRef);
+    expect(feature.view.kind === 'ready' ? feature.view.history : null).to.equal(initialHistoryRef);
+
+    // Rename parent conversation -> lineage updates immediately without resetting turns.
+    expect(await bag.conversations.rename('parent', 'Renamed Parent')).to.equal('ok');
+    await waitFor(() => feature.view.kind === 'ready' && feature.view.lineage === 'Renamed Parent');
+    expect(feature.turns).to.equal(initialTurnsRef);
+
+    // Delete child fork -> childForks empties immediately without resetting turns.
+    expect(await bag.conversations.delete('fork-1')).to.equal('ok');
+    await waitFor(() => feature.view.kind === 'ready' && (feature.view.childForks?.length ?? 0) === 0);
+    expect(feature.turns).to.equal(initialTurnsRef);
   });
 
   it('hands the Chat a view of its own each time the store publishes one, a new chat over a new chat included', async () => {
@@ -152,7 +246,7 @@ describe('following the address', () => {
     // on show already. A new chat opened over that is a thing that happened, though it reads alike.
     conversations.adoptCreatedConversation({
       conversationId: 'made', title: 'Made', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
-      forkedFromConversationId: null, forkedFromTitle: null, schedule: null,
+      forkedFromConversationId: null, forkedFromTitle: null, schedule: null, goalPhase: null, goalObjective: null,
     });
     expect(chat.view, 'adopting a conversation publishes no view').to.equal(first);
     conversations.openNew();

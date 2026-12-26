@@ -142,6 +142,61 @@ async def test_fused_batch_failure_falls_back_to_text_once() -> None:
     embedder.embed_texts.assert_awaited_once_with(["first", "second"], context="document")
 
 
+async def test_fused_batch_bisects_non_transient_failure_to_rescue_valid_siblings() -> None:
+    async def selective_fused(items: list[tuple[str, Any]]) -> list[list[float]]:
+        if any(text == "poison" for text, _img in items):
+            raise ValueError("corrupted image payload")
+        return [[1.0, 0.0, 0.0] for _ in items]
+
+    embedder = _embedder(text=[[0.0, 1.0, 0.0]])
+    embedder.embed_index_fused.side_effect = selective_fused
+    executor = _executor(embedder, batch_size=8)
+    items = [
+        DocumentEmbeddingInput(
+            key=f"img-{idx}",
+            text="poison" if idx == 3 else f"good-{idx}",
+            image_bytes=_png_bytes(),
+        )
+        for idx in range(8)
+    ]
+
+    vectors, trace = await executor.aembed_documents(items)
+
+    assert trace == DocumentEmbeddingTrace(
+        fused=7,
+        text=1,
+        fused_to_text_fallback=1,
+        failed=0,
+        error_type="ValueError",
+    )
+    by_key = {item.key: item for item in vectors}
+    assert by_key["img-3"].mode == "text"
+    assert by_key["img-3"].fallback_reason == "fused_provider_failed"
+    for idx in range(8):
+        if idx != 3:
+            assert by_key[f"img-{idx}"].mode == "fused"
+    embedder.embed_texts.assert_awaited_once_with(["poison"], context="document")
+
+
+async def test_fused_batch_does_not_bisect_transient_provider_outage() -> None:
+    from dlightrag.engine.dependencies import ProviderUnavailableError
+
+    embedder = _embedder(text=[[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
+    embedder.embed_index_fused.side_effect = ProviderUnavailableError()
+    executor = _executor(embedder, batch_size=8)
+    items = [
+        DocumentEmbeddingInput(key="a", text="first", image_bytes=_png_bytes()),
+        DocumentEmbeddingInput(key="b", text="second", image_bytes=_png_bytes()),
+    ]
+
+    vectors, trace = await executor.aembed_documents(items)
+
+    assert len(vectors) == 2
+    assert trace.fused == 0
+    assert trace.fused_to_text_fallback == 2
+    assert embedder.embed_index_fused.await_count == 1
+
+
 async def test_failed_text_fallback_records_fallback_and_failure() -> None:
     embedder = _embedder()
     embedder.embed_index_fused.side_effect = RuntimeError("fused unavailable")
@@ -618,3 +673,24 @@ async def test_image_opening_is_bounded_and_preserves_input_order(
         "second",
         "third",
     ]
+
+
+async def test_hard_provider_refusal_propagates_without_falling_back_to_text() -> None:
+    from dlightrag.engine.ai.bindings import ConnectionRevokedError, EmbeddingSpaceChangedError
+
+    embedder = _embedder()
+    embedder.embed_index_fused.side_effect = ConnectionRevokedError("revoked")
+    executor = _executor(embedder)
+
+    with pytest.raises(ConnectionRevokedError):
+        await executor.aembed_documents(
+            [DocumentEmbeddingInput(key="a", text="chart", image_bytes=_png_bytes())]
+        )
+    embedder.embed_texts.assert_not_awaited()
+
+    text_embedder = _embedder()
+    text_embedder.embed_texts.side_effect = EmbeddingSpaceChangedError("space changed")
+    with pytest.raises(EmbeddingSpaceChangedError):
+        await _executor(text_embedder, image_enabled=False).aembed_documents(
+            [DocumentEmbeddingInput(key="a", text="plain")]
+        )

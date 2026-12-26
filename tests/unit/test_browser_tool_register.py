@@ -94,7 +94,7 @@ class _SignUpPage(FakePage):
             self.filled.append(fill.kind)
             if fill.kind == "password":
                 self.lengths.append(len(fill.value.get_secret_value()))
-        return PageObservation(PageState(URL, "Sign up"), self.events, self.snapshot)
+        return PageObservation(PageState(URL, "Sign up"), self.events, self.snapshot_text)
 
 
 async def _reads_nothing(request: Any, runtime: Any) -> Any:

@@ -229,7 +229,14 @@ async def test_pg_run_store_emits_unified_notify_on_all_immediate_queued_transit
 
     # 4) defer with claimable_now=True (next_attempt_at <= NOW()) -> emits NOTIFY.
     conn_defer_now = _RecordingConn(
-        fetchrow_result={"lane": "corpus_mutation", "claimable_now": True}
+        fetchrow_result={
+            "status": "running",
+            "lease_owner": "w1",
+            "fencing_epoch": 1,
+            "cancel_requested_at": None,
+            "lane": "corpus_mutation",
+            "claimable_now": True,
+        }
     )
     store_defer_now = PGRunStore(pool=_FakePool(conn_defer_now))  # type: ignore[arg-type]
     assert (
@@ -250,7 +257,14 @@ async def test_pg_run_store_emits_unified_notify_on_all_immediate_queued_transit
 
     # 5) defer with claimable_now=False (future next_attempt_at > NOW()) -> relies on sweep, no NOTIFY.
     conn_defer_future = _RecordingConn(
-        fetchrow_result={"lane": "corpus_mutation", "claimable_now": False}
+        fetchrow_result={
+            "status": "running",
+            "lease_owner": "w1",
+            "fencing_epoch": 1,
+            "cancel_requested_at": None,
+            "lane": "corpus_mutation",
+            "claimable_now": False,
+        }
     )
     store_defer_future = PGRunStore(pool=_FakePool(conn_defer_future))  # type: ignore[arg-type]
     assert (

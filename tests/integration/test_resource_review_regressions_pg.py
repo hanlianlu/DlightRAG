@@ -12,7 +12,6 @@ import uuid
 import zipfile
 from contextlib import contextmanager
 from dataclasses import asdict, replace
-from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -44,11 +43,10 @@ from dlightrag.application.answer.resources.resolver import (
 )
 from dlightrag.engine.agent.environment.layers import DeclaredLayers
 from dlightrag.engine.agent.run.attachment_replay import admit_durable_attachments
-from dlightrag.engine.agent.run.children.persistence import AgentRunStore
+from dlightrag.engine.agent.run.children.persistence import AgentRunStore, FencedChildStore
 from dlightrag.engine.agent.run.children.runner import (
     bound_child_dispatch_preparer,
     bound_child_runner,
-    check_child_write,
 )
 from dlightrag.engine.agent.run.children.subagents import SubagentHost
 from dlightrag.engine.agent.run.effects import FetchedResourceBuffer
@@ -555,28 +553,11 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
         host._child_model_resolver = cast(Any, lambda role: (child_model, None, child_profile))
         budget = host._image_budget
         assert budget is not None
-        persist = check_child_write(
-            partial(
-                store.upsert_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
+        fenced_store = FencedChildStore(
+            store,
+            worker_id=session.worker_id,
+            fencing_epoch=session.fencing_epoch,
         )
-        claim = check_child_write(
-            partial(
-                store.claim_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
-        )
-        renew = check_child_write(
-            partial(
-                store.heartbeat_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
-        )
-        assert persist and claim and renew
         dispatch = bound_child_dispatch_preparer(host)
 
         def retried_dispatch(*args):
@@ -590,16 +571,7 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
             parent_session_id=session_id,
             owner_id=OWNER,
             run_id=session.run_id,
-            persist=persist,
-            load_child=store.load_child_session,
-            list_children=store.list_child_sessions,
-            finish_child=check_child_write(
-                partial(
-                    store.finish_child_session,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
+            store=fenced_store,
             prepare_dispatch=retried_dispatch,
             run_child=bound_child_runner(
                 telemetry=NOOP_TELEMETRY,
@@ -608,10 +580,7 @@ async def test_same_host_async_spawn_dispatch_retry_and_continuation_budget(
                 session=session,
                 fetched_buffer=FetchedResourceBuffer(),
                 parent_session_id=session_id,
-                persist_child_runtime=persist,
-                claim_child=claim,
-                renew_child=renew,
-                load_child=store.load_child_session,
+                child_store=fenced_store,
                 restore_child_attachments=lambda child, context: restore_child_attachments(
                     *ports(pg), session, child, context
                 ),
@@ -1155,56 +1124,16 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
                 answer_model_profile(supports_images=True),
             ),
         )
-        persist = check_child_write(
-            partial(
-                child_store.upsert_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
+        fenced_store = FencedChildStore(
+            child_store,
+            worker_id=session.worker_id,
+            fencing_epoch=session.fencing_epoch,
         )
-        claim = check_child_write(
-            partial(
-                child_store.claim_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
-        )
-        renew = check_child_write(
-            partial(
-                child_store.heartbeat_child_session,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-            )
-        )
-        assert persist and claim and renew
         subagents = SubagentHost(
             parent_session_id=session_id,
             owner_id=OWNER,
             run_id=session.run_id,
-            persist=persist,
-            load_child=pg[0].load_child_session,
-            list_children=pg[0].list_child_sessions,
-            finish_child=check_child_write(
-                partial(
-                    child_store.finish_child_session,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
-            request_cancel=check_child_write(
-                partial(
-                    child_store.request_child_cancellation,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
-            release_children=check_child_write(
-                partial(
-                    child_store.release_child_sessions,
-                    worker_id=session.worker_id,
-                    fencing_epoch=session.fencing_epoch,
-                )
-            ),
+            store=fenced_store,
             prepare_dispatch=bound_child_dispatch_preparer(host),
             run_child=bound_child_runner(
                 telemetry=NOOP_TELEMETRY,
@@ -1213,10 +1142,7 @@ async def test_cancelled_child_url_terminal_settles_source_for_parent_and_recove
                 session=session,
                 fetched_buffer=buffer,
                 parent_session_id=session_id,
-                persist_child_runtime=persist,
-                claim_child=claim,
-                renew_child=renew,
-                load_child=pg[0].load_child_session,
+                child_store=fenced_store,
                 restore_child_attachments=lambda child, context: restore_child_attachments(
                     *ports(pg), session, child, context
                 ),

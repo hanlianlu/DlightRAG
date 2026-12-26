@@ -27,9 +27,10 @@ from dlightrag.engine.agent.run.history import (
 from dlightrag.engine.agent.run.images import RunImageBudget
 from dlightrag.engine.agent.run.resources.models import ResourceManifestEntry
 from dlightrag.engine.agent.session.fold import PriorTurns, WorkingContextProjection
-from dlightrag.engine.agent.tools.contracts import ToolDeclaration, declaration_tokens
+from dlightrag.engine.agent.tools.contracts import ToolDeclaration
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ContextPolicy, ModelProfile
 from dlightrag.engine.ai.settings import ChatModelSelector
+from dlightrag.engine.ai.tokens import declaration_tokens
 from dlightrag.engine.evidence.ledger import EvidenceLedger
 
 if TYPE_CHECKING:

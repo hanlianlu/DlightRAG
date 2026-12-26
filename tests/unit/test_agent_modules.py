@@ -22,6 +22,7 @@ from dlightrag.engine.agent.run.composer import (
     readmit,
 )
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     NO_FACTS,
     Accepted,
     Admission,
@@ -45,7 +46,7 @@ class _Arguments(BaseModel):
 
 
 def _tool(name: str) -> DeclaredTool:
-    return DeclaredTool(ToolDeclaration(name, f"The {name} tool.", _Arguments))
+    return DeclaredTool(ToolDeclaration(name, f"The {name} tool.", _Arguments), EVERY_REQUEST)
 
 
 @dataclass

@@ -24,6 +24,7 @@ from dlightrag.agent_modules.profile_memory.tools import (
 )
 from dlightrag.engine.agent.run.bindings import RunToolClaim
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     Accepted,
     Admission,
     Bound,
@@ -114,10 +115,10 @@ class ProfileMemoryModule:
     def declare(self, pin: ProfileMemoryPin, shape: Shape) -> Declared:
         return Declared(
             (
-                DeclaredTool(remember_declaration()),
-                DeclaredTool(forget_declaration()),
-                DeclaredTool(undo_declaration()),
-                DeclaredTool(lookup_declaration()),
+                DeclaredTool(remember_declaration(), EVERY_REQUEST),
+                DeclaredTool(forget_declaration(), EVERY_REQUEST),
+                DeclaredTool(undo_declaration(), EVERY_REQUEST),
+                DeclaredTool(lookup_declaration(), EVERY_REQUEST),
             ),
             (PromptSection(PROFILE_MEMORY_GUIDANCE, frozenset({MEMORY_REMEMBER}), order=60),),
         )

@@ -15,6 +15,7 @@ from dlightrag.engine.agent.run.bindings import (
     RunToolClaim,
 )
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     Accepted,
     Admission,
     ChildExclusion,
@@ -32,9 +33,16 @@ from dlightrag.engine.agent.run.contract import (
 )
 from dlightrag.engine.agent.run.errors import InvalidToolConfigurationError
 from dlightrag.engine.agent.run.source_access import recording_source_access
+from dlightrag.engine.agent.run.tool_loading import (
+    OnDemandTools,
+    load_tools_declaration,
+    load_tools_tool,
+    tool_list,
+)
 from dlightrag.engine.agent.run.wrappers import apply_traits
 from dlightrag.engine.agent.tools.contracts import AgentTool, ToolDeclaration
 from dlightrag.engine.agent.tools.registry import DuplicateToolError, ToolRegistry
+from dlightrag.engine.ai.messages import LOAD_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +66,8 @@ class Composition:
     #: What the Modules read of the Session's shape, and bind with.
     shape: Shape
     references: tuple[ReferenceSection, ...] = ()
+    #: The part of ``tools`` the Session holds and does not declare; it lists them and loads them.
+    on_demand: tuple[DeclaredTool, ...] = ()
 
     @property
     def declarations(self) -> tuple[ToolDeclaration, ...]:
@@ -77,10 +87,12 @@ class Composition:
         return tuple(section.text for section in sorted(shown, key=lambda found: found.order))
 
     def reference_texts(self) -> tuple[str, ...]:
-        """The text of every reference the Session's final tool set switches on, in order."""
+        """The text of every reference the Session's final tool set switches on, in order, and then
+        the list of the tools it loads when wanted."""
         held = {tool.declaration.name for tool in self.tools}
         shown = [reference for reference in self.references if reference.when_held & held]
-        return tuple(reference.text for reference in sorted(shown, key=lambda found: found.order))
+        texts = tuple(reference.text for reference in sorted(shown, key=lambda found: found.order))
+        return (*texts, tool_list(self.on_demand)) if self.on_demand else texts
 
 
 def compose(
@@ -89,12 +101,17 @@ def compose(
     *,
     child: bool = False,
     tool_names: tuple[str, ...] | None = None,
+    loading: bool = False,
 ) -> Composition:
     """Concatenate the held Modules' declarations in registry order, then narrow them.
 
     Membership and narrowing are decided here once: a caller's list narrows what the Run
     composed and never fails the spawn, so a name this Run does not offer is not there to keep,
     and one a Child may never hold is dropped whatever it asked for (ADR 0019).
+
+    A Session that is ``loading`` declares no tool that has a group, unless its caller named it, and
+    holds the loader for them as its last tool (ADR 0137). A caller that names the loader also gets
+    the other tools that have a group.
     """
     shape = Shape(
         held=frozenset(pins), child=child, child_sentence=child_guidance_sentence(modules)
@@ -108,6 +125,9 @@ def compose(
     if names is not None:
         if _READ in names:
             names = tuple(dict.fromkeys((*names, _READ_RESOURCE)))
+        if loading and LOAD_TOOLS in names:
+            grouped = (tool.declaration.name for tool in declared if tool.group is not None)
+            names = tuple(dict.fromkeys((*names, *grouped)))
         names = tuple(name for name in names if name in registry)
         if child and _ASK_PARENT in registry:
             names = tuple(dict.fromkeys((*names, _ASK_PARENT)))
@@ -119,11 +139,22 @@ def compose(
         shape = replace(shape, tools=frozenset(tool.name for tool in chosen))
         declared, sections, references = _declare(modules, pins, shape)
         by_name = {tool.declaration.name: tool for tool in declared}
+    tools = tuple(by_name[tool.name] for tool in chosen)
+    named = frozenset(tool_names or ())
+    on_demand = tuple(
+        tool
+        for tool in tools
+        if loading and tool.group is not None and tool.declaration.name not in named
+    )
+    if on_demand:
+        tools = (*tools, DeclaredTool(load_tools_declaration(), EVERY_REQUEST))
+        shape = replace(shape, on_demand=frozenset(tool.declaration.name for tool in on_demand))
     return Composition(
-        tools=tuple(by_name[tool.name] for tool in chosen),
+        tools=tools,
         sections=tuple(sections),
         shape=shape,
         references=tuple(references),
+        on_demand=on_demand,
     )
 
 
@@ -244,6 +275,10 @@ def bind(
     shape = composition.shape
     wanted = {tool.declaration.name for tool in composition.tools}
     built: dict[str, AgentTool] = {}
+    # The loader is the harness's own, as no Module's: it looks names up in this composition.
+    if composition.on_demand:
+        definitions = (tool.declaration.definition for tool in composition.tools)
+        built[LOAD_TOOLS] = load_tools_tool(OnDemandTools.among(definitions, shape.on_demand))
     preparers = dict(run.subject_preparers)
     for module in modules:
         if module.key not in pins:

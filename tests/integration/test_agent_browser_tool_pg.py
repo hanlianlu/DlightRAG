@@ -16,7 +16,6 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
-from functools import partial
 from typing import Any, cast
 
 import pytest
@@ -35,10 +34,10 @@ from dlightrag.engine.agent.run.agent_browser.run import (
     RunAgentBrowser,
     RunBrowsing,
 )
+from dlightrag.engine.agent.run.children.persistence import FencedChildStore
 from dlightrag.engine.agent.run.children.runner import (
     bound_child_dispatch_preparer,
     bound_child_runner,
-    check_child_write,
 )
 from dlightrag.engine.agent.run.children.subagents import SubagentHost
 from dlightrag.engine.agent.run.effects import FetchedResourceBuffer, RunRuntimeEffects
@@ -421,25 +420,16 @@ def children_of(
 ) -> SubagentHost:
     """The Child Session machinery of a Run, bound as the executor binds it."""
     store = pg[0]
-
-    def fenced(write: Any, **extra: Any) -> Any:
-        return check_child_write(
-            partial(
-                write, worker_id=session.worker_id, fencing_epoch=session.fencing_epoch, **extra
-            )
-        )
-
-    persist = fenced(store.upsert_child_session)
+    child_store = FencedChildStore(
+        store,
+        worker_id=session.worker_id,
+        fencing_epoch=session.fencing_epoch,
+    )
     subagents = SubagentHost(
         parent_session_id=session_id,
         owner_id=OWNER,
         run_id=session.run_id,
-        persist=persist,
-        load_child=store.load_child_session,
-        list_children=store.list_child_sessions,
-        finish_child=fenced(store.finish_child_session),
-        request_cancel=fenced(store.request_child_cancellation),
-        release_children=fenced(store.release_child_sessions),
+        store=child_store,
         prepare_dispatch=bound_child_dispatch_preparer(host),
         run_child=bound_child_runner(
             close_agent_page=run.close_page,
@@ -449,10 +439,7 @@ def children_of(
             session=session,
             fetched_buffer=buffer,
             parent_session_id=session_id,
-            persist_child_runtime=persist,
-            claim_child=fenced(store.claim_child_session),
-            renew_child=fenced(store.heartbeat_child_session),
-            load_child=store.load_child_session,
+            child_store=child_store,
             restore_child_attachments=lambda child, context: restore_child_attachments(
                 *ports(pg), session, child, context
             ),

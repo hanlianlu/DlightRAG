@@ -1399,7 +1399,7 @@ def test_an_attempt_that_attached_nothing_warns_of_no_delivery_but_still_labels_
     )
     assert attached.unsealed_labels == ("Unsealed memo",)
 
-    ledger.record_sealed_attestation("sealed-report")
+    ledger.record_sealed_attestation("sealed-report", "artifact-case")
     assert orchestrator.delivery_findings().unsealed_labels == ()
 
 
@@ -1418,7 +1418,7 @@ def test_a_sealed_skill_attested_in_this_run_does_not_need_reads_or_a_clean_veri
     orchestrator._delivery_ledger = ledger
     assert orchestrator.goal_completion_refusal() is not None
 
-    ledger.record_sealed_attestation("sealed-report")
+    ledger.record_sealed_attestation("sealed-report", "artifact-case")
     assert orchestrator.goal_completion_refusal() is None
 
 
@@ -1481,7 +1481,7 @@ def test_a_resumed_attempt_labels_the_answer_for_a_skill_an_earlier_attempt_load
     tmp_path: Path,
 ) -> None:
     """Load, defer, resume: the new attempt's ledger is empty, and the Run's events refill it."""
-    from dlightrag.engine.agent.session.runtime import _label_unsealed
+    from dlightrag.engine.agent.session.runtime import label_unsealed
 
     async def model(**_kwargs: Any) -> AssistantTurn:
         return AssistantTurn(text="done", tool_calls=(), stop_reason="stop")
@@ -1499,7 +1499,7 @@ def test_a_resumed_attempt_labels_the_answer_for_a_skill_an_earlier_attempt_load
     orchestrator.restore_delivery_record(_load_events("c2", "succeeded"))
     labels = orchestrator.delivery_findings().unsealed_labels
     assert labels == ("Unsealed memo",)
-    assert _label_unsealed("The answer.", labels) == "**Unsealed memo**\n\nThe answer."
+    assert label_unsealed("The answer.", labels) == "**Unsealed memo**\n\nThe answer."
 
 
 def test_a_new_run_starts_from_what_the_sessions_earlier_runs_activated_and_read(
@@ -1843,7 +1843,7 @@ def test_a_goal_cannot_complete_while_a_sealed_skill_delivery_is_unattested() ->
     )
     # Required reads and a clean verifier are evidence, not the completion gate.
     assert orchestrator.goal_completion_refusal() is not None
-    ledger.record_sealed_attestation("sealed-report")
+    ledger.record_sealed_attestation("sealed-report", "artifact-case")
     assert orchestrator.goal_completion_refusal() is None
 
 
@@ -1862,7 +1862,7 @@ def test_a_corrected_sealed_artifact_clears_the_earlier_refusal_and_can_complete
     assert orchestrator.goal_completion_refusal() is not None
 
     # The model fixes the case and reattaches; the declared gate now attests it.
-    ledger.record_sealed_attestation("sealed-report")
+    ledger.record_sealed_attestation("sealed-report", "artifact-case")
 
     preview = ledger.preview()
     assert preview is not None

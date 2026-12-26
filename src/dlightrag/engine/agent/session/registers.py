@@ -9,7 +9,7 @@ register namespace.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from dlightrag.engine.agent.session.effects import canonical_json
@@ -27,6 +27,7 @@ from dlightrag.engine.agent.session.operation import (
     operation_state_payload,
 )
 from dlightrag.engine.agent.session.projection import ContextProjection
+from dlightrag.engine.ai.messages import LOADED_TOOLS
 
 REGISTER_SCHEMA_VERSION = 3
 
@@ -184,6 +185,15 @@ class RequestSnapshot:
     #: this request alone. A provider that caches by marker marks the end of the first. ``None``
     #: where the request states no such boundary, and a marker then goes on its last message.
     stable_prefix: int | None = None
+    _messages_cache: tuple[dict[str, Any], ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _tools_cache: tuple[dict[str, Any], ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _defined_tools_cache: frozenset[str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.turn_number < 1:
@@ -194,11 +204,17 @@ class RequestSnapshot:
             raise ValueError("provider Request Snapshot identity cannot be empty")
         if self.max_tokens is not None and self.max_tokens < 1:
             raise ValueError("provider Request Snapshot output limit must be positive")
-        messages = json.loads(self.messages_json)
-        tools = json.loads(self.tools_json)
-        if not isinstance(messages, list) or not isinstance(tools, list):
-            raise ValueError("provider Request Snapshot messages/tools must be arrays")
-        if self.stable_prefix is not None and not 0 < self.stable_prefix <= len(messages):
+        if self._messages_cache is None or self._tools_cache is None:
+            messages = json.loads(self.messages_json)
+            tools = json.loads(self.tools_json)
+            if not isinstance(messages, list) or not isinstance(tools, list):
+                raise ValueError("provider Request Snapshot messages/tools must be arrays")
+            object.__setattr__(self, "_messages_cache", tuple(messages))
+            object.__setattr__(self, "_tools_cache", tuple(tools))
+        cached_messages = self._messages_cache
+        if cached_messages is None:
+            raise ValueError("provider Request Snapshot messages cache was not initialized")
+        if self.stable_prefix is not None and not 0 < self.stable_prefix <= len(cached_messages):
             raise ValueError("provider Request Snapshot stable prefix must lie within its messages")
 
     @classmethod
@@ -215,25 +231,64 @@ class RequestSnapshot:
         max_tokens: int | None,
         stable_prefix: int | None = None,
     ) -> RequestSnapshot:
-        return cls(
-            operation_id=operation_id,
-            turn_number=turn_number,
-            plan_digest=plan_digest,
-            model_role=model_role,
-            messages_json=canonical_json(messages),
-            tools_json=canonical_json(tools),
-            tool_choice=tool_choice,
-            max_tokens=max_tokens,
-            stable_prefix=stable_prefix,
-        )
+        if not isinstance(messages, list) or not isinstance(tools, list):
+            raise ValueError("provider Request Snapshot messages/tools must be arrays")
+        messages_json = canonical_json(messages)
+        tools_json = canonical_json(tools)
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "operation_id", operation_id)
+        object.__setattr__(instance, "turn_number", turn_number)
+        object.__setattr__(instance, "plan_digest", plan_digest)
+        object.__setattr__(instance, "model_role", model_role)
+        object.__setattr__(instance, "messages_json", messages_json)
+        object.__setattr__(instance, "tools_json", tools_json)
+        object.__setattr__(instance, "tool_choice", tool_choice)
+        object.__setattr__(instance, "max_tokens", max_tokens)
+        object.__setattr__(instance, "stable_prefix", stable_prefix)
+        object.__setattr__(instance, "_messages_cache", tuple(messages))
+        object.__setattr__(instance, "_tools_cache", tuple(tools))
+        object.__setattr__(instance, "_defined_tools_cache", None)
+        instance.__post_init__()
+        return instance
 
     @property
     def messages(self) -> list[dict[str, Any]]:
-        return json.loads(self.messages_json)
+        cached = self._messages_cache
+        if cached is None:
+            parsed = json.loads(self.messages_json)
+            cached = tuple(parsed)
+            object.__setattr__(self, "_messages_cache", cached)
+        return list(cached)
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return json.loads(self.tools_json)
+        cached = self._tools_cache
+        if cached is None:
+            parsed = json.loads(self.tools_json)
+            cached = tuple(parsed)
+            object.__setattr__(self, "_tools_cache", cached)
+        return list(cached)
+
+    @property
+    def defined_tools(self) -> frozenset[str]:
+        """Every tool whose definition the request held: those it declared and those a load in its
+        messages had brought (ADR 0137)."""
+        cached = self._defined_tools_cache
+        if cached is None:
+            tools_tuple = self._tools_cache if self._tools_cache is not None else self.tools
+            messages_tuple = (
+                self._messages_cache if self._messages_cache is not None else self.messages
+            )
+            cached = frozenset(
+                str(definition["name"])
+                for definitions in (
+                    tools_tuple,
+                    *(message.get(LOADED_TOOLS) or () for message in messages_tuple),
+                )
+                for definition in definitions
+            )
+            object.__setattr__(self, "_defined_tools_cache", cached)
+        return cached
 
     @property
     def ref(self) -> RegisterRef:
@@ -262,6 +317,9 @@ class ToolArguments:
 
     intent_id: IntentId
     canonical_input: str
+    _arguments_cache: dict[str, Any] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         value = json.loads(self.canonical_input)
@@ -269,10 +327,15 @@ class ToolArguments:
             raise ValueError("Tool Arguments must be a canonical object")
         if canonical_json(value) != self.canonical_input:
             raise ValueError("Tool Arguments must use canonical JSON")
+        object.__setattr__(self, "_arguments_cache", value)
 
     @property
     def arguments(self) -> dict[str, Any]:
-        return json.loads(self.canonical_input)
+        cached = self._arguments_cache
+        if cached is None:
+            cached = json.loads(self.canonical_input)
+            object.__setattr__(self, "_arguments_cache", cached)
+        return dict(cached)
 
     @property
     def ref(self) -> RegisterRef:

@@ -18,12 +18,14 @@ import {
   LIVE_CLOSE_NO_SESSION,
   LIVE_CLOSE_UNAUTHENTICATED,
   LiveBrowserRefusal,
+  LiveInputQueue,
   decodeLiveFrame,
   sendLiveInput,
   setLiveControl,
   watchLiveBrowser,
   type LiveFrame,
   type LiveHeartbeat,
+  type LiveInputEvent,
   type LiveUpdate,
 } from './live-browser.ts';
 
@@ -494,4 +496,81 @@ test('a refusal over HTTP names a reason this page knows, and anything else is u
     globalThis.fetch = originalFetch;
     Object.defineProperty(globalThis, 'document', {configurable: true, value: originalDocument});
   }
+});
+
+test('a state message carrying url exposes it on LiveUpdate', async () => {
+  install();
+  const seen = watcher();
+  const controller = new AbortController();
+  const watching = watchLiveBrowser('run-1', handlers(seen), controller.signal);
+  const socket = await opened(0);
+
+  socket.text({
+    control: 'agent', driver: null, attached: true, ended: '',
+    url: 'https://sso.example.test/login', at: 9,
+  });
+  controller.abort();
+  await watching;
+
+  assert.equal(seen.updates[0]?.url, 'https://sso.example.test/login');
+});
+
+test('LiveInputQueue serializes discrete events in strict order and coalesces tail move/wheel events', async () => {
+  const sent: LiveInputEvent[] = [];
+  const gates: Array<() => void> = [];
+  const queue = new LiveInputQueue((event) => new Promise<void>((resolve) => {
+    sent.push(event);
+    gates.push(resolve);
+  }));
+
+  queue.enqueue({type: 'key', action: 'press', key: 'a'});
+  queue.enqueue({type: 'mouse', action: 'move', x: 10, y: 10});
+  queue.enqueue({type: 'mouse', action: 'move', x: 20, y: 25});
+  queue.enqueue({type: 'mouse', action: 'move', x: 40, y: 50});
+  queue.enqueue({type: 'wheel', action: 'wheel', x: 40, y: 50, delta_x: 0, delta_y: 60});
+  queue.enqueue({type: 'wheel', action: 'wheel', x: 42, y: 52, delta_x: 10, delta_y: 80});
+  queue.enqueue({type: 'key', action: 'press', key: 'b'});
+  queue.enqueue({type: 'key', action: 'type', text: '123456'});
+
+  // Only the first request is in flight until it completes.
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.key, 'a');
+  assert.equal(sent[0]?.sequence, 1);
+
+  while (gates.length > 0) {
+    gates.shift()!();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  assert.deepEqual(sent, [
+    {type: 'key', action: 'press', key: 'a', sequence: 1},
+    {type: 'mouse', action: 'move', x: 40, y: 50, sequence: 2},
+    {type: 'wheel', action: 'wheel', x: 42, y: 52, delta_x: 10, delta_y: 140, sequence: 3},
+    {type: 'key', action: 'press', key: 'b', sequence: 4},
+    {type: 'key', action: 'type', text: '123456', sequence: 5},
+  ]);
+});
+
+test('LiveInputQueue clamps single and coalesced wheel deltas to [-10_000, 10_000]', async () => {
+  const sent: LiveInputEvent[] = [];
+  const gates: Array<() => void> = [];
+  const queue = new LiveInputQueue((event) => new Promise<void>((resolve) => {
+    sent.push(event);
+    gates.push(resolve);
+  }));
+
+  // First event holds the pump busy while subsequent wheel events coalesce behind it.
+  queue.enqueue({type: 'wheel', action: 'wheel', x: 10, y: 10, delta_x: -25_000, delta_y: 25_000});
+  queue.enqueue({type: 'wheel', action: 'wheel', x: 10, y: 10, delta_x: 6_000, delta_y: -7_000});
+  queue.enqueue({type: 'wheel', action: 'wheel', x: 12, y: 12, delta_x: 8_000, delta_y: -9_000});
+
+  while (gates.length > 0) {
+    gates.shift()!();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  assert.deepEqual(sent, [
+    {type: 'wheel', action: 'wheel', x: 10, y: 10, delta_x: -10_000, delta_y: 10_000, sequence: 1},
+    {type: 'wheel', action: 'wheel', x: 12, y: 12, delta_x: 10_000, delta_y: -10_000, sequence: 2},
+  ]);
 });

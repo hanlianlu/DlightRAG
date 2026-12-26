@@ -21,6 +21,13 @@ from contextlib import (
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol
 
+from dlightrag_observability.privacy import (
+    SECRET_KEY_PATTERNS,
+    hides_secret_value,
+    is_secret_key,
+    names_a_token_count,
+)
+
 type SpanName = Literal[
     "call-rerank-model",
     "embed-text",
@@ -66,58 +73,6 @@ SPAN_TYPES: Final[Mapping[SpanName, SpanType]] = MappingProxyType(
         "run-retrieval": "chain",
     }
 )
-
-
-#: Name fragments whose values are secrets, in settings fields, provider options
-#: such as request headers, and telemetry payloads. One list, so a secret hidden
-#: from a settings dump is hidden from an exported trace too.
-SECRET_KEY_PATTERNS: tuple[str, ...] = (
-    "api_key",
-    "api-key",
-    "api_secret",
-    "api_token",
-    "authorization",
-    "secret",
-    "verification_key",
-    "password",
-    "connection_string",
-    "account_key",
-    "sas_token",
-    "token",
-)
-
-
-def is_secret_key(key: object) -> bool:
-    """Whether a field or header name holds a secret."""
-    normalized = str(key).lower()
-    return any(pattern in normalized for pattern in SECRET_KEY_PATTERNS)
-
-
-def hides_secret_value(key: object, value: object) -> bool:
-    """Whether a value under the secret name ``key`` must be hidden.
-
-    Anything that can carry the secret hides unless it is empty: text, bytes,
-    containers, models and other objects alike, so a value type nobody listed
-    cannot slip out. A flag stays readable, since one bit carries no credential.
-    A number stays readable only as a count under a name that merely contains
-    "token" (``max_tokens``, ``chunk_token_size``); under any other secret name,
-    or a name that ends in "token" (``otp_token``), a number can be the
-    credential itself.
-    """
-    if value is None or isinstance(value, bool):
-        return False
-    if isinstance(value, int | float):
-        return not _names_a_token_count(key)
-    try:
-        return bool(value)
-    except Exception:  # a truth value that cannot be read still hides
-        return True
-
-
-def _names_a_token_count(key: object) -> bool:
-    normalized = str(key).lower()
-    matched = {pattern for pattern in SECRET_KEY_PATTERNS if pattern in normalized}
-    return matched == {"token"} and not normalized.endswith("token")
 
 
 def safe_log_text(value: object, *, max_length: int = 240) -> str:
@@ -248,6 +203,7 @@ __all__ = [
     "bounded_telemetry_text",
     "hides_secret_value",
     "is_secret_key",
+    "names_a_token_count",
     "safe_log_text",
     "telemetry_error_message",
     "telemetry_messages",

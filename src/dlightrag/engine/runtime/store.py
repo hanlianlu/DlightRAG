@@ -164,6 +164,7 @@ class RunStore(Protocol):
         fencing_epoch: int,
         checkpoint: Mapping[str, object],
         next_attempt_at: datetime.datetime,
+        phase: RunPhase = "deferred",
     ) -> bool: ...
 
     async def resume_repair(self, *, owner_id: str, run_id: str) -> bool: ...

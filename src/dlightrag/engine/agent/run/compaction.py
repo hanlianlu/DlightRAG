@@ -9,6 +9,7 @@ atomic ``CompactionEntry`` and projection-register commit.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from dlightrag.engine.agent.session.fold import (
     fold_entries,
     project_session_messages,
     select_compaction_boundary,
+    superseded_questions,
 )
 from dlightrag.engine.agent.session.ids import EntryId, ProjectionId
 from dlightrag.engine.agent.session.projection import (
@@ -325,18 +327,23 @@ class CompactionCoordinator:
             ):
                 raise CompactionUnavailable("no complete exchanges to summarize")
             raise RetainedTailHoldsEverything("the retained tail keeps the whole history")
-        micro = self._try_micro_compact(
+        micro = await asyncio.to_thread(
+            self._try_micro_compact,
             entries=entries,
             target=target,
             previous=previous,
             accounted_before=accounted_before,
             tail_target_tokens=tail_target_tokens,
-            trace=trace,
         )
         if micro is not None:
-            return micro
-        covered = self._fit_summary_slice(
-            target, previous_summary=previous.summary, elided=previous_elided
+            candidate, outcome, trace_entry = micro
+            trace.setdefault("compactions", []).append(trace_entry)
+            return candidate, outcome
+        covered = await asyncio.to_thread(
+            self._fit_summary_slice,
+            target,
+            previous_summary=previous.summary,
+            elided=previous_elided,
         )
         if covered is None:
             raise _CompactionAttemptFailed(
@@ -438,8 +445,7 @@ class CompactionCoordinator:
         previous: ContextProjection,
         accounted_before: int,
         tail_target_tokens: int,
-        trace: dict[str, Any],
-    ) -> tuple[ContextProjection, CompactionOutcome] | None:
+    ) -> tuple[ContextProjection, CompactionOutcome, dict[str, Any]] | None:
         """Tier-1 zero-LLM compaction: elide older large ToolResult payloads before the tail.
 
         Only commits when elision frees meaningful headroom and brings an over-trigger prompt back
@@ -476,7 +482,8 @@ class CompactionCoordinator:
         min_freed = min(2_048, max(256, int(trigger * 0.05)))
         if freed < max(min_freed, int(estimated_before * _MICRO_COMPACT_MIN_FRACTION)):
             return None
-        if accounted_before > trigger and accounted_before - freed > trigger:
+        headroom = min(16_384, max(min_freed, int(trigger * 0.10)))
+        if accounted_before > trigger and accounted_before - freed > max(0, trigger - headroom):
             return None
         if (
             validate_projection_commit(
@@ -500,19 +507,17 @@ class CompactionCoordinator:
             micro=True,
             elided_count=len(candidates),
         )
-        trace.setdefault("compactions", []).append(
-            {
-                "kind": "micro",
-                "covered_through_sequence": candidate.covered_through_sequence,
-                "first_retained_sequence": candidate.first_retained_sequence,
-                "accounted_before": accounted_before,
-                "accounted_after": estimated_after,
-                "elided_count": len(candidates),
-                "freed_tokens": freed,
-                "tail_target_tokens": tail_target_tokens,
-            }
-        )
-        return candidate, outcome
+        trace_entry = {
+            "kind": "micro",
+            "covered_through_sequence": candidate.covered_through_sequence,
+            "first_retained_sequence": candidate.first_retained_sequence,
+            "accounted_before": accounted_before,
+            "accounted_after": estimated_after,
+            "elided_count": len(candidates),
+            "freed_tokens": freed,
+            "tail_target_tokens": tail_target_tokens,
+        }
+        return candidate, outcome, trace_entry
 
     async def _summarize(
         self,
@@ -595,27 +600,39 @@ class CompactionCoordinator:
         starts = compaction_starts(target)
         if not starts:
             return tuple(target)
-        end = 0
-        preamble = target[: starts[0]]
-        if preamble:
-            if (
-                estimate_tokens(
-                    _transcript(fold_entries(preamble, elided=elided, include_run_context=False))
-                )
-                + fixed
-                > budget
-            ):
-                return None
-            end = starts[0]
-        for position in range(len(starts)):
+        boundaries: list[tuple[int, int]] = []
+        if starts[0] > 0:
+            boundaries.append((0, starts[0]))
+        for position, start in enumerate(starts):
             boundary = starts[position + 1] if position + 1 < len(starts) else len(target)
-            candidate = target[:boundary]
-            rendered = _transcript(
-                fold_entries(candidate, elided=elided, include_run_context=False)
+            boundaries.append((start, boundary))
+        superseded = superseded_questions(target)
+        end = 0
+        accumulated_tokens = 0
+        has_rendered = False
+        for slice_start, slice_end in boundaries:
+            unit_entries = [
+                entry for entry in target[slice_start:slice_end] if entry.entry_id not in superseded
+            ]
+            rendered = (
+                _transcript(
+                    fold_entries(
+                        unit_entries,
+                        elided=elided,
+                        include_run_context=False,
+                    )
+                )
+                if unit_entries
+                else ""
             )
-            if estimate_tokens(rendered) + fixed > budget:
+            unit_tokens = estimate_tokens(rendered) if rendered else 0
+            separator_tokens = 1 if (has_rendered and rendered) else 0
+            if accumulated_tokens + separator_tokens + unit_tokens + fixed > budget:
                 break
-            end = boundary
+            accumulated_tokens += separator_tokens + unit_tokens
+            if rendered:
+                has_rendered = True
+            end = slice_end
         return tuple(target[:end]) if end > 0 else None
 
 

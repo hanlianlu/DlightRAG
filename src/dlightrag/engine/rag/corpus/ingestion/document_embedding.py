@@ -12,6 +12,7 @@ from typing import Any, Literal, Protocol
 
 from PIL import Image
 
+from dlightrag.engine.ai.bindings import MODEL_CALL_REFUSALS
 from dlightrag.engine.ai.concurrency import bounded_map
 from dlightrag.engine.ai.media import flatten_image_to_rgb
 from dlightrag.engine.ai.providers.embed_base import EmbeddingContext
@@ -193,20 +194,19 @@ class RobustDocumentEmbedder:
                         text_count += len(text_items)
 
                 if fused_items:
-                    try:
-                        fused_vectors = await self._aembed_fused_batch(fused_items)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        error_type = error_type or type(exc).__name__
-                        logger.warning(
-                            "Fused document embedding failed; falling back to text for %d item(s)",
-                            len(fused_items),
-                            exc_info=True,
-                        )
-                        _close_images(opened_images)
-                        opened_images.clear()
-                        fallback_items = [(index, item) for index, item, _image in fused_items]
+                    (
+                        fused_succeeded,
+                        fused_fallback,
+                        fused_error_type,
+                    ) = await self._aembed_fused_with_bisection(fused_items)
+                    error_type = error_type or fused_error_type
+                    for (index, item, _image), vector in fused_succeeded:
+                        resolved[index] = DocumentEmbeddingVector(item.key, vector, "fused")
+                    fused_count += len(fused_succeeded)
+                    _close_images(opened_images)
+                    opened_images.clear()
+                    if fused_fallback:
+                        fallback_items = [(index, item) for index, item, _image in fused_fallback]
                         fallback_count += len(fallback_items)
                         fallback_vectors, fallback_error_type = await self._aembed_text_batch(
                             fallback_items
@@ -225,12 +225,6 @@ class RobustDocumentEmbedder:
                                     fallback_reason="fused_provider_failed",
                                 )
                             text_count += len(fallback_items)
-                    else:
-                        for (index, item, _image), vector in zip(
-                            fused_items, fused_vectors, strict=True
-                        ):
-                            resolved[index] = DocumentEmbeddingVector(item.key, vector, "fused")
-                        fused_count += len(fused_items)
             finally:
                 _close_images(opened_images)
 
@@ -256,6 +250,8 @@ class RobustDocumentEmbedder:
             return self._validate_vectors(vectors, expected_count=len(items)), None
         except asyncio.CancelledError:
             raise
+        except MODEL_CALL_REFUSALS:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Text document embedding failed; omitting %d item(s)",
@@ -263,6 +259,51 @@ class RobustDocumentEmbedder:
                 exc_info=True,
             )
             return None, type(exc).__name__
+
+    async def _aembed_fused_with_bisection(
+        self,
+        items: list[tuple[int, DocumentEmbeddingInput, Image.Image]],
+    ) -> tuple[
+        list[tuple[tuple[int, DocumentEmbeddingInput, Image.Image], list[float]]],
+        list[tuple[int, DocumentEmbeddingInput, Image.Image]],
+        str | None,
+    ]:
+        """Embed fused items, bisecting non-transient batch failures so one bad image never poisons siblings."""
+        try:
+            vectors = await self._aembed_fused_batch(items)
+            return list(zip(items, vectors, strict=True)), [], None
+        except asyncio.CancelledError:
+            raise
+        except MODEL_CALL_REFUSALS:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            error_type = type(exc).__name__
+            is_transient = (
+                classify_transient_dependency(exc, component_hint="providers") is not None
+            )
+            if len(items) <= 1 or is_transient:
+                logger.warning(
+                    "Fused document embedding failed; falling back to text for %d item(s)",
+                    len(items),
+                    exc_info=True,
+                )
+                return [], list(items), error_type
+            mid = len(items) // 2
+            logger.warning(
+                "Fused document embedding batch of %d failed (%s); bisecting into %d + %d",
+                len(items),
+                error_type,
+                mid,
+                len(items) - mid,
+                exc_info=True,
+            )
+            left_ok, left_fb, left_err = await self._aembed_fused_with_bisection(items[:mid])
+            right_ok, right_fb, right_err = await self._aembed_fused_with_bisection(items[mid:])
+            return (
+                left_ok + right_ok,
+                left_fb + right_fb,
+                error_type or left_err or right_err,
+            )
 
     async def _aembed_fused_batch(
         self,

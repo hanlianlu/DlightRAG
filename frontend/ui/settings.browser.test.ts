@@ -312,6 +312,8 @@ it('deletes every conversation through the sidebar\'s command, and closes only o
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   });
   settings.handles = handles;
   const asked: Array<HTMLElement | null | undefined> = [];

@@ -66,14 +66,22 @@ def evidence_images_from_sources(
     return images
 
 
+def placed_image_ids(answer: str, *, cited: Sequence[Mapping[str, Any]] = ()) -> frozenset[str]:
+    """The ids of the images this Answer places that its Run, and not retrieval, answers for.
+
+    ``cited`` is what retrieval already derived for this Answer, and it decides one thing: the
+    ``evidence:`` namespace is shared by both provenances, so an id retrieval has already claimed
+    belongs to the corpus and must not be claimed here as well. Two records for one id would collide
+    in the projection, and the corpus figure would be addressed as a Run-held Resource -- a route
+    that answers not-found, which turns a picture that used to render into one that does not.
+    """
+    return frozenset(_placed_evidence_ids(answer) - {str(image.get("id")) for image in cited})
+
+
 def held_evidence_images(
-    answer: str,
-    *,
-    cited: Sequence[Mapping[str, Any]] = (),
-    held: Collection[str],
-    run_id: str,
+    placed: Collection[str], *, held: Collection[str], run_id: str
 ) -> list[dict[str, Any]]:
-    """Return the Run-held images this Answer places, named by the Resource ids it writes.
+    """Return the Run-held images an Answer places, named by the Resource ids it writes.
 
     A corpus chunk is evidence because retrieval chose it. A screenshot, or a picture the Agent
     viewed on a page it fetched, is evidence because the Agent looked at it -- and until recently
@@ -85,26 +93,17 @@ def held_evidence_images(
     every page it read -- logos, thumbnails, furniture -- so admitting them all would bury the
     Answer, while naming one keeps the judgement where the reader's question was asked.
 
-    ``cited`` is what retrieval already derived for this Answer, and it decides one thing: the
-    ``evidence:`` namespace is shared by both provenances, so an id retrieval has already claimed
-    belongs to the corpus and must not be claimed here as well. Two records for one id would collide
-    in the projection, and the corpus figure would be addressed as a Run-held Resource -- a route
-    that answers not-found, which turns a picture that used to render into one that does not.
-
-    ``held`` is the ids of the images this Run attached for its Model, read from the rows its
-    run-resource route serves, so an admitted id is one a reader can open. The Model writes these ids
-    itself and can write one wrong, or one it only imagined; such an id gets no record, so the reader
-    sees the marker's alt text where a broken image would have been, and the id is logged against
-    ``run_id``.
+    ``held`` is the ids of the images this Run holds, read from the rows its run-resource route
+    serves, so an admitted id is one a reader can open. The Model writes these ids itself and can
+    write one wrong, or one it only imagined; such an id gets no record, so the reader sees the
+    marker's alt text where a broken image would have been, and the id is logged against ``run_id``.
     """
-    from_corpus = {str(image.get("id") or "") for image in cited if str(image.get("id") or "")}
-    placed = _placed_evidence_ids(answer) - from_corpus
-    admitted = placed & set(held)
-    if placed > admitted:
+    admitted = set(placed) & set(held)
+    if unknown := set(placed) - admitted:
         logger.warning(
             "Answer of run %s places evidence ids this Run holds no image for: %s",
             run_id,
-            ", ".join(sorted(placed - admitted)),
+            ", ".join(sorted(unknown)),
         )
     images: list[dict[str, Any]] = []
     for evidence_id in sorted(admitted):
@@ -119,6 +118,20 @@ def held_evidence_images(
             }
         )
     return images
+
+
+def held_image_placement(resource_id: str, label: str) -> str:
+    """The sentence a tool says beside an image it attached: what the Model writes to show it.
+
+    A Model handed a picture has no way to guess the placement grammar, and until it is told, all
+    it can do with the image is describe it. ``view`` and the browser's ``screenshot`` say this, and
+    ``held_evidence_images`` admits what the Answer then places.
+
+    The id named is the attachment's, so the reader is shown the pixels the Model was given, at the
+    size the Run decided, rather than the original the Run happened to fetch. ``label`` is the
+    caption the reader sees where the Model writes none of its own.
+    """
+    return f"To show the reader this image: ![{label}](evidence:{resource_id})"
 
 
 def _placed_evidence_ids(answer: str) -> set[str]:
@@ -140,4 +153,9 @@ def _public_render_url(value: str | None) -> str | None:
     return candidate if urlparse(candidate).scheme in {"http", "https"} else None
 
 
-__all__ = ["evidence_images_from_sources", "held_evidence_images"]
+__all__ = [
+    "evidence_images_from_sources",
+    "held_evidence_images",
+    "held_image_placement",
+    "placed_image_ids",
+]

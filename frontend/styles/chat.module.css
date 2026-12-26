@@ -194,11 +194,34 @@
 }
 
 .conversationLineage {
+  align-items: center;
   color: var(--color-text-muted);
+  display: flex;
+  flex-direction: column;
   font-size: var(--font-size-caption);
+  gap: var(--space-3xs);
   margin-bottom: var(--space-component);
-  overflow: hidden;
   text-align: center;
+}
+
+.lineageButton {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.childForks {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2xs);
+  justify-content: center;
+}
+
+.childForkButton {
+  max-width: 24ch;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

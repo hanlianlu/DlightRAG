@@ -3,7 +3,7 @@
 This document owns the personal MCP Connection contract: Settings management, credentials,
 catalogue publication, binding into Answer Runs, dispatch, resource reading, server
 instructions, OAuth and retention. [ADR 0012](adr/0012-personal-connections-and-hot-plug.md)
-records the decisions, including flat declaration and on-demand resources, and [Domain
+records the decisions, including how tools are declared and on-demand resources, and [Domain
 Language](domain-language.md#personal-connections) defines **Connection** and **MCP Resource**.
 
 ## Product contract
@@ -221,12 +221,14 @@ Publication names a tool `mcp__<connection>__<tool>`: `notion-search` under `Not
 
 ## Declaration
 
-Every enabled Connection's published definitions are pinned in the Agent Run Plan and declared whole on
-every request ([ADR 0012](adr/0012-personal-connections-and-hot-plug.md),
-[ADR 0015](adr/0015-prompt-prefix-stability-and-cache-anchored-accounting.md)): no search meta-tool,
-ranking, deferral or per-Run declaration budget. The product control is the Connection's enable switch,
-not a per-Run or per-tool filter, and Settings shows what a large catalogue costs on its card
-([Settings routes and UX](#settings-routes-and-ux)). Progressive discovery is declined.
+Every enabled Connection's published definitions are pinned in the Agent Run Plan. A request declares
+them all whole or, where the Run [loads tools when wanted](retrieval-answer.md#tools-loaded-when-wanted)
+([ADR 0137](adr/0137-seldom-used-tools-are-listed-by-name-and-loaded-when-wanted.md)), lists each by name and declares it once loaded
+([ADR 0012](adr/0012-personal-connections-and-hot-plug.md),
+[ADR 0015](adr/0015-prompt-prefix-stability-and-cache-anchored-accounting.md)). There is no search
+meta-tool, ranking or per-Run declaration budget. The product control is the Connection's enable switch,
+not a per-Run or per-tool filter, and Settings shows on its card what a large catalogue's definitions
+weigh ([Settings routes and UX](#settings-routes-and-ux)).
 
 ## Resources and server instructions
 
@@ -507,7 +509,8 @@ carries a token, code, secret, envelope, catalogue content, tool name, schema or
 
 In Settings:
 
-- Each card states the declaration cost (`≈ N tokens per request · M tools`; zh `≈ N 个 token/请求 · M 个工具`),
+- Each card states what the tool definitions weigh (`Tool definitions ≈ N tokens · M tools`; zh
+  `工具说明约 N 个 token · M 个工具`),
   a displayed cost, never a budget.
 - Turning a Connection on shows the whole-Connection warning once per session (not if one is already
   enabled) and sends `consent_version=1`. A status other than `ready` or `refreshing` is probed first; a

@@ -41,9 +41,9 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolExecute,
     ToolResult,
     ToolRuntime,
-    declaration_tokens,
 )
 from dlightrag.engine.ai.messages import ToolDefinition
+from dlightrag.engine.ai.tokens import declaration_tokens
 from dlightrag.engine.credential_cipher import CredentialCipher
 
 from .client_metadata import client_metadata_document, client_metadata_url

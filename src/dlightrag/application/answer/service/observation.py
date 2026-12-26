@@ -3,8 +3,8 @@
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
 from dlightrag.application.answer.service.contracts import (
@@ -56,7 +56,6 @@ from dlightrag.application.answer.views.timeline import (
     RunTimelinePosition,
     RunTimelineStep,
     agent_identities,
-    merge_steps,
     page_of,
     with_page_content,
 )
@@ -67,6 +66,26 @@ from dlightrag.application.answer.views.timeline_index import (
 )
 from dlightrag.engine.agent.skill_protection import ReaderView
 from dlightrag.engine.runtime.records import RunRecord
+
+
+@runtime_checkable
+class _DeltaTimelineStepReader(Protocol):
+    async def load_run_timeline_steps_delta(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        after_sequences: Mapping[str, int],
+        through_sequences: Mapping[str, int],
+    ) -> tuple[Mapping[str, Any], ...]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class StepSearchResult(RunStepSearch):
+    """RunStepSearch extended with match-centered snippets and whole-run per-agent hit counts."""
+
+    snippets: Mapping[tuple[str, int], str] = field(default_factory=dict)
+    agent_counts: Mapping[str, int] = field(default_factory=dict)
 
 
 class AnswerObservation:
@@ -362,11 +381,13 @@ class AnswerObservation:
         return await asyncio.to_thread(public_transcript_entry_detail, entry, reader=reader)
 
     async def _timeline_index(self, *, owner_id: str, run_id: str) -> TimelineIndex | None:
-        """The Run's whole timeline index, rebuilt only when the Run moved since it was derived.
+        """The Run's whole timeline index, extended incrementally when steps append.
 
         None when the Run is unknown: the version row is the owner-scoped existence check. Every
         page and the overview read from this one derivation, so they cannot disagree about which
-        steps the Run has, and a page costs its own entries rather than the whole Run.
+        steps the Run has, and a page costs its own entries rather than the whole Run. On live
+        polls where only new steps appended to existing Sessions, only the delta rows
+        (``sequence > cached_last_seq``) and their tool subjects are fetched and merged.
         """
         token_row = await self._store.load_run_timeline_token(owner_id=owner_id, run_id=run_id)
         if token_row is None:
@@ -375,6 +396,49 @@ class AnswerObservation:
         held = self._timeline_indexes.get(owner_id, run_id, token)
         if held is not None:
             return held
+
+        cached = self._timeline_indexes.peek(owner_id, run_id)
+        if cached is not None:
+            delta_cursors = cached.delta_cursors_for(token)
+            if delta_cursors == {}:
+                refreshed = cached.with_token(token)
+                self._timeline_indexes.put(owner_id, run_id, refreshed)
+                return refreshed
+            if delta_cursors is not None and isinstance(self._store, _DeltaTimelineStepReader):
+                through_sequences = {
+                    session_id: seq
+                    for session_id, seq in token.last_sequences
+                    if session_id in delta_cursors
+                }
+                delta_rows = await self._store.load_run_timeline_steps_delta(
+                    owner_id=owner_id,
+                    run_id=run_id,
+                    after_sequences=delta_cursors,
+                    through_sequences=through_sequences,
+                )
+                delta_call_ids = tuple(
+                    dict.fromkeys(
+                        str(row.get("call_id") or "") for row in delta_rows if row.get("call_id")
+                    )
+                )
+                delta_subjects = (
+                    await self._store.load_tool_subjects(
+                        owner_id=owner_id,
+                        run_id=run_id,
+                        call_ids=delta_call_ids,
+                    )
+                    if delta_call_ids
+                    else {}
+                )
+                merged = cached.apply_delta(
+                    token=token,
+                    delta_rows=delta_rows,
+                    delta_subjects=delta_subjects,
+                )
+                if merged is not None:
+                    self._timeline_indexes.put(owner_id, run_id, merged)
+                    return merged
+
         agents = agent_identities(
             tuple(
                 {"child_session_id": child_session_id, "objective": objective}
@@ -394,10 +458,11 @@ class AnswerObservation:
             if call_ids
             else {}
         )
-        index = TimelineIndex.build(
+        index = TimelineIndex.from_rows(
             token=token,
             agents=agents,
-            steps=merge_steps(agents=agents, rows=rows, subjects=subjects),
+            rows=rows,
+            subjects=subjects,
         )
         self._timeline_indexes.put(owner_id, run_id, index)
         return index
@@ -505,6 +570,8 @@ class AnswerObservation:
         matched = 0
         match = "all"
         shown: tuple[RunTimelineStep, ...] = ()
+        hit_snippets: dict[tuple[str, int], str] = {}
+        agent_counts: dict[str, int] = {}
         if words:
             searched = await self.search_traces(
                 owner_id=owner_id, run_id=run_id, query=words, reader=reader
@@ -512,13 +579,32 @@ class AnswerObservation:
             if searched is None:
                 return None
             terms, hits, _total, match = searched
-            keys = {(str(hit.get("agent") or MAIN_AGENT), int(hit["sequence"])) for hit in hits}
+            matched_keys: set[tuple[str, int]] = set()
+            for hit in hits:
+                key = (str(hit.get("agent") or MAIN_AGENT), int(hit["sequence"]))
+                matched_keys.add(key)
+                raw_snippet = hit.get("snippet")
+                if isinstance(raw_snippet, str) and raw_snippet.strip():
+                    hit_snippets[key] = raw_snippet
+            # Prefer the actionable step (say/answer/tool/instruction/delivery) when a message
+            # emits both a thinking step and an actionable step; allow a matching thinking step
+            # through when the entry has no other step (e.g. reasoning + tool-call turn).
+            non_thinking_keys = {
+                (step.agent, step.sequence)
+                for step in index.steps
+                if step.kind != "thinking" and (step.agent, step.sequence) in matched_keys
+            }
             shown = tuple(
                 step
                 for step in index.steps
-                if step.kind != "thinking" and (step.agent, step.sequence) in keys
+                if (step.agent, step.sequence) in matched_keys
+                and (
+                    step.kind != "thinking" or (step.agent, step.sequence) not in non_thinking_keys
+                )
             )
             matched = len(shown)
+            for step in shown:
+                agent_counts[step.agent] = agent_counts.get(step.agent, 0) + 1
         page, has_older = page_of(shown, limit=limit, before=before, agents=index.agents)
         # The roster's objective is reader text like any other: it is gated at emission, not when
         # the index was built, so a Skill root that becomes protected reaches a cached label too.
@@ -534,13 +620,20 @@ class AnswerObservation:
             # runs off the event loop.
             projected = await asyncio.to_thread(project_timeline_messages, messages, reader=reader)
             page = with_page_content(page, projected)
-        return RunStepSearch(
+        page_snippets = {
+            (step.agent, step.sequence): hit_snippets[(step.agent, step.sequence)]
+            for step in page
+            if (step.agent, step.sequence) in hit_snippets
+        }
+        return StepSearchResult(
             page=page,
             has_older=has_older,
             matched=matched,
             marks=index.marks,
             terms=terms,
             match=match,
+            snippets=page_snippets,
+            agent_counts=agent_counts,
         )
 
     async def search_traces(

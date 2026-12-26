@@ -8,6 +8,10 @@ PostgreSQL import it directly:
     from dlightrag_memory.postgres import PostgresMemoryStore
 """
 
-from dlightrag_memory._storage.pg import PostgresMemoryStore, embedding_column_dim
+from dlightrag_memory._storage.pg import (
+    EmbeddingRebuildStats,
+    PostgresMemoryStore,
+    embedding_column_dim,
+)
 
-__all__ = ["PostgresMemoryStore", "embedding_column_dim"]
+__all__ = ["EmbeddingRebuildStats", "PostgresMemoryStore", "embedding_column_dim"]

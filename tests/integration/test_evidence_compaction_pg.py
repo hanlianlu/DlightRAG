@@ -620,3 +620,26 @@ async def test_a_live_run_keeps_the_state_its_children_run_on(pool: Any) -> None
     child, operation, _ = await _child_state(pool, run_id)
     assert json.loads(child["host_state_json"]) != {}
     assert json.loads(operation["outcome_json"]) != {}
+
+
+async def test_single_row_finished_runs_are_stamped_compacted_so_sweeps_do_not_rescan_forever(
+    pool: Any,
+) -> None:
+    """A finished Run with only 1 evidence row leaves the unchecked compaction index after 1 pass."""
+    store = await _store(pool)
+    run_id, session_id = uuid.uuid7(), uuid.uuid7()
+    await _insert_run(pool, run_id, finished_minutes_ago=60)
+    await _insert_evidence(pool, run_id, session_id, 0, minutes_ago=30)
+
+    # No rows were slimmed (the single row is newest and stays whole), so return count is 0,
+    # yet evidence_compacted_at is stamped so future hourly sweeps skip this Run in O(1).
+    assert await store.compact_evidence_logs() == 0
+    async with pool.acquire() as conn:
+        stamped = await conn.fetchval(
+            "SELECT evidence_compacted_at FROM dlightrag_runs WHERE owner_id = $1 AND run_id = $2",
+            _OWNER,
+            run_id,
+        )
+    assert stamped is not None
+    rows = await _rows(pool, run_id)
+    assert len(rows) == 1 and rows[0]["content_slimmed"] is False

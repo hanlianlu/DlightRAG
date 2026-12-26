@@ -38,6 +38,7 @@ from dlightrag.engine.ai.bindings import (
 )
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
 from dlightrag.engine.ai.client_cache import Lease
+from dlightrag.engine.ai.concurrency import bounded_gather
 from dlightrag.engine.ai.fingerprints import model_invocation_fingerprint
 from dlightrag.engine.ai.settings import ModelRole
 from dlightrag.engine.ai.telemetry import Telemetry
@@ -52,7 +53,11 @@ from dlightrag.engine.rag.retrieval.models import (
     MetadataFilter,
     RetrievalOptions,
 )
-from dlightrag.engine.rag.retrieval.planner import RetrievalPlan, RetrievalPlanner
+from dlightrag.engine.rag.retrieval.planner import (
+    RetrievalPlan,
+    RetrievalPlanner,
+    normalize_keywords,
+)
 from dlightrag.engine.rag.retrieval.rerank import Reranker, RerankerSource
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
@@ -125,6 +130,9 @@ class RetrieveRequest:
     filters: MetadataFilter | None = None
     query_images: tuple[Mapping[str, Any], ...] = ()
     federated_rerank: bool = False
+    hl_keywords: tuple[str, ...] = ()
+    ll_keywords: tuple[str, ...] = ()
+    skip_planning: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,11 +273,22 @@ class RetrievalService:
         return self._planners.planner_for(bindings, model_profile)
 
     async def schema_for(self, workspaces: Sequence[str]) -> dict[str, Any]:
+        schema, _loaded = await self._schema_for_with_status(workspaces)
+        return schema
+
+    async def _schema_for_with_status(
+        self, workspaces: Sequence[str]
+    ) -> tuple[dict[str, Any], bool]:
+        """Fetch metadata schema and report whether the lookup succeeded (``schema_loaded``).
+
+        Distinguishing a failed lookup from a confirmed empty schema ensures transient DB hiccups
+        do not silently skip metadata-filter planning.
+        """
         key = tuple(sorted(workspaces))
         now = self._clock()
         cached = self._schema_cache.get(key)
         if cached is not None and now - cached[0] < 15.0:
-            return copy.deepcopy(cached[1])
+            return copy.deepcopy(cached[1]), True
         refresh = self._schema_refreshes.get(key)
         if refresh is None:
             refresh = asyncio.create_task(self._refresh_schema(key))
@@ -281,13 +300,13 @@ class RetrievalService:
             schema = await asyncio.shield(refresh)
         except Exception:
             logger.debug("Schema lookup failed for workspaces %s", key, exc_info=True)
-            return copy.deepcopy(cached[1]) if cached is not None else {}
+            return (copy.deepcopy(cached[1]) if cached is not None else {}), False
         if key not in self._schema_cache and len(self._schema_cache) >= 128:
             oldest = min(self._schema_cache, key=lambda item: self._schema_cache[item][0])
             self._schema_cache.pop(oldest, None)
         cached_schema = copy.deepcopy(schema)
         self._schema_cache[key] = (self._clock(), cached_schema)
-        return copy.deepcopy(cached_schema)
+        return copy.deepcopy(cached_schema), True
 
     async def _refresh_schema(self, key: tuple[str, ...]) -> dict[str, Any]:
         return await self._schema_lookup(key)
@@ -452,6 +471,9 @@ class RetrievalService:
             if request.filters is not None
             else None
         )
+        hl_keywords = normalize_keywords(request.hl_keywords)
+        ll_keywords = normalize_keywords(request.ll_keywords)
+        skip_planning = bool(request.skip_planning)
         normalized_request = {
             "query": request.query,
             "workspaces": list(workspaces),
@@ -460,6 +482,9 @@ class RetrievalService:
             "federated_rerank": bool(request.federated_rerank),
             "filters": filters,
             "bm25_query": (request.bm25_query or "").strip() or None,
+            "hl_keywords": list(hl_keywords),
+            "ll_keywords": list(ll_keywords),
+            "skip_planning": skip_planning,
             "query_images": [dict(image) for image in images],
         }
         fingerprint = run_request_fingerprint(normalized_request)
@@ -488,6 +513,9 @@ class RetrievalService:
                 context_policy_revision=CONTEXT_POLICY_REVISION,
                 model_bindings_revision=bindings.revision,
                 idempotency_fingerprint=fingerprint,
+                hl_keywords=hl_keywords,
+                ll_keywords=ll_keywords,
+                skip_planning=skip_planning,
             )
 
         accepted_input = {
@@ -613,6 +641,9 @@ class RetrievalService:
         retrieval: RetrievalOptions = RetrievalOptions(),
         bm25_query: str | None = None,
         filters: MetadataFilter | None = None,
+        hl_keywords: Sequence[str] = (),
+        ll_keywords: Sequence[str] = (),
+        skip_planning: bool = False,
         query_images: Sequence[Mapping[str, Any]] = (),
         image_descriptions: Sequence[str] = (),
         model_profile: ModelProfile | None = None,
@@ -626,10 +657,12 @@ class RetrievalService:
         top_k = retrieval.top_k
         chunk_top_k = retrieval.chunk_top_k
         federated_rerank = retrieval.federated_rerank
+        caller_hl = normalize_keywords(hl_keywords)
+        caller_ll = normalize_keywords(ll_keywords)
+        has_both_caller_keywords = bool(caller_hl and caller_ll)
         reranker_lease = await self._resolve_reranker(bindings)
         try:
             reranker = reranker_lease.client if reranker_lease is not None else None
-            active_planner = planner or self.planner_for(bindings, model_profile)
             async with self._telemetry.observe(
                 "plan-retrieval",
                 input={"query": query},
@@ -638,13 +671,37 @@ class RetrievalService:
                     "history_messages": len(conversation_history or ()),
                 },
             ) as planning_observation:
-                schema = await self.schema_for(workspaces)
-                plan: RetrievalPlan = await active_planner.plan(
-                    query,
-                    conversation_history=conversation_history,
-                    schema=schema,
-                    current_image_descriptions=list(image_descriptions) or None,
-                )
+                plan: RetrievalPlan | None = None
+                if skip_planning or (has_both_caller_keywords and filters is not None):
+                    plan = RetrievalPlan.skipped(
+                        query,
+                        bm25_query=bm25_query,
+                        hl_keywords=caller_hl,
+                        ll_keywords=caller_ll,
+                        metadata_filter=filters,
+                        metadata_filter_source="explicit" if filters is not None else None,
+                    )
+                else:
+                    schema, schema_loaded = await self._schema_for_with_status(workspaces)
+                    if (
+                        has_both_caller_keywords
+                        and schema_loaded
+                        and not _schema_has_filters(schema)
+                    ):
+                        plan = RetrievalPlan.skipped(
+                            query,
+                            bm25_query=bm25_query,
+                            hl_keywords=caller_hl,
+                            ll_keywords=caller_ll,
+                        )
+                    else:
+                        active_planner = planner or self.planner_for(bindings, model_profile)
+                        plan = await active_planner.plan(
+                            query,
+                            conversation_history=conversation_history,
+                            schema=schema,
+                            current_image_descriptions=list(image_descriptions) or None,
+                        )
                 planning_observation.update(
                     output={
                         "standalone_query": plan.standalone_query,
@@ -694,6 +751,14 @@ class RetrievalService:
             effective_bm25_query = (bm25_query or "").strip() or plan.bm25_query
             if effective_bm25_query is not None:
                 kwargs["bm25_query"] = effective_bm25_query
+            plan_hl = normalize_keywords(getattr(plan, "hl_keywords", ()))
+            plan_ll = normalize_keywords(getattr(plan, "ll_keywords", ()))
+            effective_hl_keywords = caller_hl or plan_hl
+            effective_ll_keywords = caller_ll or plan_ll
+            if effective_hl_keywords:
+                kwargs["hl_keywords"] = effective_hl_keywords
+            if effective_ll_keywords:
+                kwargs["ll_keywords"] = effective_ll_keywords
 
             # LightRAG's embedding and keyword calls inside the search run on the revision this
             # Run pinned: its dispatchers read it from the context the search runs in.
@@ -726,18 +791,26 @@ class RetrievalService:
                                 self._settings.federation_min_chunks_per_workspace
                             ),
                         )
+                        federated_reranker_fn = (
+                            reranker.func if federated_rerank and reranker is not None else None
+                        )
+                        workspace_kwargs = {
+                            key: value for key, value in kwargs.items() if key != "chunk_top_k"
+                        }
+                        if federated_reranker_fn is not None:
+                            # Single-pass federated reranking: each workspace returns its
+                            # RRF-ranked candidate pool without spending N extra rerank passes.
+                            workspace_kwargs["rerank"] = None
                         result = await federated_retrieve(
                             plan.standalone_query,
                             list(workspaces),
                             self._acquire,
                             policy=policy,
-                            reranker=reranker.func
-                            if federated_rerank and reranker is not None
-                            else None,
+                            reranker=federated_reranker_fn,
                             max_concurrency=self._settings.workspace_fanout_concurrency,
                             query_image_blocks=visual_blocks,
                             prepare_visual_query=_prepare_visual if visual_blocks else None,
-                            **{key: value for key, value in kwargs.items() if key != "chunk_top_k"},
+                            **workspace_kwargs,
                         )
                         if federated_rerank and reranker is None:
                             result.trace["federated_rerank_unavailable"] = True
@@ -756,6 +829,70 @@ class RetrievalService:
         finally:
             if reranker_lease is not None:
                 reranker_lease.release()
+
+    async def read_passage(
+        self,
+        *,
+        workspaces: Sequence[str],
+        chunk_id: str | None = None,
+        workspace: str | None = None,
+        full_doc_id: str | None = None,
+        chunk_order_index: int | None = None,
+        window: int = 2,
+    ) -> RetrievalResult:
+        """Expand adjacent chunks around a corpus target within authorized workspaces."""
+        if self._closed:
+            raise CorpusUnavailableError("Retrieval service is closed")
+        authorized = tuple(workspaces)
+        if not authorized:
+            raise ValueError("At least one canonical workspace is required")
+        if workspace is not None:
+            if workspace not in authorized:
+                raise RetrievalInputError(
+                    f"Workspace {workspace!r} is not in this request's authorized workspaces"
+                )
+            targets: tuple[str, ...] = (workspace,)
+        else:
+            targets = authorized
+
+        async def _read_one(ws: str) -> RetrievalResult:
+            runtime = await self._acquire(ws)
+            return await runtime.aread_passage(
+                chunk_id=chunk_id,
+                full_doc_id=full_doc_id,
+                chunk_order_index=chunk_order_index,
+                window=window,
+            )
+
+        if len(targets) == 1:
+            return await _read_one(targets[0])
+
+        outcomes = await bounded_gather(
+            [_read_one(ws) for ws in targets],
+            max_concurrent=self._settings.workspace_fanout_concurrency,
+            task_name="read-corpus-passage",
+        )
+        first_error: Exception | None = None
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                if first_error is None:
+                    first_error = outcome
+                continue
+            if outcome.contexts.get("chunks"):
+                return outcome
+        if first_error is not None and all(isinstance(item, Exception) for item in outcomes):
+            raise first_error
+        return RetrievalResult(
+            trace={
+                "workspaces": list(targets),
+                "passage_read": True,
+                "anchor_chunk_id": chunk_id,
+                "full_doc_id": full_doc_id,
+                "chunk_order_index": chunk_order_index,
+                "window": window,
+                "returned_chunk_count": 0,
+            }
+        )
 
     async def aclose(self) -> None:
         close_task = self._close_task
@@ -827,6 +964,12 @@ def _query_image_hexdigest(blocks: Sequence[Mapping[str, Any]]) -> str:
 
 def _positive_int_or_none(value: int | None) -> int | None:
     return value if value is not None and value > 0 else None
+
+
+def _schema_has_filters(schema: Mapping[str, Any] | None) -> bool:
+    if not schema:
+        return False
+    return bool(schema.get("filters") or schema.get("custom_keys"))
 
 
 def _context_output(contexts: PublicContexts) -> dict[str, int]:

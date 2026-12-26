@@ -129,6 +129,9 @@ def staging_partition_name(table_name: str, workspace: str) -> str:
     return f"s_{parent_digest}_w_{workspace_digest}"
 
 
+_UNSET = object()
+
+
 class PGPromotionWorker:
     """Leased background driver for automatic hot-workspace promotion."""
 
@@ -140,6 +143,8 @@ class PGPromotionWorker:
         lease_seconds: int = 1800,
         retry_backoff_seconds: int = 600,
         claim_poll_seconds: float = 5.0,
+        doc_threshold: int | None | object = _UNSET,
+        chunk_threshold: int | None | object = _UNSET,
     ) -> None:
         if lease_seconds < 1:
             raise ValueError("lease_seconds must be positive")
@@ -152,13 +157,27 @@ class PGPromotionWorker:
         self._lease_seconds = lease_seconds
         self._retry_backoff_seconds = retry_backoff_seconds
         self._claim_poll_seconds = claim_poll_seconds
+        self._polling_enabled = not (doc_threshold is None and chunk_threshold is None)
+        self._logged_disabled = False
         self._owner = f"dlightrag-promotion-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self._task: asyncio.Task[None] | None = None
         self._closing = False
         self._current_attempt_gated = False
 
     def start(self) -> None:
-        """Begin the background claim loop (idempotent)."""
+        """Begin the background claim loop (idempotent).
+
+        When both promotion thresholds are explicitly disabled (``None``), skip
+        the periodic PostgreSQL poll loop altogether and log once at startup.
+        """
+        if not self._polling_enabled:
+            if not self._logged_disabled:
+                self._logged_disabled = True
+                logger.info(
+                    "Automatic workspace promotion disabled (both doc_threshold and "
+                    "chunk_threshold are None); skipping promotion poll loop"
+                )
+            return
         if self._task is not None and not self._task.done():
             return
         self._closing = False

@@ -125,6 +125,9 @@ class RetrievalRunInput:
     #: Every Run carries one: acceptance is refused where the deployment has none to pin.
     model_bindings_revision: str
     idempotency_fingerprint: str
+    hl_keywords: tuple[str, ...] = ()
+    ll_keywords: tuple[str, ...] = ()
+    skip_planning: bool = False
 
     def as_request(self) -> dict[str, Any]:
         return {
@@ -135,6 +138,9 @@ class RetrievalRunInput:
             "federated_rerank": self.retrieval.federated_rerank,
             "bm25_query": self.bm25_query,
             "filters": dict(self.filters) if self.filters is not None else None,
+            "hl_keywords": list(self.hl_keywords),
+            "ll_keywords": list(self.ll_keywords),
+            "skip_planning": bool(self.skip_planning),
             "query_images": [dict(image) for image in self.query_images],
             "pinned_models": [model.as_json() for model in self.pinned_models],
             "context_policy_revision": self.context_policy_revision,
@@ -153,6 +159,9 @@ class RetrievalRunInput:
         raw_pins = prepared.get("pinned_models")
         raw_workspaces = prepared.get("workspaces")
         raw_images = prepared.get("query_images")
+        raw_hl = prepared.get("hl_keywords")
+        raw_ll = prepared.get("ll_keywords")
+        raw_skip_planning = prepared.get("skip_planning", False)
         try:
             if not isinstance(raw_pins, list) or not all(
                 isinstance(item, Mapping) for item in raw_pins
@@ -168,6 +177,16 @@ class RetrievalRunInput:
                 isinstance(image, Mapping) for image in raw_images
             ):
                 raise ValueError("query_images must be an array of objects")
+            if raw_hl is not None and (
+                not isinstance(raw_hl, list) or not all(isinstance(item, str) for item in raw_hl)
+            ):
+                raise ValueError("hl_keywords must be an array of strings")
+            if raw_ll is not None and (
+                not isinstance(raw_ll, list) or not all(isinstance(item, str) for item in raw_ll)
+            ):
+                raise ValueError("ll_keywords must be an array of strings")
+            if type(raw_skip_planning) is not bool:
+                raise ValueError("skip_planning must be a boolean")
             if not isinstance(prepared.get("query"), str) or not str(prepared["query"]).strip():
                 raise ValueError("query must be non-empty")
             pins = tuple(PinnedRetrievalModel.from_json(item) for item in raw_pins)
@@ -204,6 +223,9 @@ class RetrievalRunInput:
             context_policy_revision=revision,
             model_bindings_revision=bindings_revision,
             idempotency_fingerprint=fingerprint,
+            hl_keywords=tuple(item for item in (raw_hl or ()) if item.strip()),
+            ll_keywords=tuple(item for item in (raw_ll or ()) if item.strip()),
+            skip_planning=raw_skip_planning,
         )
 
     def model_profile(self, role: str) -> ModelProfile | None:
@@ -255,6 +277,9 @@ class RetrievalOperation(Protocol):
         retrieval: RetrievalOptions,
         bm25_query: str | None = None,
         filters: MetadataFilter | None = None,
+        hl_keywords: Sequence[str] = (),
+        ll_keywords: Sequence[str] = (),
+        skip_planning: bool = False,
         query_images: Sequence[Mapping[str, Any]] = (),
         image_descriptions: Sequence[str] = (),
         model_profile: ModelProfile | None = None,
@@ -346,6 +371,9 @@ class RetrievalExecutor:
                         if run_input.filters is not None
                         else None
                     ),
+                    hl_keywords=run_input.hl_keywords,
+                    ll_keywords=run_input.ll_keywords,
+                    skip_planning=run_input.skip_planning,
                     query_images=images,
                     image_descriptions=descriptions,
                     model_profile=run_input.model_profile("extract"),

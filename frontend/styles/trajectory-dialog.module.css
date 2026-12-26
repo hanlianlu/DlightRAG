@@ -431,8 +431,12 @@
   }
 
   .treeScopeNote {
+    align-items: center;
+    display: flex;
     flex: 1 0 100%;
+    flex-wrap: wrap;
     font-variant-numeric: tabular-nums;
+    gap: var(--space-tight);
     margin: 0;
   }
 

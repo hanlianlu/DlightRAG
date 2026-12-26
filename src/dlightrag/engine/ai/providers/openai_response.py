@@ -7,12 +7,15 @@ import json
 import logging
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import aclosing
+from contextlib import aclosing, suppress
+from itertools import islice
 from typing import Any
 
 from openai import APIStatusError
 
 from dlightrag.engine.ai.messages import (
+    LOAD_TOOLS,
+    LOADED_TOOLS,
     AssistantTurn,
     ToolCall,
     ToolChoice,
@@ -194,6 +197,45 @@ def _canonical_tool_call(raw: object) -> dict[str, str]:
     }
 
 
+def _definitions_brought(
+    messages: list[dict[str, Any]],
+    turn: int,
+    calls: list[dict[str, str]],
+) -> dict[str, list[dict[str, Any]]]:
+    """What each load of the assistant turn at ``turn`` brought, by call id: the definitions its
+    Tool message carries (ADR 0137)."""
+    loads = {call["call_id"] for call in calls if call["name"] == LOAD_TOOLS}
+    brought: dict[str, list[dict[str, Any]]] = {}
+    if not loads:
+        return brought
+    for message in islice(messages, turn + 1, None):
+        if message.get("role") != "tool":
+            break
+        if message.get("tool_call_id") in loads and message.get(LOADED_TOOLS):
+            brought[str(message["tool_call_id"])] = message[LOADED_TOOLS]
+    return brought
+
+
+def _tool_search_call(call: Mapping[str, Any]) -> dict[str, Any]:
+    """A load that brought definitions, in the wire's own form of the call."""
+    return {
+        "type": "tool_search_call",
+        "call_id": call["call_id"],
+        "execution": "client",
+        "arguments": json.loads(call["arguments"]),
+    }
+
+
+def _tool_search_output(call_id: str, definitions: list[dict[str, Any]]) -> dict[str, Any]:
+    """The definitions a load brought; the item has no field for the text of its result."""
+    return {
+        "type": "tool_search_output",
+        "call_id": call_id,
+        "execution": "client",
+        "tools": _response_tools([ToolDefinition(**definition) for definition in definitions]),
+    }
+
+
 def _plain_json(value: Any) -> Any:
     dump = getattr(value, "model_dump", None)
     if callable(dump):
@@ -224,6 +266,36 @@ def _item_value(item: object, key: str) -> Any:
     if isinstance(item, Mapping):
         return item.get(key)
     return getattr(item, key, None)
+
+
+def _output_item(item: object) -> object:
+    """One output item as everything past this edge reads it.
+
+    A client-executed tool search call is an ordinary call of ``load_tools``, so no ``ToolCall``,
+    replay item or stored row holds the wire's own type, and a release that does not know it reads
+    what is stored. The item's own id is left out, since it is of another kind.
+    """
+    if _item_type(item) != "tool_search_call":
+        return item
+    search = _plain_json(item)
+    arguments = search.get("arguments")
+    if isinstance(arguments, str):
+        # Text that is no JSON stays as it came, and is refused as any call's arguments are.
+        with suppress(json.JSONDecodeError):
+            arguments = json.loads(arguments)
+    if not isinstance(arguments, str):
+        arguments = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return {
+        "type": "function_call",
+        "call_id": search.get("call_id"),
+        "name": LOAD_TOOLS,
+        "arguments": arguments,
+        **({"status": search["status"]} if "status" in search else {}),
+    }
+
+
+def _output_items(response: Any) -> list[object]:
+    return [_output_item(item) for item in getattr(response, "output", None) or ()]
 
 
 def _message_text(item: object) -> tuple[str, tuple[str, ...]]:
@@ -293,7 +365,7 @@ def _response_parts(
     reasoning: list[str] = []
     calls: list[ToolCall] = []
     refusals: list[str] = []
-    for item in getattr(response, "output", None) or ():
+    for item in _output_items(response):
         item_type = _item_type(item)
         if item_type == "message":
             item_text, item_refusals = _message_text(item)
@@ -330,7 +402,7 @@ def _validate_finalized_item(item: Mapping[str, Any]) -> None:
 
 def _finalized_output_items(response: Any) -> list[dict[str, Any]]:
     finalized: list[dict[str, Any]] = []
-    for raw in getattr(response, "output", None) or ():
+    for raw in _output_items(response):
         item = _plain_json(raw)
         if not isinstance(item, dict):
             raise ResponseStatusError("Response output item is malformed")
@@ -387,14 +459,18 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Project complete canonical local context into stateless Response items."""
     projected: list[dict[str, Any]] = []
     pending_calls: set[str] = set()
-    for message in messages:
+    #: The current turn's loads that brought definitions, which go in the wire's own form.
+    brought: dict[str, list[dict[str, Any]]] = {}
+    for turn, message in enumerate(messages):
         role = message.get("role")
         if role == "tool":
             call_id = message.get("tool_call_id")
             if not isinstance(call_id, str) or call_id not in pending_calls:
                 raise ResponseRequestError("Response Tool output requires a matching function call")
             projected.append(
-                {
+                _tool_search_output(call_id, brought[call_id])
+                if call_id in brought
+                else {
                     "type": "function_call_output",
                     "call_id": call_id,
                     "output": _response_tool_output(message),
@@ -427,13 +503,20 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         call_ids = [call["call_id"] for call in calls]
         if len(call_ids) != len(set(call_ids)):
             raise ResponseRequestError("Response Tool call ids must be unique")
+        brought = _definitions_brought(messages, turn, calls)
         if message.get("provider_state") is not None:
-            projected.extend(_native_replay_items(message))
+            items = _native_replay_items(message)
         else:
             content = _response_content(message.get("content", ""))
             if content or not calls:
                 projected.append({"role": "assistant", "content": content})
-            projected.extend(calls)
+            items = calls
+        projected.extend(
+            _tool_search_call(item)
+            if item.get("type") == "function_call" and item.get("call_id") in brought
+            else item
+            for item in items
+        )
         pending_calls.update(call_ids)
     if pending_calls:
         raise ResponseRequestError("Response function calls are missing Tool outputs")
@@ -545,8 +628,16 @@ def _assistant_turn(response: Any) -> AssistantTurn:
 
 
 def _response_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
+    """The tools as the wire declares them; the loader is the wire's own client-executed search."""
     return [
         {
+            "type": "tool_search",
+            "execution": "client",
+            "description": tool.description,
+            "parameters": tool.parameters,
+        }
+        if tool.name == LOAD_TOOLS
+        else {
             "type": "function",
             "name": tool.name,
             "description": tool.description,
@@ -684,7 +775,7 @@ class _ResponseStreamAccumulator:
     def _accept_output_item(self, event: Any, *, done: bool) -> None:
         index = self._output_index(event)
         raw_item = getattr(event, "item", None)
-        item = _plain_json(raw_item)
+        item = _plain_json(_output_item(raw_item))
         if not isinstance(item, dict):
             raise ResponseStatusError("Response stream output item is malformed")
         item_id = item.get("id")
@@ -701,7 +792,9 @@ class _ResponseStreamAccumulator:
                 self._incomplete_done_items.add(index)
                 return
             _validate_finalized_item(item)
-            if item_type == "function_call":
+            # A search call's arguments were written again at the edge, so they are not its
+            # deltas' bytes; the terminal response is still held to this item.
+            if item_type == "function_call" and _item_type(raw_item) == "function_call":
                 encoded = item.get("arguments")
                 deltas = self._argument_deltas.get(index)
                 if deltas is not None and "".join(deltas) != encoded:

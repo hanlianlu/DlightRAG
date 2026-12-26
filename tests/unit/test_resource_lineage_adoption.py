@@ -91,7 +91,7 @@ class Recorder:
         self.lands_then_fails: BaseException | None = None
 
     async def record(
-        self, resources: tuple[ResourceAttachmentBytes, ...], owner: ResourceEffectOwner
+        self, resources: tuple[ResourceAttachmentBytes, ...], owner: ResourceEffectOwner | None
     ) -> None:
         del owner
         # A durable write yields, so another call can run while it is in flight.

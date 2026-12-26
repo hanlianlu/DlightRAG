@@ -11,6 +11,13 @@ from dlightrag.engine.ai.provenance import ModelCall
 type ToolChoice = Literal["auto", "required", "none"]
 type ToolStopReason = Literal["stop", "length", "tool_use"]
 
+#: The one Tool that brings the definitions of others (ADR 0137). A wire that has its own form for that
+#: sends it so.
+LOAD_TOOLS = "load_tools"
+#: The key of a Tool message that carries the definitions its call brought, each a
+#: ``{"name", "description", "parameters"}`` object.
+LOADED_TOOLS = "loaded_tools"
+
 
 class ToolCallingUnavailableError(RuntimeError):
     """Raised when the configured query model cannot execute tool turns."""
@@ -130,6 +137,8 @@ class AssistantTurn:
 
 
 __all__ = [
+    "LOADED_TOOLS",
+    "LOAD_TOOLS",
     "AssistantTurn",
     "ToolCall",
     "ToolCallingUnavailableError",

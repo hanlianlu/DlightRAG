@@ -40,6 +40,8 @@ function makeSummary(id: string, title: string, updatedAt: string): Conversation
     forkedFromConversationId: null,
     forkedFromTitle: null,
     schedule: null,
+    goalPhase: null,
+    goalObjective: null,
   };
 }
 
@@ -337,4 +339,46 @@ it('filters conversations by title in real time, shows empty search state, and c
   input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
   await sidebar.updateComplete;
   expect(input.value).to.equal('');
+});
+
+it('shows quick Goals filter tabs when active/paused/failed Goals exist and filters the list cleanly', async () => {
+  const handles = createAppHandles();
+  handles.conversations.upsertSummary({
+    ...makeSummary('c-1', 'Monitoring Competitor Filings', '2026-01-03T00:00:00Z'),
+    goalPhase: 'active',
+    goalObjective: 'Track every 10-Q release',
+  });
+  handles.conversations.upsertSummary({
+    ...makeSummary('c-2', 'Paused Migration', '2026-01-02T00:00:00Z'),
+    goalPhase: 'paused',
+    goalObjective: 'Wait for schema review',
+  });
+  handles.conversations.upsertSummary(makeSummary('c-3', 'Regular Question', '2026-01-01T00:00:00Z'));
+
+  const sidebar = document.createElement('dl-conversation-sidebar') as DlConversationSidebar;
+  sidebar.handles = handles;
+  sidebar.enabled = true;
+  document.body.appendChild(sidebar);
+  await sidebar.updateComplete;
+  await sidebar.querySelector('dl-conversation-list')?.updateComplete;
+
+  const goalsTab = sidebar.querySelector<HTMLButtonElement>('[data-goals-filter="goals"]')!;
+  const allTab = sidebar.querySelector<HTMLButtonElement>('[data-goals-filter="all"]')!;
+  expect(goalsTab.textContent?.trim()).to.equal('Goals (2)');
+  expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(3);
+
+  goalsTab.click();
+  await sidebar.updateComplete;
+  await sidebar.querySelector('dl-conversation-list')?.updateComplete;
+  expect(goalsTab.getAttribute('aria-selected')).to.equal('true');
+  expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(2);
+  expect(sidebar.textContent).to.contain('Monitoring Competitor Filings');
+  expect(sidebar.textContent).to.contain('Paused Migration');
+  expect(sidebar.textContent).to.not.contain('Regular Question');
+
+  allTab.click();
+  await sidebar.updateComplete;
+  await sidebar.querySelector('dl-conversation-list')?.updateComplete;
+  expect(allTab.getAttribute('aria-selected')).to.equal('true');
+  expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(3);
 });

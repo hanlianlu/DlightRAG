@@ -266,9 +266,84 @@ describe('Wide Trajectory Inspector dialog', () => {
       presentation: null,
     });
     await waitFor(() => host.querySelector('[data-trajectory-live]') !== null);
+    expect(host.querySelector('dl-live-elapsed')?.getAttribute('mode')).to.equal('elapsed');
     await waitFor(() => host.querySelector('[data-trajectory-step="tool:c-live"]') !== null, 4000);
     expect(polls).to.be.greaterThan(0);
     expect(host.querySelector('[data-trajectory-detail="tool:c-live"]')?.textContent).to.include('Throughput 1.89M');
+  });
+
+  it('shows earlier-steps banner with Jump to latest when sequence-anchored and clears hasNewer on reload', async () => {
+    const baseSource = sourceFor('run-anchored', answeredTurn({state: 'succeeded'})).source;
+    const anchoredSource = {
+      ...baseSource,
+      activity: async (_agent: string | null, cursor: string | null) => {
+        if (cursor === null) {
+          return {
+            messages: Array.from({length: 20}, (_, i) => ({
+              sequence: 981 + i,
+              role: 'assistant' as const,
+              content: `head step ${981 + i}`,
+              agent: RUN_AGENT,
+              agentLabel: null,
+              snippet: '',
+              at: '2026-10-05T12:00:00.000Z',
+              reasoning: '',
+              toolCalls: [],
+              toolCallId: '',
+              name: '',
+              isError: false,
+            })),
+            nextCursor: '981',
+            running: false,
+            counts: {all: 1000, tools: 0, thinking: 0, failed: 0, compaction: 0},
+          };
+        }
+        const before = Number(cursor);
+        const start = Math.max(1, before - 20);
+        return {
+          messages: Array.from({length: before - start}, (_, i) => ({
+            sequence: start + i,
+            role: 'assistant' as const,
+            content: `early step ${start + i}`,
+            agent: RUN_AGENT,
+            agentLabel: null,
+            snippet: '',
+            at: '2026-10-05T11:00:00.000Z',
+            reasoning: '',
+            toolCalls: [],
+            toolCallId: '',
+            name: '',
+            isError: false,
+          })),
+          nextCursor: start > 1 ? String(start) : null,
+          running: false,
+          counts: {all: 1000, tools: 0, thinking: 0, failed: 0, compaction: 0},
+        };
+      },
+      entryDetail: undefined,
+    };
+
+    const host = document.createElement('dl-trajectory-dialog') as DlTrajectoryDialog;
+    document.body.append(host);
+    await host.open({
+      source: anchoredSource,
+      agent: RUN_AGENT,
+      entries: [],
+      run: {status: 'succeeded', startedAt: '2026-10-05T11:00:00Z', finishedAt: '2026-10-05T12:00:00Z'},
+      overview: null,
+      presentation: null,
+      focusSequence: 12,
+    });
+
+    await waitFor(() => host.querySelector('[data-trajectory-anchored="true"]') !== null);
+    const scopeText = host.querySelector('[data-trajectory-scope]')?.textContent ?? '';
+    expect(scopeText).to.include('Showing earlier steps');
+    expect(scopeText).to.not.include('Showing latest');
+
+    host.querySelector<HTMLButtonElement>('[data-jump-latest]')!.click();
+    await waitFor(() => host.querySelector('[data-trajectory-anchored="true"]') === null);
+    await waitFor(() => (host.textContent ?? '').includes('head step 1000'));
+    expect(host.querySelector('[data-trajectory-scope]')?.textContent ?? '').to.include('Showing latest');
   });
 
   it('jumps from a Run overview tool finding by tool_result sequence straight to that exact tool step', async () => {

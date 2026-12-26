@@ -369,11 +369,33 @@ def test_the_answer_label_follows_the_gate_attestation_not_the_reads_or_the_veri
     assert verified is not None
     assert verified.unsealed_labels == (_LABEL,)  # a clean verifier run is not a seal
 
-    ledger.record_sealed_attestation(_SKILL)
+    ledger.record_sealed_attestation(_SKILL, "artifact-case")
     sealed = ledger.preview()
     assert sealed is not None
     assert sealed.unsealed_labels == ()
     assert sealed.sealed_attested == (_SKILL,)
+
+
+def test_a_refused_attested_file_takes_the_attestation_back_until_the_gate_attests_again() -> None:
+    ledger = DeliveryLedger()
+    ledger.record_load(
+        skill=_SKILL,
+        verifier=_VERIFIER,
+        required_reads=(),
+        sealed_artifact=_SEALED_DECLARATION,
+    )
+    ledger.record_sealed_attestation(_SKILL, "artifact-case")
+    assert ledger.withdraw_attestations({"artifact-page"}) == ()
+
+    assert ledger.withdraw_attestations({"artifact-case"}) == (_LABEL,)
+    # Said again for the answer that settles, whatever is refused by then.
+    assert ledger.withdraw_attestations(()) == (_LABEL,)
+    withdrawn = ledger.preview()
+    assert withdrawn is not None
+    assert withdrawn.unsealed_labels == (_LABEL,)
+
+    ledger.record_sealed_attestation(_SKILL, "artifact-case")
+    assert ledger.withdraw_attestations(()) == ()
 
 
 def test_a_gate_refusal_is_a_finding_and_a_later_attestation_supersedes_it() -> None:
@@ -400,7 +422,7 @@ def test_a_gate_refusal_is_a_finding_and_a_later_attestation_supersedes_it() -> 
     assert refused.unsealed_labels == (_LABEL,)
     assert "gate refused case.json" in refused.text()
 
-    ledger.record_sealed_attestation(_SKILL)
+    ledger.record_sealed_attestation(_SKILL, "artifact-case")
     repaired = ledger.preview()
     assert repaired is not None
     assert repaired.sealed_refused == ()

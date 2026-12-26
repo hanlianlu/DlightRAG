@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from dlightrag.application.answer.context import ContextAssembler
+from dlightrag.engine.agent.run.children.persistence import InMemoryChildStore
 from dlightrag.engine.agent.run.children.runner import run_child_session
 from dlightrag.engine.agent.run.children.subagents import (
     AskParentInput,
@@ -133,11 +134,13 @@ async def test_ask_parent_persists_correlates_and_waits_without_provider_polling
         parent_session_id=parent_id,
         owner_id="owner",
         run_id=SessionId.new().value,
-        load_child=load_child,
-        create_guidance=create,
-        wait_guidance=wait,
-        load_guidance=lambda **_kwargs: wait(),
-        expire_guidance=expire,
+        store=InMemoryChildStore(
+            on_load_child=load_child,
+            on_create_guidance=create,
+            on_wait_guidance=wait,
+            on_load_guidance=lambda **_kwargs: wait(),
+            on_expire_guidance=expire,
+        ),
     )
     tool = child_guidance_tools(host=host)[0]
     result = await tool.execute(
@@ -183,11 +186,13 @@ async def test_ask_parent_expiry_race_with_reply_does_not_treat_false_as_lease_l
         parent_session_id=parent_id,
         owner_id="owner",
         run_id=SessionId.new().value,
-        load_child=load_child,
-        create_guidance=create,
-        wait_guidance=AsyncMock(side_effect=AssertionError("reply race must not wait")),
-        load_guidance=load_guidance,
-        expire_guidance=expire,
+        store=InMemoryChildStore(
+            on_load_child=load_child,
+            on_create_guidance=create,
+            on_wait_guidance=AsyncMock(side_effect=AssertionError("reply race must not wait")),
+            on_load_guidance=load_guidance,
+            on_expire_guidance=expire,
+        ),
     )
     result = await child_guidance_tools(host=host)[0].execute(
         AskParentInput(question="Which source?"),
@@ -224,11 +229,13 @@ async def test_ask_parent_expiry_false_while_pending_is_lease_loss() -> None:
         parent_session_id=parent_id,
         owner_id="owner",
         run_id=SessionId.new().value,
-        load_child=load_child,
-        create_guidance=create,
-        wait_guidance=AsyncMock(side_effect=AssertionError("lost fence must not wait")),
-        load_guidance=load_guidance,
-        expire_guidance=expire,
+        store=InMemoryChildStore(
+            on_load_child=load_child,
+            on_create_guidance=create,
+            on_wait_guidance=AsyncMock(side_effect=AssertionError("lost fence must not wait")),
+            on_load_guidance=load_guidance,
+            on_expire_guidance=expire,
+        ),
     )
     with pytest.raises(LeaseLostError):
         await child_guidance_tools(host=host)[0].execute(
@@ -269,11 +276,13 @@ async def test_ask_parent_wait_does_not_hold_model_scheduler_active() -> None:
         parent_session_id=parent_id,
         owner_id="owner",
         run_id=SessionId.new().value,
-        load_child=load_child,
-        create_guidance=create,
-        wait_guidance=wait,
-        load_guidance=wait,
-        expire_guidance=AsyncMock(side_effect=AssertionError("wait path must not expire")),
+        store=InMemoryChildStore(
+            on_load_child=load_child,
+            on_create_guidance=create,
+            on_wait_guidance=wait,
+            on_load_guidance=wait,
+            on_expire_guidance=AsyncMock(side_effect=AssertionError("wait path must not expire")),
+        ),
     )
 
     async def _ask() -> Any:
@@ -336,13 +345,13 @@ async def test_has_running_children_ignores_sparse_precreate_rows() -> None:
         parent_session_id=parent_id,
         owner_id="owner",
         run_id=SessionId.new().value,
-        list_children=list_sparse,
+        store=InMemoryChildStore(on_list_children=list_sparse),
     )
     mixed_host = SubagentHost(
         parent_session_id=parent_id,
         owner_id="owner",
         run_id=SessionId.new().value,
-        list_children=list_mixed,
+        store=InMemoryChildStore(on_list_children=list_mixed),
     )
 
     assert await sparse_host.has_running_children() is False
@@ -385,10 +394,9 @@ async def test_wait_subagent_wakes_on_pending_question_without_settling(asker: s
         parent_session_id=parent_id,
         run_id=SessionId.new().value,
         owner_id="owner",
-        persist=AsyncMock(return_value=True),
+        store=InMemoryChildStore(on_list_guidance=list_guidance),
         prepare_dispatch=_durable_dispatch,
         run_child=run_child,
-        list_guidance=list_guidance,
         context_snapshot=_context_snapshot(parent_id),
     )
     tools = {tool.name: tool for tool in subagent_tools_of(host)}
@@ -428,15 +436,19 @@ async def test_message_subagent_cannot_reauthorize_cancelled_children() -> None:
         captured.update(kwargs)
         return {"outcome": "reauthorization_required"}
 
+    child_id = SessionId.new().value
     host = SubagentHost(
         parent_session_id=SessionId.new(),
         run_id=SessionId.new().value,
         owner_id="owner",
-        continue_child=continue_child,
+        store=InMemoryChildStore(
+            children={child_id: {"child_session_id": child_id, "status": "cancelled"}},
+            on_continue_child=continue_child,
+        ),
     )
     tool = next(item for item in subagent_tools_of(host) if item.name == "message_subagent")
     result = await tool.execute(
-        tool.input_model(child_session_id=SessionId.new().value, content="retry cancelled work"),
+        tool.input_model(child_session_id=child_id, content="retry cancelled work"),
         tool_runtime(tool_name="message_subagent"),
     )
 
@@ -462,8 +474,11 @@ async def test_message_subagent_routes_running_to_steer_and_settled_to_continue(
         parent_session_id=SessionId.new(),
         run_id=SessionId.new().value,
         owner_id="owner",
-        steer_child=steer_child,
-        continue_child=continue_child,
+        store=InMemoryChildStore(
+            children={"child-1": {"child_session_id": "child-1", "status": "running"}},
+            on_steer_child=steer_child,
+            on_continue_child=continue_child,
+        ),
     )
     tool = next(item for item in subagent_tools_of(host) if item.name == "message_subagent")
     first = await tool.execute(
@@ -533,7 +548,7 @@ async def test_notification_identity_tracks_child_operation_not_only_session() -
         parent_session_id=parent_id,
         run_id=SessionId.new().value,
         owner_id="owner",
-        list_children=list_children,
+        store=InMemoryChildStore(on_list_children=list_children),
     )
     ledger = _parent_ledger(host)
     seen: set[str] = set()
@@ -576,8 +591,7 @@ async def test_a_result_the_parent_has_read_is_not_sent_to_it_again() -> None:
         parent_session_id=parent_id,
         run_id=SessionId.new().value,
         owner_id="owner",
-        list_children=list_children,
-        load_child=load_child,
+        store=InMemoryChildStore(on_list_children=list_children, on_load_child=load_child),
     )
     wait_tool = subagent_tools_of(host)[1]
 
@@ -632,8 +646,7 @@ async def test_a_notified_result_is_not_sent_again_when_a_sibling_continues() ->
         parent_session_id=SessionId.new(),
         run_id=SessionId.new().value,
         owner_id="owner",
-        list_children=list_children,
-        load_child=load_child,
+        store=InMemoryChildStore(on_list_children=list_children, on_load_child=load_child),
     )
     wait_tool = subagent_tools_of(host)[1]
     seen: set[str] = set()
@@ -713,10 +726,12 @@ class _Fleet:
             parent_session_id=self.parent_id,
             run_id=self.run_id,
             owner_id="owner",
-            persist=self.roster.persist,
-            finish_child=self.roster.finish_child,
-            list_children=self.roster.list_children,
-            load_child=self.roster.load_child,
+            store=InMemoryChildStore(
+                on_persist=self.roster.persist,
+                on_finish_child=self.roster.finish_child,
+                on_list_children=self.roster.list_children,
+                on_load_child=self.roster.load_child,
+            ),
             prepare_dispatch=_durable_dispatch,
             run_child=self._run_child,
             context_snapshot=_context_snapshot(self.parent_id),
@@ -915,7 +930,9 @@ def test_parent_tools_include_spawn_and_child_omits_it() -> None:
         "reply_subagent",
     }
     assert {"spawn_agent", *controls} <= {tool.name for tool in parent}
-    assert {"search_knowledge_base", "ask_parent"} == {tool.name for tool in child}
+    assert {"search_knowledge_base", "read_corpus_passage", "ask_parent"} == {
+        tool.name for tool in child
+    }
     assert not ({"spawn_agent"} | controls) & {tool.name for tool in child}
 
 
@@ -973,9 +990,11 @@ async def test_async_spawn_persists_full_envelope_before_returning_handles(
 ) -> None:
     release = asyncio.Event()
     persisted: list[dict[str, Any]] = []
+    backing = InMemoryChildStore()
 
     async def persist(**kwargs: Any) -> bool:
         persisted.append(kwargs)
+        await backing.persist_child(**kwargs)
         return True
 
     async def run_child(
@@ -997,8 +1016,10 @@ async def test_async_spawn_persists_full_envelope_before_returning_handles(
         parent_session_id=parent_id,
         run_id=SessionId.new().value,
         owner_id="owner",
-        persist=persist,
-        finish_child=AsyncMock(return_value=True),
+        store=InMemoryChildStore(
+            children=backing.children,
+            on_persist=persist,
+        ),
         prepare_dispatch=_durable_dispatch,
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
@@ -1077,9 +1098,11 @@ async def test_async_restore_reconstructs_a_pending_child_from_durable_envelope(
         parent_session_id=parent_id,
         run_id=SessionId.new().value,
         owner_id="owner",
-        list_children=list_children,
-        load_child=AsyncMock(return_value=None),
-        finish_child=AsyncMock(return_value=True),
+        store=InMemoryChildStore(
+            on_list_children=list_children,
+            on_load_child=AsyncMock(return_value=None),
+            on_finish_child=AsyncMock(return_value=True),
+        ),
         run_child=run_child,
     )
 
@@ -1117,8 +1140,10 @@ async def test_async_child_exception_terminalizes_without_failing_sibling() -> N
         parent_session_id=parent_id,
         run_id=SessionId.new().value,
         owner_id="owner",
-        persist=AsyncMock(return_value=True),
-        finish_child=finish_child,
+        store=InMemoryChildStore(
+            on_persist=AsyncMock(return_value=True),
+            on_finish_child=finish_child,
+        ),
         prepare_dispatch=_durable_dispatch,
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
@@ -1156,8 +1181,10 @@ async def test_process_detach_does_not_terminalize_child_as_cancelled() -> None:
     host = SubagentHost(
         parent_session_id=parent_id,
         run_id=SessionId.new().value,
-        persist=AsyncMock(return_value=True),
-        finish_child=finish,
+        store=InMemoryChildStore(
+            on_persist=AsyncMock(return_value=True),
+            on_finish_child=finish,
+        ),
         prepare_dispatch=_durable_dispatch,
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
@@ -1298,8 +1325,10 @@ async def test_spawn_propagates_parent_cancel_and_finishes_persisted_child() -> 
     host = SubagentHost(
         parent_session_id=parent_id,
         run_id=SessionId.new().value,
-        persist=AsyncMock(),
-        finish_child=finish,
+        store=InMemoryChildStore(
+            on_persist=AsyncMock(),
+            on_finish_child=finish,
+        ),
         prepare_dispatch=_durable_dispatch,
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
@@ -1369,9 +1398,11 @@ async def test_terminal_persisted_spawn_replay_never_reenters_child_execution() 
         parent_session_id=parent_id,
         run_id=str(SessionId.new().value),
         owner_id="owner",
-        load_child=load_child,
-        persist=persist,
-        finish_child=finish,
+        store=InMemoryChildStore(
+            on_load_child=load_child,
+            on_persist=persist,
+            on_finish_child=finish,
+        ),
         prepare_dispatch=_durable_dispatch,
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
@@ -1442,8 +1473,7 @@ async def test_every_adoption_path_labels_child_evidence_with_the_dispatching_ca
         parent_session_id=parent_id,
         run_id="run",
         owner_id="owner",
-        load_child=load_child,
-        list_children=list_children,
+        store=InMemoryChildStore(on_load_child=load_child, on_list_children=list_children),
         merge_evidence=merge_evidence,
     )
     if path == "notification":
@@ -1491,7 +1521,10 @@ async def _claim(
         return row
 
     host = SubagentHost(
-        parent_session_id=SessionId.new(), run_id="run", owner_id="owner", load_child=load_child
+        parent_session_id=SessionId.new(),
+        run_id="run",
+        owner_id="owner",
+        store=InMemoryChildStore(on_load_child=load_child),
     )
     ledger = _parent_ledger(host)
     add_rows(ledger, own)
@@ -1593,11 +1626,12 @@ async def test_a_childs_report_is_read_under_its_parents_numbering_when_claimed(
 
 
 async def test_wait_reports_child_outcome_and_usage() -> None:
-    persist = AsyncMock()
-    finish = AsyncMock()
+    backing = InMemoryChildStore()
+    persist = AsyncMock(side_effect=backing.persist_child)
+    finish = AsyncMock(side_effect=backing.finish_child)
 
     async def run_child(
-        _child_id: SessionId,
+        child_id: SessionId,
         _request: ChildRequest,
         _call_id: str,
         _snapshot: ChildContextSnapshot,
@@ -1607,7 +1641,7 @@ async def test_wait_reports_child_outcome_and_usage() -> None:
             summary="Child summary.",
             handles=("[1] Page A [resource: res-a]",),
             usage={"input_tokens": 12, "output_tokens": 4},
-            child_session_id="child",
+            child_session_id=child_id.value,
         )
 
     parent_id = SessionId.new()
@@ -1615,8 +1649,11 @@ async def test_wait_reports_child_outcome_and_usage() -> None:
         parent_session_id=parent_id,
         run_id=str(SessionId.new().value),
         owner_id="owner",
-        persist=persist,
-        finish_child=finish,
+        store=InMemoryChildStore(
+            children=backing.children,
+            on_persist=persist,
+            on_finish_child=finish,
+        ),
         prepare_dispatch=_durable_dispatch,
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
@@ -1709,8 +1746,10 @@ async def test_failed_child_is_recorded_failed() -> None:
         parent_session_id=parent_id,
         run_id=str(SessionId.new().value),
         owner_id="owner",
-        persist=AsyncMock(),
-        finish_child=finish,
+        store=InMemoryChildStore(
+            on_persist=AsyncMock(),
+            on_finish_child=finish,
+        ),
         prepare_dispatch=_durable_dispatch,
         run_child=run_child,
         context_snapshot=_context_snapshot(parent_id),
@@ -1742,7 +1781,7 @@ async def test_a_child_that_cannot_be_prepared_leaves_none_of_its_siblings_persi
         parent_session_id=parent_id,
         run_id=str(SessionId.new().value),
         owner_id="owner",
-        persist=persist,
+        store=InMemoryChildStore(on_persist=persist),
         prepare_dispatch=prepare,
         run_child=AsyncMock(),
         context_snapshot=_context_snapshot(parent_id),
@@ -2283,14 +2322,16 @@ class _Controls:
             parent_session_id=self.parent_id,
             run_id=SessionId.new().value,
             owner_id="owner",
-            list_children=self.list_children,
-            load_child=self.load_child,
-            load_transcript=self.load_transcript,
-            load_guidance=self.load_guidance,
-            list_guidance=self.list_guidance,
-            steer_child=self.control,
-            continue_child=self.control,
-            reply_guidance=self.control,
+            store=InMemoryChildStore(
+                on_list_children=self.list_children,
+                on_load_child=self.load_child,
+                on_load_transcript=self.load_transcript,
+                on_load_guidance=self.load_guidance,
+                on_list_guidance=self.list_guidance,
+                on_steer_child=self.control,
+                on_continue_child=self.control,
+                on_reply_guidance=self.control,
+            ),
         )
         return next(tool for tool in subagent_tools_of(host) if tool.name == name)
 

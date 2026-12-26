@@ -29,7 +29,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
 from dlightrag.engine.agent.environment.access import AccessScheduler
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
@@ -156,8 +156,26 @@ class ToolTraits:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolGroup:
+    """What the list says of a tool that is loaded when wanted (ADR 0137)."""
+
+    #: The line or block the tool is listed under.
+    label: str
+    #: A server the user connected: its words are data from outside the product.
+    external: bool = False
+
+
+#: A tool whose definition is in every request of a Run that holds it: most Runs call it, or one that
+#: had to ask for it first would do worse. It takes room in each of those requests.
+EVERY_REQUEST: Final = None
+
+
+@dataclass(frozen=True, slots=True)
 class DeclaredTool:
     declaration: ToolDeclaration
+    #: Has no default, so whoever adds a tool decides: ``EVERY_REQUEST``, or, for one most Runs
+    #: never call, the group it is listed under until a task wants it (ADR 0137).
+    group: ToolGroup | None
     traits: ToolTraits = ToolTraits()
 
 
@@ -214,6 +232,9 @@ class Shape:
     #: The tools the Session finally holds, once a caller narrowed them; ``None`` while the Run's
     #: whole set stands. A description that names another tool says so only of one the Session has.
     tools: frozenset[str] | None = None
+    #: The tools the Session holds and does not declare: set by the composer for ``bind``, so a text
+    #: that sends the model to such a tool can say to load it first.
+    on_demand: frozenset[str] = frozenset()
 
     def has(self, tool: str, *, unnarrowed: bool) -> bool:
         """Whether the Session holds *tool*: by name when its tools were narrowed, otherwise as the
@@ -308,6 +329,8 @@ class RunServices:
     completion_refusal: Callable[[], str | None] | None = None
     #: Append-only Profile Memory recalled when ``load_skill`` activates a Skill mid-Run.
     recall_skill: Callable[[str], Awaitable[str]] | None = None
+    #: Optional callback invoked when a browser call starts (True) and ends (False) waiting on human takeover.
+    on_browser_takeover_wait: Callable[[bool], Awaitable[None]] | None = None
 
     @property
     def browser_available(self) -> bool:
@@ -410,6 +433,7 @@ __all__ = [
     "ARTIFACTS",
     "BROWSER",
     "ENVIRONMENT",
+    "EVERY_REQUEST",
     "RESOURCES",
     "NO_FACTS",
     "Accepted",
@@ -432,6 +456,7 @@ __all__ = [
     "RunServices",
     "Shape",
     "ResolvingModule",
+    "ToolGroup",
     "ToolTraits",
     "stating",
 ]

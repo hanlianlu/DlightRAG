@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     SKILLS,
     Accepted,
     Admission,
@@ -104,7 +105,9 @@ class SkillsModule:
         return Declared(
             tuple(
                 # What an activation recorded is what a document's reading is judged against.
-                DeclaredTool(tool, ToolTraits(records_delivery=tool.name == LOAD_SKILL_TOOL))
+                DeclaredTool(
+                    tool, EVERY_REQUEST, ToolTraits(records_delivery=tool.name == LOAD_SKILL_TOOL)
+                )
                 for tool in skill_declarations(
                     load=pin.load, publish=pin.publish, child=shape.child
                 )

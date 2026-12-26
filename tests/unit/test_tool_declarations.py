@@ -194,6 +194,7 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
 
     assert {tool.name for tool in tools if tool.read_only} == {
         "search_knowledge_base",
+        "read_corpus_passage",
         "search_web",
         "read",
         "read_resource",

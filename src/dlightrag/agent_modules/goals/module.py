@@ -19,6 +19,7 @@ from dlightrag.agent_modules.goals.tools import (
 from dlightrag.engine.agent.run.agentspace import RunAgentspace, archive_carried_agentspace
 from dlightrag.engine.agent.run.bindings import RunToolClaim
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     NO_FACTS,
     Accepted,
     Admission,
@@ -164,7 +165,7 @@ class GoalsModule:
         if shape.child:
             return Declared()
         return Declared(
-            tuple(DeclaredTool(tool) for tool in goal_tool_declarations()),
+            tuple(DeclaredTool(tool, EVERY_REQUEST) for tool in goal_tool_declarations()),
             (PromptSection(GOAL_GUIDANCE, frozenset(GOAL_TOOL_NAMES), order=70),),
         )
 

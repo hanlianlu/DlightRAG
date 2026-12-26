@@ -110,8 +110,9 @@ async def list_conversations(
         _user(request),
         page=ConversationPageRequest(limit=limit, cursor=decoded_cursor),
     )
+    reader = await request_reader(request)
     return ConversationPage(
-        items=[project_conversation_summary(summary) for summary in page.items],
+        items=[project_conversation_summary(summary, reader=reader) for summary in page.items],
         next_cursor=(
             service.cursor_codec.encode(page.next_cursor) if page.next_cursor is not None else None
         ),
@@ -127,7 +128,10 @@ async def create_conversation(
     request: Request,
     service: WebConversationService = Depends(get_web_conversation_service),
 ) -> ConversationSummary:
-    return project_conversation_summary(await service.create(_user(request)))
+    return project_conversation_summary(
+        await service.create(_user(request)),
+        reader=await request_reader(request),
+    )
 
 
 @router.delete(
@@ -351,7 +355,7 @@ async def rename_conversation(
     summary = await service.rename(_user(request), str(conversation_id), body.title)
     if summary is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return project_conversation_summary(summary)
+    return project_conversation_summary(summary, reader=await request_reader(request))
 
 
 @router.delete(

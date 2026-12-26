@@ -26,6 +26,8 @@ from dlightrag.engine.rag.retrieval.models import (
 class PGCorpusChunkStore:
     """Own raw PostgreSQL operations over LightRAG chunk stores."""
 
+    MAX_PASSAGE_WINDOW = 10
+
     def __init__(self, lightrag: Any, *, exact_threshold: int = EXACT_FILTER_THRESHOLD) -> None:
         self._text_chunks = lightrag.text_chunks
         self._exact_threshold = exact_threshold
@@ -131,6 +133,100 @@ class PGCorpusChunkStore:
         )
         row_map = {str(row["id"]): self._decode_text_chunk_row(row) for row in rows}
         return [row_map.get(str(chunk_id)) for chunk_id in chunk_ids]
+
+    async def read_chunk_window(
+        self,
+        *,
+        chunk_id: str | None = None,
+        full_doc_id: str | None = None,
+        chunk_order_index: int | None = None,
+        window: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Read a visibility-guarded contiguous window of chunks around one target.
+
+        Enforces ADR 0008 fail-closed visibility so unpublished or unfinalized
+        documents are never exposed. Target either ``chunk_id`` or the pair
+        ``(full_doc_id, chunk_order_index)``.
+        """
+        if isinstance(window, bool) or not isinstance(window, int):
+            raise ValueError("window must be an integer")
+        if window < 0 or window > self.MAX_PASSAGE_WINDOW:
+            raise ValueError(f"window must be between 0 and {self.MAX_PASSAGE_WINDOW}")
+        if not chunk_id and (not full_doc_id or chunk_order_index is None):
+            raise ValueError("Provide chunk_id or both full_doc_id and chunk_order_index")
+        if chunk_order_index is not None and (
+            isinstance(chunk_order_index, bool) or chunk_order_index < 0
+        ):
+            raise ValueError("chunk_order_index must be a non-negative integer")
+
+        db, workspace = self._text_db_and_workspace()
+        visibility = metadata_visibility_condition("m")
+        select_columns = (
+            "c.id, c.tokens, COALESCE(c.content, '') AS content, "
+            "c.chunk_order_index, c.full_doc_id, c.file_path, "
+            "COALESCE(c.llm_cache_list, '[]'::jsonb) AS llm_cache_list, "
+            "COALESCE(c.heading, '{}'::jsonb) AS heading, "
+            "COALESCE(c.sidecar, '{}'::jsonb) AS sidecar, "
+            "EXTRACT(EPOCH FROM c.create_time)::BIGINT AS create_time, "
+            "EXTRACT(EPOCH FROM c.update_time)::BIGINT AS update_time"
+        )
+        visibility_exists = (
+            "EXISTS ("  # noqa: S608
+            f"SELECT 1 FROM {METADATA_TABLE} m "
+            "WHERE m.workspace = c.workspace AND m.doc_id = c.full_doc_id "
+            f"AND {visibility}"
+            ")"
+        )
+
+        target_doc_id = full_doc_id
+        target_order_index = chunk_order_index
+        if chunk_id:
+            anchor_sql = (
+                f"SELECT {select_columns} "  # noqa: S608
+                f"FROM {LIGHTRAG_CHUNKS_TABLE} c "
+                f"WHERE c.workspace = $1 AND c.id = $2 AND {visibility_exists} "
+                "LIMIT 1"
+            )
+
+            async def fetch_anchor(connection: Any) -> Any:
+                return await connection.fetchrow(anchor_sql, workspace, str(chunk_id))
+
+            anchor_row = await db._run_with_retry(
+                fetch_anchor,
+                timing_label=f"{workspace} chunk_window_anchor",
+            )
+            if anchor_row is None:
+                return []
+            decoded_anchor = self._decode_text_chunk_row(anchor_row)
+            resolved_doc_id = decoded_anchor.get("full_doc_id")
+            resolved_order = decoded_anchor.get("chunk_order_index")
+            if not resolved_doc_id or resolved_order is None or window == 0:
+                return [decoded_anchor]
+            target_doc_id = str(resolved_doc_id)
+            target_order_index = int(resolved_order)
+
+        if target_doc_id is None or target_order_index is None:
+            raise ValueError("Provide chunk_id or both full_doc_id and chunk_order_index")
+        lo = max(0, target_order_index - window)
+        hi = target_order_index + window
+        window_sql = (
+            f"SELECT {select_columns} "  # noqa: S608
+            f"FROM {LIGHTRAG_CHUNKS_TABLE} c "
+            "WHERE c.workspace = $1 "
+            "AND c.full_doc_id = $2 "
+            "AND c.chunk_order_index BETWEEN $3 AND $4 "
+            f"AND {visibility_exists} "
+            "ORDER BY c.chunk_order_index ASC, c.id ASC"
+        )
+
+        async def fetch_window(connection: Any) -> list[Any]:
+            return await connection.fetch(window_sql, workspace, target_doc_id, lo, hi)
+
+        rows = await db._run_with_retry(
+            fetch_window,
+            timing_label=f"{workspace} chunk_window_read",
+        )
+        return [self._decode_text_chunk_row(row) for row in rows]
 
     async def _probe_scope(
         self,

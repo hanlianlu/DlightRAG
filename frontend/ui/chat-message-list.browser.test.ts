@@ -472,3 +472,38 @@ it('copies a settled answer via the one-click Copy button and shows brief Copied
     Object.defineProperty(navigator, 'clipboard', {configurable: true, value: originalClipboard});
   }
 });
+
+it('renders clickable Forked from parent link and child fork links that emit dl-chat-open-conversation', async () => {
+  const list = document.createElement('dl-chat-message-list') as DlChatMessageList;
+  list.view = {
+    kind: 'ready',
+    conversationId: 'conv-mid',
+    history: [],
+    lineage: 'Root Research',
+    lineageConversationId: 'conv-root',
+    childForks: [
+      {conversationId: 'conv-leaf-1', title: 'Bear Case'},
+      {conversationId: 'conv-leaf-2', title: null},
+    ],
+  };
+  list.turns = [turn({state: 'succeeded', presentation: answer})];
+  const opened: string[] = [];
+  list.addEventListener('dl-chat-open-conversation', (event) => {
+    opened.push((event as CustomEvent<{conversationId: string}>).detail.conversationId);
+  });
+  document.body.append(list);
+  await list.updateComplete;
+
+  const parentBtn = list.querySelector<HTMLButtonElement>('[data-fork-parent="conv-root"]')!;
+  expect(parentBtn.textContent).to.contain('Forked from Root Research');
+  parentBtn.click();
+
+  const childButtons = [...list.querySelectorAll<HTMLButtonElement>('[data-child-fork]')];
+  expect(childButtons.length).to.equal(2);
+  expect(childButtons[0]!.textContent?.trim()).to.equal('Bear Case');
+  expect(childButtons[1]!.textContent?.trim()).to.equal('Untitled fork');
+  childButtons[0]!.click();
+  childButtons[1]!.click();
+
+  expect(opened).to.deep.equal(['conv-root', 'conv-leaf-1', 'conv-leaf-2']);
+});

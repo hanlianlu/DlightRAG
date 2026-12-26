@@ -275,12 +275,88 @@
     min-width: 0;
 }
 
+:global(.conversation-meta-row) {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-inline);
+    padding-inline: var(--space-tight);
+}
+
 :global(.conversation-lineage) {
     display: block;
-    margin-top: 2px;
+    margin-top: var(--space-3xs);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+:global(.conversation-lineage--link) {
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+    font: inherit;
+    max-width: 100%;
+    padding: 0;
+    text-align: left;
+}
+
+:global(.conversation-lineage--link:hover:not(:disabled)) {
+    color: var(--color-accent-text);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+}
+
+:global(.conversation-fork-badge) {
+    flex-shrink: 0;
+}
+
+:global(.conversation-goal-indicator) {
+    align-items: center;
+    color: var(--color-text-muted);
+    display: flex;
+    font-size: var(--font-size-caption);
+    font-weight: 500;
+    gap: var(--space-inline);
+    line-height: var(--line-height-control);
+    min-width: 0;
+    padding-inline: var(--space-tight);
+}
+
+:global(.conversation-goal-indicator[data-goal-phase='active']) {
+    color: var(--color-accent-text);
+}
+
+:global(.conversation-goal-indicator[data-goal-phase='failed']),
+:global(.conversation-goal-indicator[data-goal-phase='blocked']) {
+    color: var(--color-danger);
+}
+
+:global(.conversation-goal-dot) {
+    background: currentcolor;
+    block-size: 0.375rem;
+    border-radius: var(--radius-circle);
+    flex: 0 0 auto;
+    inline-size: 0.375rem;
+}
+
+:global(.conversation-goal-label) {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+:global(.conversation-goal-objective) {
+    color: var(--color-text-muted);
+    font-weight: 400;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+:global(.conversation-goals-tabs) {
+    flex: 0 0 auto;
+    margin: var(--space-tight) var(--space-component) 0;
 }
 
 :global(.conversation-list-status) {

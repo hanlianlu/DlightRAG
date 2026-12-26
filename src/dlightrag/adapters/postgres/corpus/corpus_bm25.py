@@ -2,7 +2,9 @@
 """PostgreSQL implementation of language-profiled BM25 corpus search."""
 
 import asyncio
+import math
 import re
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -46,7 +48,42 @@ _VERIFY_SCHEMA_SQL = (
     "SELECT 1 FROM information_schema.columns WHERE table_name = $1 AND column_name = $2 LIMIT 1"
 )
 _STALE_INDEXES_SQL = "SELECT indexname FROM pg_indexes WHERE tablename = $1 AND indexname LIKE $2"
+_ACTIVE_LANGUAGES_SQL = (
+    "WITH RECURSIVE langs(lang, depth) AS ("  # noqa: S608 - private table constant.
+    "("
+    f"SELECT {BM25_LANGUAGE_COLUMN}, 1 "
+    f"FROM {BM25_TABLE} "
+    f"WHERE workspace = $1 AND {BM25_LANGUAGE_COLUMN} IS NOT NULL "
+    f"ORDER BY {BM25_LANGUAGE_COLUMN} ASC "
+    "LIMIT 1"
+    ") "
+    "UNION ALL "
+    "SELECT next_lang.lang, langs.depth + 1 "
+    "FROM langs "
+    "CROSS JOIN LATERAL ("
+    f"SELECT {BM25_LANGUAGE_COLUMN} AS lang "
+    f"FROM {BM25_TABLE} "
+    f"WHERE workspace = $1 AND {BM25_LANGUAGE_COLUMN} > langs.lang "
+    f"ORDER BY {BM25_LANGUAGE_COLUMN} ASC "
+    "LIMIT 1"
+    ") AS next_lang "
+    "WHERE langs.depth < $2"
+    ") "
+    f"SELECT lang AS {BM25_LANGUAGE_COLUMN} FROM langs ORDER BY lang ASC LIMIT $2"
+)
+_ACTIVE_LANGUAGES_LIMIT = 16
+_ACTIVE_LANGUAGES_TTL_SECONDS = 30.0
 _WHITESPACE = re.compile(r"\s+")
+
+
+def _is_positive_finite_score(raw: Any) -> bool:
+    if raw is None or isinstance(raw, bool):
+        return False
+    try:
+        score = float(raw)
+    except TypeError, ValueError:
+        return False
+    return math.isfinite(score) and score > 0.0
 
 
 def _format_float(value: float) -> str:
@@ -220,11 +257,33 @@ class PGBM25ProfileSearch(PostgresOperationRunner):
         pool: ConnectionPool | None = None,
         workspace: str,
         profiles: tuple[BM25Profile, ...],
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(pool=pool)
         self._workspace = workspace
         self._profiles = profiles
         self._text_configs = {profile.name: profile.text_config for profile in profiles}
+        self._clock = clock
+        self._active_languages_cache: tuple[float, tuple[str, ...]] | None = None
+
+    async def active_languages(self) -> tuple[str, ...]:
+        """Return the distinct BM25 language buckets currently present in this workspace."""
+        now = self._clock()
+        cached = self._active_languages_cache
+        if cached is not None and now - cached[0] < _ACTIVE_LANGUAGES_TTL_SECONDS:
+            return cached[1]
+
+        async def operation(conn: Any) -> list[Any]:
+            return await conn.fetch(_ACTIVE_LANGUAGES_SQL, self._workspace, _ACTIVE_LANGUAGES_LIMIT)
+
+        rows = await self._run(operation)
+        languages = tuple(
+            code
+            for row in rows
+            if (code := normalize_language_code(str(row[BM25_LANGUAGE_COLUMN] or "")))
+        )
+        self._active_languages_cache = (self._clock(), languages)
+        return languages
 
     async def ensure_indexes(self, *, k1: float = 1.2, b: float = 0.75) -> None:
         options_by_profile = [
@@ -314,7 +373,11 @@ class PGBM25ProfileSearch(PostgresOperationRunner):
                 )
 
         rows = await self._run(operation)
-        return [self._row_to_chunk(row, profile_name=profile_name) for row in rows]
+        return [
+            self._row_to_chunk(row, profile_name=profile_name)
+            for row in rows
+            if _is_positive_finite_score(row["score"])
+        ]
 
     async def relabel_chunk_languages(
         self,
@@ -361,7 +424,9 @@ class PGBM25ProfileSearch(PostgresOperationRunner):
                     break
             return stats
 
-        return await self._run(operation)
+        stats = await self._run(operation)
+        self._active_languages_cache = None
+        return stats
 
     @staticmethod
     async def _verify_schema(conn: Any) -> None:

@@ -22,7 +22,7 @@ transcript.
 `ContextAssembler` (`application/answer/context.py`) and `ContextProjector` (`engine/agent/context.py`) enforce one prefix-stable authority order:
 
 1. **`system`**: Fixed identity, loop/module guidance, and (for Child Sessions) stable `child_instructions`. Contains **no clock** and no per-turn prose. Tool usage guidance lives inside each tool's pinned description (`AgentToolPlan.definition_json`).
-2. **`reference`**: Session-static Skill catalog and Module external instructions, placed ahead of the transcript in a dedicated user-role message so every turn and follow-up Run reuses them from cache.
+2. **`reference`**: Session-static Skill catalog, Module external instructions and the list of tools a Run loads when wanted ([ADR 0137](0137-seldom-used-tools-are-listed-by-name-and-loaded-when-wanted.md)), placed ahead of the transcript in a dedicated user-role message so every turn and follow-up Run reuses them from cache.
 3. **`conversation`**: Stateless caller `history` and `episodic_summary`, injected only until the Session holds turns of its own.
 4. **`working`**: The append-only Session transcript, ending cleanly on `role: "tool"` during tool loops.
 5. **`visual`**: The volatile run-local evidence image lane, trailing **only when non-empty** and bounded by the Run's image budget.
@@ -33,6 +33,9 @@ transcript.
   byte-for-byte while the message a reader sees stays clean. Skill-scoped memory unlocked mid-Run is appended
   inside `load_skill`'s result ([ADR 0045](0045-profile-memory-is-maintained-per-session-and-owned-across-them.md)).
   A question covered by compaction is restated right after the summary.
+- **A tool load extends the prefix**: a load ([ADR 0137](0137-seldom-used-tools-are-listed-by-name-and-loaded-when-wanted.md)) is appended to the transcript with the
+  definitions it asked for beside its result, so the tool array and everything before it stay as they were.
+  Compaction puts the covered loads back right after the summary.
 - **Deterministic replay, frozen evidence**: tool arguments are serialized with sorted keys, so memory and
   PostgreSQL reloads match; admitted evidence text is frozen once into the admitting tool's result (oversized
   passages become re-readable handles), Child evidence merges as handles only, and there is no per-request

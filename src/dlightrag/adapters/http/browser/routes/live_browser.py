@@ -30,13 +30,13 @@ from collections.abc import AsyncIterator
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, WebSocket
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.websockets import WebSocketDisconnect, WebSocketDisconnected
 
 from dlightrag.adapters.http.application import get_application
 from dlightrag.adapters.http.browser.auth import (
     WebSocketHandshakeRefused,
-    authenticate_web_socket,
+    authenticate_web_socket_async,
 )
 from dlightrag.adapters.http.browser.deps import get_live_browser_service
 from dlightrag.application.access.principal import (
@@ -95,7 +95,7 @@ LIVE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": 
 class _WebLiveInput(BaseModel):
     """One input event a person sends to the page they took over."""
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid")
 
     type: Literal["mouse", "wheel", "key", "navigate"]
     action: Literal["move", "down", "up", "click", "press", "type", "wheel", "go"] = "click"
@@ -111,6 +111,11 @@ class _WebLiveInput(BaseModel):
     #: The sender's own count of its events, oldest first. Zero states no order, and the
     #: session drops an event numbered at or below one it has already run.
     sequence: int = Field(default=0, ge=0, le=2_000_000_000)
+
+    @field_validator("url")
+    @classmethod
+    def _strip_url(cls, value: str) -> str:
+        return value.strip()
 
 
 class _WebLiveControl(BaseModel):
@@ -152,7 +157,7 @@ async def live_browser_frames(
     is held, and nothing here says by whom in any way a reader could drive with.
     """
     try:
-        caller = authenticate_web_socket(websocket, get_application(websocket).config)
+        caller = await authenticate_web_socket_async(websocket, get_application(websocket).config)
     except WebSocketHandshakeRefused as exc:
         code = WS_UNAUTHENTICATED if exc.kind == "unauthenticated" else WS_CROSS_ORIGIN
         await _refuse(websocket, code, str(exc))
@@ -251,10 +256,9 @@ async def live_browser_screenshot(
 ) -> Response:
     """Serve the last picture the Run's browser took, for a reader with nothing live.
 
-    The bytes are durable Run state — the attachment the ``browser`` tool stored — and the
-    corpus visual-asset channel cannot address them from the client, because that channel
-    names a chunk image of a workspace while a Run's attachment has no address the client is
-    ever told. So the address is resolved here and the bytes are served once, never cached.
+    The bytes are durable Run state — the attachment the ``browser`` tool stored — and which
+    one is the last changes while the Run works, so it is looked up on every request and never
+    cached.
     """
     owner_id = owner_id_from_user(getattr(request.state, "user_context", None))
     if await get_application(request).runs.get(owner_id=owner_id, run_id=run_id) is None:
@@ -405,6 +409,7 @@ def _state_message(update: LiveUpdate) -> str:
                 "driver": update.driver,
                 "attached": update.attached,
                 "ended": update.ended,
+                "url": update.url,
                 "sequence": update.sequence,
                 **update.budget_fields(),
                 "at": update.at,

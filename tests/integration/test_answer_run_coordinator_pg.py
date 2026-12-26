@@ -16,6 +16,7 @@ import base64
 import datetime
 import io
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -66,8 +67,11 @@ from dlightrag.engine.agent.run.agent_browser.contracts import (
 )
 from dlightrag.engine.agent.run.children.subagents import SubagentHost
 from dlightrag.engine.agent.run.contract import RunFacts
+from dlightrag.engine.agent.run.images import RunImageBudget
 from dlightrag.engine.agent.run.orchestrator import RunOrchestrator
 from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
+from dlightrag.engine.agent.run.resources.lineage import LINEAGE_ADOPTION_KIND
+from dlightrag.engine.agent.run.resources.models import ResourceInput
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.session.entries import ToolResultMessageEntry, UserMessageEntry
 from dlightrag.engine.agent.session.fold import PriorTurns
@@ -128,6 +132,9 @@ from tests.support.pg import (
     skip_without_postgres,
 )
 from tests.support.reader_gate import reader_of
+from tests.support.resources import png
+from tests.support.resources import tools as resource_tools
+from tests.unit.conftest import answer_image_policy
 
 pytestmark = [
     pytest.mark.integration,
@@ -1000,10 +1007,9 @@ async def test_accepted_run_executes_and_stores_a_projected_result_without_a_sub
     assert result is not None
     session_snapshot = await store.load_routing(owner_id=_OWNER, run_id=run_id)
     assert session_snapshot is not None
-    # The Session is read whole once; the kernel then refreshes its view at each step of the turn
-    # it accepts and drives (the acceptance, each request, the search, its result and the answer)
-    # instead of reading it again.
-    assert repository_calls == {"load": 1, "refresh": 13}
+    # The Session is read whole once; startup, accept, and drive entry refresh once while
+    # intra-drive commits reuse the locally projected snapshot (down from 13 to 4 refreshes).
+    assert repository_calls == {"load": 1, "refresh": 4}
     agent_snapshot = await store.claim_next(worker_id="unused")
     assert agent_snapshot is None
     session_id = SessionId(session_snapshot.agent_session_id)
@@ -1142,6 +1148,76 @@ async def test_a_fork_from_an_earlier_turn_opens_at_that_runs_head_not_the_tip(
     )
     assert "the drawing shows it" in fork_history
     assert "and then" not in fork_history
+
+
+async def test_a_later_turn_shows_the_picture_an_earlier_turn_looked_at(
+    store: FingerprintingRunStore,
+) -> None:
+    """The model copies the reference a turn before it was given, and its own Run holds the image."""
+    registry = ResourceRegistry()
+    chart = registry.register(
+        ResourceInput(filename="chart.png", declared_mime="image/png", content=png())
+    )
+    _, view = resource_tools(registry)
+    looks = 0
+
+    async def model(**kwargs: Any) -> AssistantTurn:
+        nonlocal looks
+        reference = re.search(r"!\[chart\.png\]\(evidence:res-view-\w+\)", str(kwargs["messages"]))
+        if reference is not None:
+            return AssistantTurn(text=f"Here:\n\n{reference[0]}", tool_calls=(), stop_reason="stop")
+        looks += 1
+        look = ToolCall("look", "view", {"resource_id": chart})
+        return AssistantTurn(text="", tool_calls=(look,), stop_reason="tool_use")
+
+    orchestrator = RunOrchestrator(
+        modules=PORTLESS_MODULES,
+        accepted=ACCEPTED,
+        hosts=corpus_hosts(_retrieve_visual),
+        context_factory=ContextAssembler,
+        model_func=model,
+        model_profile=ModelProfile(context_window_tokens=1_000_000),
+        telemetry=NOOP_TELEMETRY,
+        facts=RunFacts(resolved={ConnectionsModule.key: ConnectionsResolved(tools=(view,))}),
+    )
+    application, coordinator = _answer_runtime(
+        store,
+        orchestrator=orchestrator,
+        image_budget=answer_image_policy(max_images=4).new_budget(),
+    )
+    first_request = _answer_run_request(agent_run_plan=_plan_of(orchestrator))
+    await coordinator.start()
+    try:
+        turns = []
+        for query in ("show me the chart", "show it again"):
+            request = {**first_request, "query": query}
+            if turns:
+                request |= {"parent_run_id": turns[-1], "continuation_kind": "follow_up"}
+            created = await store.create_run(
+                owner_id=_OWNER,
+                request=request,
+                idempotency_fingerprint=run_request_fingerprint(request),
+            )
+            coordinator.wake()
+            await _settle(_status_is(store, created.run.run_id, "succeeded"))
+            turns.append(created.run.run_id)
+    finally:
+        await coordinator.aclose()
+        await application.aclose()
+
+    assert looks == 1, "the later turn had no need to look again"
+    shown = []
+    for run_id in turns:
+        run = await store.get_run(owner_id=_OWNER, run_id=run_id)
+        assert run is not None and run.result is not None
+        (image,) = run.result["evidence_images"]
+        row = await store.read_run_resource_row(
+            owner_id=_OWNER, run_id=run_id, resource_id=image["resource_id"]
+        )
+        assert row is not None
+        shown.append((image["id"], row.digest, row.capabilities["resource_kind"]))
+    (first_id, first_digest, _), later = shown
+    assert later == (first_id, first_digest, LINEAGE_ADOPTION_KIND)
 
 
 async def test_a_fork_naming_an_existing_lane_still_checks_its_parent(
@@ -2402,6 +2478,7 @@ async def test_publication_correction_is_one_linked_agent_operation(
         *,
         answer: str,
         attachments: Any,
+        accepted: Any = None,
         limits: Any,
         evidence: Any,
         protected_digests: Any = frozenset(),
@@ -2409,7 +2486,7 @@ async def test_publication_correction_is_one_linked_agent_operation(
         protected_text_exempt_names: Any = (),
     ) -> PublicationPlan:
         nonlocal publication_calls
-        del attachments, limits, evidence, protected_digests, protected_index
+        del attachments, accepted, limits, evidence, protected_digests, protected_index
         del protected_text_exempt_names
         publication_calls += 1
         if publication_calls == 1:
@@ -2534,9 +2611,9 @@ async def test_publication_correction_is_one_linked_agent_operation(
         {"input_tokens": 5, "output_tokens": 2},
         {"input_tokens": 6, "output_tokens": 2},
     ]
-    # The Session is read whole once and its 1,000 historical rows are decoded once; every step of
-    # the four linked Operations refreshes its view instead of reading it again.
-    assert repository_calls == {"load": 1, "refresh": 29}
+    # The Session is read whole once and its 1,000 historical rows are decoded once; local
+    # snapshot projection eliminates redundant refreshes within each linked Operation.
+    assert repository_calls == {"load": 1, "refresh": 11}
     assert decoded_rows == 1000
     # Detached-parent baseline: load=4, decoded_rows=4,000, refresh=26.
     assert publication_calls == 2
@@ -2722,13 +2799,15 @@ def _answer_runtime(
     lineage_adoption: bool = True,
     browser_provider: BrowserProvider | None = None,
     prepared: list[dict[str, Any]] | None = None,
+    image_budget: RunImageBudget | None = None,
 ) -> tuple[Application, RunCoordinator]:
     """Compose the final executor and coordinator over the throwaway database.
 
     A ``registry`` factory is given what the executor prepares the Run with, as the
     resolver is, and ``prepared`` collects each such call. A Run is executed by
     ``orchestrator``, or by an agent that searches and answers with the cited answer, and
-    ``history_sink`` collects the messages that agent's model is sent.
+    ``history_sink`` collects the messages that agent's model is sent. ``image_budget`` is what
+    the images of earlier turns are charged to, for a Run that is sent any.
     """
     config = DlightragConfig(  # pyright: ignore[reportCallIssue, reportArgumentType]
         runtime=RuntimeConfig(
@@ -2749,7 +2828,7 @@ def _answer_runtime(
     executor = AnswerExecutor(
         modules=(),
         store=store,
-        blob_store=PGRunBlobStore(),
+        blob_store=PGRunBlobStore(pool=store._operation_pool),  # noqa: SLF001
         warm=components.retrieval.warm,
         retrieve=components.retrieval.retrieve_result,
         models=components.models,
@@ -2784,7 +2863,7 @@ def _answer_runtime(
             prepared.append(kwargs)
         return OrchestratorRun(
             orchestrator=orchestrator,
-            image_budget=None,
+            image_budget=image_budget,
             image_descriptions=[],
             query_images=None,
             history=projected,

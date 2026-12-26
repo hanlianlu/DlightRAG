@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -33,6 +32,7 @@ from pydantic import BaseModel
 from dlightrag.engine.agent.environment.access import AccessScheduler, PathAccess
 from dlightrag.engine.agent.environment.errors import PathRejected
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
+from dlightrag.engine.agent.shell_parse import segment_command_name, split_shell_segments
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.tools.contracts import (
     AgentspaceInventoryFacts,
@@ -85,33 +85,6 @@ _BASH_READER_COMMANDS: Final[frozenset[str]] = frozenset(
     }
 )
 _PYTHON_BIN_RE: Final[re.Pattern[str]] = re.compile(r"^python(\d+(\.\d+)*)?$")
-_ENV_ASSIGN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_HEREDOC_RE: Final[re.Pattern[str]] = re.compile(
-    r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([^\s;&|<>]+))"
-)
-_SHELL_LEAD_KEYWORDS: Final[frozenset[str]] = frozenset(
-    {"(", "{", "!", "do", "then", "else", "elif"}
-)
-_UV_RUN_VALUE_FLAGS: Final[frozenset[str]] = frozenset(
-    {
-        "--with",
-        "--with-editable",
-        "--with-requirements",
-        "--python",
-        "-p",
-        "--directory",
-        "--project",
-        "--from",
-        "--extra",
-        "--group",
-        "--env-file",
-        "--index",
-        "--default-index",
-        "--cache-dir",
-    }
-)
-_XARGS_VALUE_FLAGS: Final[frozenset[str]] = frozenset({"-n", "-P", "-I", "-L", "-d", "-s", "-E"})
-_TIMEOUT_VALUE_FLAGS: Final[frozenset[str]] = frozenset({"-s", "-k", "--signal", "--kill-after"})
 
 
 def record_bytes(sources: Iterable[SourceAccess]) -> bytes:
@@ -145,193 +118,8 @@ def _result_text(result: ToolResult) -> str:
     return result.text_content
 
 
-def _split_shell_segments(command: str) -> list[str]:
-    """Split a shell command string into individual simple-command segments.
-
-    Respects single/double quotes, backslash escapes, and heredoc bodies so operators inside
-    inline scripts (``python3 -c "a; b"``) or heredocs stay attached to their invoking command.
-    """
-    segments: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    pending_heredocs: list[tuple[str, bool]] = []
-    i = 0
-    length = len(command)
-
-    def flush() -> None:
-        part = "".join(buf).strip()
-        if part:
-            segments.append(part)
-        buf.clear()
-
-    while i < length:
-        ch = command[i]
-        if in_single:
-            buf.append(ch)
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            buf.append(ch)
-            if ch == "\\" and i + 1 < length:
-                buf.append(command[i + 1])
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < length:
-            buf.append(ch)
-            buf.append(command[i + 1])
-            i += 2
-            continue
-        if ch == "'":
-            in_single = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "<" and i + 1 < length and command[i + 1] == "<":
-            if i + 2 < length and command[i + 2] == "<":
-                buf.append("<<<")
-                i += 3
-                continue
-            match = _HEREDOC_RE.match(command, i)
-            if match is not None:
-                strip_tabs = bool(match.group(1))
-                delimiter = match.group(2) or match.group(3) or match.group(4) or ""
-                if delimiter:
-                    pending_heredocs.append((delimiter, strip_tabs))
-                buf.append(match.group(0))
-                i = match.end()
-                continue
-        if ch == "\n":
-            if pending_heredocs:
-                buf.append(ch)
-                i += 1
-                for delimiter, strip_tabs in pending_heredocs:
-                    while i < length:
-                        nl = command.find("\n", i)
-                        line_end = length if nl == -1 else nl
-                        line = command[i:line_end]
-                        buf.append(line)
-                        if nl != -1:
-                            buf.append("\n")
-                            i = nl + 1
-                        else:
-                            i = length
-                        check = line.lstrip("\t") if strip_tabs else line
-                        if check == delimiter:
-                            break
-                pending_heredocs.clear()
-                flush()
-                continue
-            flush()
-            i += 1
-            continue
-        if ch in (";", "|", "&"):
-            flush()
-            if ch in ("|", "&") and i + 1 < length and command[i + 1] == ch:
-                i += 2
-            else:
-                i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    flush()
-    return segments
-
-
 def _is_bash_reader_command(command_name: str) -> bool:
     return command_name in _BASH_READER_COMMANDS or bool(_PYTHON_BIN_RE.fullmatch(command_name))
-
-
-def _segment_command_name(segment: str) -> str | None:
-    """Return the invoked executable basename of one shell command segment, unwrapping wrappers."""
-    first_line = segment.split("\n", 1)[0]
-    try:
-        tokens = shlex.split(first_line, posix=True)
-    except ValueError:
-        tokens = first_line.split()
-    index = 0
-    count = len(tokens)
-    while index < count:
-        tok = tokens[index]
-        if tok in _SHELL_LEAD_KEYWORDS:
-            index += 1
-            continue
-        if tok.startswith(("(", "{")):
-            stripped = tok.lstrip("({")
-            if stripped:
-                tokens[index] = stripped
-            else:
-                index += 1
-            continue
-        if _ENV_ASSIGN_RE.match(tok):
-            index += 1
-            continue
-        if tok in ("<", ">", ">>", "2>", "1>", "&>"):
-            index += 2
-            continue
-        if tok.startswith(("<", ">", "2>", "1>", "&>")):
-            index += 1
-            continue
-        cmd = Path(tok).name
-        if cmd in ("command", "exec", "nohup", "time"):
-            index += 1
-            while index < count and tokens[index].startswith("-"):
-                index += 1
-            continue
-        if cmd == "env":
-            index += 1
-            while index < count:
-                cur = tokens[index]
-                if cur in ("-u", "--unset", "-C", "--chdir"):
-                    index += 2
-                elif cur.startswith("-") or _ENV_ASSIGN_RE.match(cur):
-                    index += 1
-                else:
-                    break
-            continue
-        if cmd == "nice":
-            index += 1
-            while index < count and tokens[index].startswith("-"):
-                cur = tokens[index]
-                index += 2 if cur == "-n" else 1
-            continue
-        if cmd == "timeout":
-            index += 1
-            while index < count and tokens[index].startswith("-"):
-                cur = tokens[index]
-                index += 2 if cur in _TIMEOUT_VALUE_FLAGS else 1
-            # Skip duration positional argument.
-            if index < count:
-                index += 1
-            continue
-        if cmd == "xargs":
-            index += 1
-            while index < count and tokens[index].startswith("-"):
-                cur = tokens[index]
-                index += 2 if cur in _XARGS_VALUE_FLAGS else 1
-            continue
-        if cmd == "uv" and index + 1 < count and tokens[index + 1] == "run":
-            index += 2
-            while index < count and tokens[index].startswith("-"):
-                cur = tokens[index]
-                if cur == "--":
-                    index += 1
-                    break
-                index += 2 if cur in _UV_RUN_VALUE_FLAGS else 1
-            continue
-        return cmd
-    return None
 
 
 def _references_materialized_path(
@@ -390,9 +178,9 @@ def _promoted_materialized_reaches(
         command = getattr(raw, "command", None)
         if isinstance(command, str) and command:
             reader_segments = [
-                segment
-                for segment in _split_shell_segments(command)
-                if (cmd := _segment_command_name(segment)) is not None
+                segment.text
+                for segment in split_shell_segments(command)
+                if (cmd := segment_command_name(segment.text)) is not None
                 and _is_bash_reader_command(cmd)
             ]
             if reader_segments:

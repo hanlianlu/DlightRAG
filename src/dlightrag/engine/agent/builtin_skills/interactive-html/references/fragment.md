@@ -35,6 +35,8 @@ Mark a figure `<span class="src" data-src="s1">79,600</span>` and name the entri
 
 `<table data-whatif data-label="Revenue level" data-base="4" data-base-label="base">`: its first column names a position of one input, its other columns what the input being there comes to, one row a position. The runtime puts a slider before the table (or before the `<details>` that holds it) that moves from row to row and reads that row out in the words of the table; nothing is computed, so the values must be there already. The slider is a range input with a tick for each row, the base's named, the ends named, and the readings below it in `.kpis`; the arrow keys move a row and Home and End go to the ends. `data-base` is the row it starts at and `data-base-label` marks it; the row the slider is at is marked in the table (`data-current`), and the table stays for a reader who cannot slide.
 
+Where several inputs act together, a `<div data-scenario>` holds one `<script type="application/json">` with `inputs` (each `label`, `stops` in words, `base`), `base_label`, the `names` of the readings, `readout` (their words for every combination of stops, the first input the slowest) and, where charts follow them, `charts`, each `{chart, series, inputs, rows}`: the chart's id, the name of the series that moves, the inputs that move it (by place) and its data for every combination of those. The runtime puts a slider an input and one readout there and redraws those series; nothing is computed, so every combination must be worked out beforehand.
+
 ## A chart
 
 ```html

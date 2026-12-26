@@ -4,6 +4,7 @@ import {msg} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {
   LiveBrowserRefusal,
+  LiveInputQueue,
   liveScreenshotUrl,
   sendLiveInput,
   setLiveControl,
@@ -14,8 +15,16 @@ import {
   type LiveUpdate,
 } from '../api/live-browser.ts';
 import {icon, isImeKey} from '../design-system/index.ts';
+import {raise} from '../lib/dom.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import liveStyles from '../styles/inspector-live.module.css';
+
+export interface LiveControlReleasedDetail {
+  readonly runId: string;
+}
+
+/** Max characters per `key`/`type` input frame (matches the server's 4096-char field limit). */
+const MAX_TYPE_CHUNK_CHARS = 4096;
 
 /** What the dock shows: nothing attached, a live page, this reader driving it, the page
  * hidden — nobody is looking at it — or the end. */
@@ -119,10 +128,19 @@ export class DlInspectorLive extends LightElement {
   #seatRun: string | null = null;
   /** Who holds the seat now, as the last update named them: a label, never a credential. */
   #driver: string | null = null;
-  /** This dock's own count of the input events it has sent, oldest first. */
-  #inputSequence = 0;
+  /** Ordered sequential input pump: discrete events stay FIFO while moves and wheels coalesce. */
+  readonly #inputQueue: LiveInputQueue;
+  /** The last URL reported by the server state message, so user typing in the URL box is preserved. */
+  #lastServerUrl: string | null = null;
+  /** Active pressed mouse button for drag gestures (mousedown → mousemove → mouseup). */
+  #pressedButton: 'left' | 'right' | 'middle' | null = null;
+  #pressedPoint: {x: number; y: number} | null = null;
+  /** Suppress the synthetic trailing click/contextmenu/auxclick immediately following mousedown+mouseup. */
+  #suppressClick: {button: 'left' | 'right' | 'middle'; at: number} | null = null;
   /** Whether the immediately preceding key pressed on the stage was Escape (for WCAG 2.1.2 breakout). */
   #lastKeyWasEscape = false;
+  /** Whether an IME composition is active in the stage's hidden textarea proxy. */
+  #composing = false;
   #screenshotFailed = false;
   /** When the last pointer move was sent, and where the pointer is now. */
   #lastMove = 0;
@@ -161,6 +179,13 @@ export class DlInspectorLive extends LightElement {
     this.lag = null;
     this.rung = [null, null];
     this.base = [null, null];
+    this.#inputQueue = new LiveInputQueue(async (event) => {
+      const runId = this.runId;
+      const input = this.#input;
+      const seat = this.#seat;
+      if (runId === null || input === null || seat === null || !this.#driving()) return;
+      await sendLiveInput(runId, event, seat, input.signal);
+    });
   }
 
   override connectedCallback(): void {
@@ -172,6 +197,7 @@ export class DlInspectorLive extends LightElement {
     window.addEventListener('pagehide', this.#visibility, {signal});
     window.addEventListener('freeze', this.#visibility, {signal});
     window.addEventListener('resume', this.#visibility, {signal});
+    window.addEventListener('mouseup', this.#windowMouseup, {signal});
   }
 
   override disconnectedCallback(): void {
@@ -281,6 +307,10 @@ export class DlInspectorLive extends LightElement {
     this.#stream = null;
     this.#pending = null;
     this.#stopMoving();
+    this.#inputQueue.clear(false);
+    this.#pressedButton = null;
+    this.#pressedPoint = null;
+    this.#suppressClick = null;
   }
 
   /** Stop the stream and hand the driving seat back; closing the dock does both.
@@ -293,11 +323,15 @@ export class DlInspectorLive extends LightElement {
    */
   #stop(): void {
     this.#stopStream();
+    this.#inputQueue.clear(true);
+    this.#lastServerUrl = null;
     this.#show();
     this.#handBack();
+    this.#input?.abort();
     this.#input = null;
     this.#driver = null;
     this.#lastKeyWasEscape = false;
+    this.#composing = false;
     this.attached = false;
     this.rung = [null, null];
     this.base = [null, null];
@@ -315,6 +349,7 @@ export class DlInspectorLive extends LightElement {
     this.#seat = null;
     this.#label = null;
     this.#seatRun = null;
+    this.#inputQueue.clear(true);
     if (runId === null || seat === null) return;
     void setLiveControl(runId, 'agent', seat, new AbortController().signal)
       .catch(() => undefined);
@@ -328,6 +363,7 @@ export class DlInspectorLive extends LightElement {
   #dismiss(): void {
     this.#stop();
     this.#release();
+    this.url = '';
     if (this.state !== 'idle' && this.state !== 'ended') this.state = 'idle';
   }
 
@@ -418,6 +454,15 @@ export class DlInspectorLive extends LightElement {
       this.#seat = null;
       this.#label = null;
       this.#seatRun = null;
+      this.#inputQueue.clear(true);
+    }
+    // Keep the URL bar synced with the live page URL unless the user is actively editing it.
+    if (typeof update.url === 'string' && update.url !== '' && update.url !== this.#lastServerUrl) {
+      this.#lastServerUrl = update.url;
+      const urlInput = this.querySelector<HTMLInputElement>('input[type="url"]');
+      if (urlInput === null || document.activeElement !== urlInput) {
+        this.url = update.url;
+      }
     }
     // The update that ends a session carries the state alone; the frame it described
     // stays on the stage, because it is still the last thing the page showed.
@@ -593,11 +638,27 @@ export class DlInspectorLive extends LightElement {
     return 'service';
   }
 
-  async #control(state: 'agent' | 'human'): Promise<void> {
+  /** Hand the Live Browser seat back to the agent if this dock currently holds it.
+   *  Returns true when control was released to the agent, or false if this dock did not hold it. */
+  async releaseControl(): Promise<boolean> {
+    if (!this.#driving() || this.#seat === null) return false;
+    await this.#control('agent', false);
+    return this.#seat === null;
+  }
+
+  async #control(state: 'agent' | 'human', emitReleased = true): Promise<void> {
     const runId = this.runId;
     const input = this.#input;
     if (runId === null || input === null) return;
     if (state === 'human' && this.#observer()) return;
+    // Drop queued inputs immediately before changing control so stale frames cannot leak across
+    // hand-back or re-take transitions.
+    this.#inputQueue.clear(true);
+    this.#stopMoving();
+    this.#pressedButton = null;
+    this.#pressedPoint = null;
+    this.#suppressClick = null;
+    this.#composing = false;
     try {
       // Taking presents nothing and hands back what the take answered with: the token is
       // this dock's own, and it never travelled over anything another reader can see. The
@@ -605,15 +666,20 @@ export class DlInspectorLive extends LightElement {
       // is kept too — not as a credential, but as the one thing that says the seat is still
       // this dock's.
       const seat = await setLiveControl(runId, state, this.#seat, input.signal);
+      this.#inputQueue.clear(true);
       this.#driver = seat.driver;
       this.#seat = state === 'human' ? seat.token : null;
       this.#label = this.#seat === null ? null : seat.driver;
       this.#seatRun = this.#seat === null ? null : runId;
       this.state = this.#seat !== null ? 'taken' : 'live';
+      if (state === 'agent' && emitReleased && this.#seat === null) {
+        raise(this, 'dl-live-control-released', {runId});
+      }
     } catch (error) {
       // A seat somebody else took while this dock was asking is not a broken preview:
       // the stream already says who drives, and this dock stays the observer it is.
       if (error instanceof LiveBrowserRefusal && error.reason === 'taken_over') {
+        this.#inputQueue.clear(true);
         this.#seat = null;
         this.#label = null;
         this.#seatRun = null;
@@ -628,24 +694,48 @@ export class DlInspectorLive extends LightElement {
     const input = this.#input;
     const seat = this.#seat;
     if (runId === null || input === null || seat === null || !this.#driving()) return;
-    // Numbered as they are sent, so the page can drop one the wire overtook rather than
-    // running it over the state the event that overtook it already left.
-    this.#inputSequence += 1;
-    const numbered = {...event, sequence: this.#inputSequence};
-    void sendLiveInput(runId, numbered, seat, input.signal).catch(() => undefined);
+    this.#inputQueue.enqueue(event);
+  }
+
+  #mouseButton(button: number): 'left' | 'right' | 'middle' | null {
+    if (button === 0) return 'left';
+    if (button === 1) return 'middle';
+    if (button === 2) return 'right';
+    return null;
+  }
+
+  #canvasPoint(event: MouseEvent, clamp = false): {x: number; y: number} | null {
+    const canvas = this.#frameCanvas();
+    if (canvas === null) return null;
+    const box = canvas.getBoundingClientRect();
+    if (box.width === 0 || box.height === 0) return null;
+    const rawX = Math.round((event.clientX - box.left) * (canvas.width / box.width));
+    const rawY = Math.round((event.clientY - box.top) * (canvas.height / box.height));
+    if (!clamp) return {x: rawX, y: rawY};
+    return {
+      x: Math.min(canvas.width, Math.max(0, rawX)),
+      y: Math.min(canvas.height, Math.max(0, rawY)),
+    };
+  }
+
+  /** Flush any delayed pointer move before a discrete event so drag endpoints land accurately. */
+  #flushPendingMove(): void {
+    if (this.#moveTimer !== null) {
+      clearTimeout(this.#moveTimer);
+      this.#moveTimer = null;
+    }
+    const latest = this.#lastPoint;
+    this.#lastPoint = null;
+    if (latest !== null) {
+      this.#lastMove = performance.now();
+      this.#send({type: 'mouse', action: 'move', x: latest.x, y: latest.y});
+    }
   }
 
   #pointer(event: MouseEvent): void {
     if (!this.#driving()) return;
-    const canvas = this.#frameCanvas();
-    if (canvas === null) return;
-    const box = canvas.getBoundingClientRect();
-    if (box.width === 0) return;
-    const scale = canvas.width / box.width;
-    const point = {
-      x: Math.round((event.clientX - box.left) * scale),
-      y: Math.round((event.clientY - box.top) * (canvas.height / box.height)),
-    };
+    const point = this.#canvasPoint(event);
+    if (point === null) return;
     const now = performance.now();
     if (now - this.#lastMove < MOVE_INTERVAL_MS) {
       // A burst of moves is coalesced to its newest position: sending every one of them
@@ -677,18 +767,105 @@ export class DlInspectorLive extends LightElement {
     this.#lastPoint = null;
   }
 
+  #focusInputProxy(): void {
+    this.querySelector<HTMLTextAreaElement>('[data-live-input-proxy]')?.focus({preventScroll: true});
+  }
+
+  #clearInputProxy(): void {
+    const proxy = this.querySelector<HTMLTextAreaElement>('[data-live-input-proxy]');
+    if (proxy !== null && proxy.value !== '') proxy.value = '';
+  }
+
+  #sendTypedText(text: string): void {
+    if (text === '') return;
+    for (let offset = 0; offset < text.length; ) {
+      let end = Math.min(text.length, offset + MAX_TYPE_CHUNK_CHARS);
+      if (end < text.length) {
+        const lastCode = text.charCodeAt(end - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+      }
+      if (end <= offset) end = Math.min(text.length, offset + 1);
+      this.#send({type: 'key', action: 'type', text: text.slice(offset, end)});
+      offset = end;
+    }
+  }
+
+  #mousedown(event: MouseEvent): void {
+    if (!this.#driving()) return;
+    const button = this.#mouseButton(event.button);
+    if (button === null) return;
+    const point = this.#canvasPoint(event);
+    if (point === null) return;
+    this.#lastKeyWasEscape = false;
+    this.#focusInputProxy();
+    this.#flushPendingMove();
+    this.#pressedButton = button;
+    this.#pressedPoint = point;
+    const clickCount = Math.min(3, Math.max(1, event.detail || 1));
+    this.#send({
+      type: 'mouse',
+      action: 'down',
+      x: point.x,
+      y: point.y,
+      button,
+      click_count: clickCount,
+    });
+    event.preventDefault();
+  }
+
+  #mouseup(event: MouseEvent): void {
+    this.#completePointerUp(event);
+  }
+
+  #windowMouseup = (event: MouseEvent): void => {
+    this.#completePointerUp(event);
+  };
+
+  #completePointerUp(event: MouseEvent): void {
+    const button = this.#pressedButton;
+    if (button === null) return;
+    const pressedPoint = this.#pressedPoint;
+    this.#pressedButton = null;
+    this.#pressedPoint = null;
+    if (!this.#driving()) return;
+    const point = this.#canvasPoint(event, true) ?? pressedPoint;
+    if (point === null) return;
+    this.#stopMoving();
+    if (pressedPoint === null || point.x !== pressedPoint.x || point.y !== pressedPoint.y) {
+      this.#send({type: 'mouse', action: 'move', x: point.x, y: point.y});
+    }
+    const clickCount = Math.min(3, Math.max(1, event.detail || 1));
+    this.#send({
+      type: 'mouse',
+      action: 'up',
+      x: point.x,
+      y: point.y,
+      button,
+      click_count: clickCount,
+    });
+    this.#suppressClick = {button, at: performance.now()};
+  }
+
   #stageMouseButton(event: MouseEvent, button: 'left' | 'right' | 'middle'): void {
     if (!this.#driving()) return;
+    if (
+      this.#suppressClick !== null
+      && this.#suppressClick.button === button
+      && performance.now() - this.#suppressClick.at < 100
+    ) {
+      this.#suppressClick = null;
+      event.preventDefault();
+      return;
+    }
     this.#lastKeyWasEscape = false;
-    const canvas = this.#frameCanvas();
-    if (canvas === null) return;
-    const box = canvas.getBoundingClientRect();
-    if (box.width === 0) return;
+    const point = this.#canvasPoint(event);
+    if (point === null) return;
+    this.#flushPendingMove();
     this.#send({
       type: 'mouse',
       action: 'click',
-      x: Math.round((event.clientX - box.left) * (canvas.width / box.width)),
-      y: Math.round((event.clientY - box.top) * (canvas.height / box.height)),
+      x: point.x,
+      y: point.y,
       button,
     });
     event.preventDefault();
@@ -701,6 +878,9 @@ export class DlInspectorLive extends LightElement {
 
   #contextmenu(event: MouseEvent): void {
     event.preventDefault();
+    // On macOS and Linux, `contextmenu` fires while the right mouse button is still pressed
+    // (between `mousedown(right)` and `mouseup(right)`), so skip the fallback click dispatch.
+    if (this.#pressedButton === 'right') return;
     this.#stageMouseButton(event, 'right');
   }
 
@@ -716,10 +896,16 @@ export class DlInspectorLive extends LightElement {
   }
 
   #keydown(event: KeyboardEvent): void {
-    if (!this.#driving() || isImeKey(event)) return;
+    if (!this.#driving() || isImeKey(event) || this.#composing) return;
     // WCAG 2.1.2: never trap Tab/Shift+Tab inside the stage so keyboard users can reach
     // "Hand back to the agent" and surrounding controls.
     if (event.key === 'Tab') {
+      this.#lastKeyWasEscape = false;
+      return;
+    }
+    // Let Ctrl+V / Cmd+V trigger the browser's native paste event so local clipboard text
+    // (such as 2FA/SSO codes) is forwarded via `{type: 'key', action: 'type', text}`.
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'v') {
       this.#lastKeyWasEscape = false;
       return;
     }
@@ -751,20 +937,61 @@ export class DlInspectorLive extends LightElement {
     event.preventDefault();
   }
 
+  #pasted(event: ClipboardEvent): void {
+    if (!this.#driving()) return;
+    const text = event.clipboardData?.getData('text/plain') ?? '';
+    if (text === '') return;
+    this.#lastKeyWasEscape = false;
+    this.#sendTypedText(text);
+    this.#clearInputProxy();
+    event.preventDefault();
+  }
+
+  #compositionStart(): void {
+    if (!this.#driving()) return;
+    this.#composing = true;
+  }
+
+  #compositionEnd(event: CompositionEvent): void {
+    this.#composing = false;
+    this.#clearInputProxy();
+    if (!this.#driving()) return;
+    const text = event.data ?? '';
+    if (text === '') return;
+    this.#lastKeyWasEscape = false;
+    this.#sendTypedText(text);
+  }
+
+  #proxyInput(event: Event): void {
+    if ((event as InputEvent).isComposing || this.#composing) return;
+    this.#clearInputProxy();
+  }
+
   #playwrightKey(event: KeyboardEvent): string {
+    const key = event.key === ' ' ? 'Space' : event.key;
     const modifiers: string[] = [];
     if (event.ctrlKey) modifiers.push('Control');
     if (event.altKey) modifiers.push('Alt');
     if (event.metaKey) modifiers.push('Meta');
-    if (event.shiftKey && (event.key.length > 1 || modifiers.length > 0)) {
+    if (event.shiftKey && (key.length > 1 || modifiers.length > 0)) {
       modifiers.push('Shift');
     }
-    return modifiers.length > 0 ? [...modifiers, event.key].join('+') : event.key;
+    return modifiers.length > 0 ? [...modifiers, key].join('+') : key;
   }
 
   #wheelled(event: WheelEvent): void {
     if (!this.#driving()) return;
-    this.#send({type: 'wheel', delta_x: Math.round(event.deltaX), delta_y: Math.round(event.deltaY)});
+    const point = this.#canvasPoint(event);
+    if (point === null) return;
+    this.#flushPendingMove();
+    this.#send({
+      type: 'wheel',
+      action: 'wheel',
+      x: point.x,
+      y: point.y,
+      delta_x: Math.round(event.deltaX),
+      delta_y: Math.round(event.deltaY),
+    });
     event.preventDefault();
   }
 
@@ -864,11 +1091,33 @@ export class DlInspectorLive extends LightElement {
     }
     const taken = this.#driving();
     return html`
-      <div class=${liveStyles.stage} tabindex=${taken ? '0' : nothing}
+      <div class=${liveStyles.stage}
+           @mousedown=${this.#mousedown} @mouseup=${this.#mouseup}
            @mousemove=${this.#pointer} @click=${this.#clicked}
            @auxclick=${this.#auxclick}
            @keydown=${this.#keydown} @wheel=${this.#wheelled}
+           @paste=${this.#pasted}
+           @compositionstart=${this.#compositionStart}
+           @compositionend=${this.#compositionEnd}
            @contextmenu=${this.#contextmenu}>
+        ${taken ? html`
+          <textarea
+            class="dl-input ${liveStyles.inputProxy}"
+            data-live-input-proxy
+            tabindex="0"
+            rows="1"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-label=${msg('Type or paste into the remote browser', {id: 'inspectorLive.inputProxyAria'})}
+            @input=${this.#proxyInput}
+            @blur=${() => {
+              this.#composing = false;
+              this.#clearInputProxy();
+            }}
+          ></textarea>
+        ` : nothing}
         <canvas class=${liveStyles.frame} width=${frame.width} height=${frame.height}
                 role="img"
                 aria-label=${msg('The page this Run is driving', {id: 'inspectorLive.frameAlt'})}></canvas>
@@ -884,7 +1133,7 @@ export class DlInspectorLive extends LightElement {
       <div class=${liveStyles.controls}>
         <button type="button" class=${liveStyles.action} data-live-control ?disabled=${!live || observer}
                 aria-label=${taken
-                  ? msg('Hand the browser back to the agent', {id: 'inspectorLive.releaseAria'})
+                  ? msg('Hand back to the agent — release browser control', {id: 'inspectorLive.releaseAria'})
                   : observer
                     ? msg('Another viewer is driving this page', {id: 'inspectorLive.otherDriver'})
                     : msg('Take over the browser', {id: 'inspectorLive.takeOverAria'})}
@@ -896,7 +1145,7 @@ export class DlInspectorLive extends LightElement {
       </div>
       ${taken ? html`
         <p class=${liveStyles.notice} role="note">
-          ${msg('While you hold control, the agent’s page actions are refused.', {id: 'inspectorLive.notice'})}
+          ${msg('While you hold control, the agent pauses until you hand control back.', {id: 'inspectorLive.notice'})}
         </p>
         <form class=${liveStyles.navigate} @submit=${this.#navigate}>
           <input class="dl-input ${liveStyles.url}" type="url" inputmode="url" .value=${this.url}
@@ -915,5 +1164,9 @@ customElements.define('dl-inspector-live', DlInspectorLive);
 declare global {
   interface HTMLElementTagNameMap {
     'dl-inspector-live': DlInspectorLive;
+  }
+
+  interface HTMLElementEventMap {
+    'dl-live-control-released': CustomEvent<LiveControlReleasedDetail>;
   }
 }

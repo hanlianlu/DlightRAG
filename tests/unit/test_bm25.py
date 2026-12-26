@@ -561,13 +561,19 @@ async def test_bm25_ensure_index_verifies_qualified_text_config_by_schema() -> N
     ) in executed
 
 
-async def test_bm25_routes_chinese_query_to_jieba_profile_only(
+async def test_bm25_routes_chinese_query_to_jieba_and_simple_and_fuses_via_rrf(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(BM25LanguageClassifier, "detect", lambda *_args: "zh")
-    searcher = SimpleNamespace(
-        search_profile=AsyncMock(
-            return_value=[
+
+    async def search_profile(
+        _query: str, *, profile_name: str, language: str | None, scope: Any, limit: int
+    ) -> list[dict[str, Any]]:
+        assert scope is None
+        assert limit == 5
+        if profile_name == "zh":
+            assert language == "zh"
+            return [
                 {
                     "chunk_id": "zh-hit",
                     "content": "现金流",
@@ -576,8 +582,19 @@ async def test_bm25_routes_chinese_query_to_jieba_profile_only(
                     "score": 2.0,
                 }
             ]
-        )
-    )
+        assert profile_name == "simple"
+        assert language is None
+        return [
+            {
+                "chunk_id": "table-hit",
+                "content": "Q4 2025 现金流 1200M",
+                "file_path": "table.md",
+                "bm25_profile": "simple",
+                "score": 1.2,
+            }
+        ]
+
+    searcher = SimpleNamespace(search_profile=AsyncMock(side_effect=search_profile))
     bm25 = _profiled_bm25(
         searcher,
         profiles=(
@@ -589,14 +606,11 @@ async def test_bm25_routes_chinese_query_to_jieba_profile_only(
 
     rows = await bm25.search("现金流", scope=None, top_k=5)
 
-    assert searcher.search_profile.await_count == 1
-    assert searcher.search_profile.await_args.kwargs == {
-        "profile_name": "zh",
-        "language": "zh",
-        "scope": None,
-        "limit": 5,
-    }
-    assert {row["chunk_id"] for row in rows} == {"zh-hit"}
+    assert [call.kwargs["profile_name"] for call in searcher.search_profile.await_args_list] == [
+        "zh",
+        "simple",
+    ]
+    assert {row["chunk_id"] for row in rows} == {"zh-hit", "table-hit"}
 
 
 def test_bm25_profile_rejects_unsafe_language_code() -> None:
@@ -604,13 +618,16 @@ def test_bm25_profile_rejects_unsafe_language_code() -> None:
         BM25Profile(name="bad", text_config="simple", languages=("en';drop",))
 
 
-async def test_bm25_routes_configured_language_to_matching_profile_only(
+async def test_bm25_routes_configured_language_plus_simple(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(BM25LanguageClassifier, "detect", lambda *_args: "de")
     searcher = SimpleNamespace(
         search_profile=AsyncMock(
-            return_value=[{"chunk_id": "de-hit", "content": "Umsatz", "score": 2.0}]
+            side_effect=[
+                [{"chunk_id": "de-hit", "content": "Umsatz", "score": 2.0}],
+                [],
+            ]
         )
     )
     bm25 = _profiled_bm25(
@@ -624,19 +641,25 @@ async def test_bm25_routes_configured_language_to_matching_profile_only(
 
     rows = await bm25.search("Wie hoch ist der Umsatz im letzten Quartal?", scope=None)
 
-    assert searcher.search_profile.await_count == 1
-    assert searcher.search_profile.await_args.kwargs["profile_name"] == "de"
-    assert searcher.search_profile.await_args.kwargs["language"] == "de"
+    assert [call.kwargs["profile_name"] for call in searcher.search_profile.await_args_list] == [
+        "de",
+        "simple",
+    ]
+    assert searcher.search_profile.await_args_list[0].kwargs["language"] == "de"
+    assert searcher.search_profile.await_args_list[1].kwargs["language"] is None
     assert {row["chunk_id"] for row in rows} == {"de-hit"}
 
 
-async def test_bm25_routes_region_language_tag_to_profile_only(
+async def test_bm25_routes_region_language_tag_plus_simple(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(BM25LanguageClassifier, "detect", lambda *_args: "de")
     searcher = SimpleNamespace(
         search_profile=AsyncMock(
-            return_value=[{"chunk_id": "de-hit", "content": "Umsatz", "score": 2.0}]
+            side_effect=[
+                [{"chunk_id": "de-hit", "content": "Umsatz", "score": 2.0}],
+                [],
+            ]
         )
     )
     bm25 = _profiled_bm25(
@@ -650,10 +673,93 @@ async def test_bm25_routes_region_language_tag_to_profile_only(
 
     rows = await bm25.search("Wie hoch ist der Umsatz im letzten Quartal?", scope=None)
 
-    assert searcher.search_profile.await_count == 1
-    assert searcher.search_profile.await_args.kwargs["profile_name"] == "de"
-    assert searcher.search_profile.await_args.kwargs["language"] == "de"
+    assert [call.kwargs["profile_name"] for call in searcher.search_profile.await_args_list] == [
+        "de",
+        "simple",
+    ]
+    assert searcher.search_profile.await_args_list[0].kwargs["language"] == "de"
     assert {row["chunk_id"] for row in rows} == {"de-hit"}
+
+
+async def test_bm25_multilingual_queries_active_workspace_buckets_and_drops_zero_scores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chinese query in a bilingual workspace still finds English chunks & simple tables via RRF."""
+    monkeypatch.setattr(
+        BM25LanguageClassifier, "detect", lambda _self, text: "zh" if "毛利" in text else "en"
+    )
+
+    async def search_profile(
+        _query: str, *, profile_name: str, language: str | None, scope: Any, limit: int
+    ) -> list[dict[str, Any]]:
+        if profile_name == "zh":
+            return [
+                {"chunk_id": "shared-bilingual", "content": "NVDA 毛利率", "score": 3.0},
+                {"chunk_id": "zh-zero", "content": "unrelated", "score": 0.0},
+            ]
+        if profile_name == "simple":
+            return [{"chunk_id": "shared-bilingual", "content": "NVDA 毛利率", "score": 100.0}]
+        if profile_name == "en":
+            return [
+                {"chunk_id": "en-10k", "content": "NVDA Data Center gross margin", "score": 1.5},
+                {"chunk_id": "en-zero", "content": "noise", "score": 0.0},
+            ]
+        return []
+
+    searcher = SimpleNamespace(
+        search_profile=AsyncMock(side_effect=search_profile),
+        active_languages=AsyncMock(return_value=("en", "zh", "simple")),
+    )
+    bm25 = _profiled_bm25(
+        searcher,
+        profiles=(
+            BM25Profile(name="zh", text_config="public.jiebacfg", languages=("zh",)),
+            BM25Profile(name="en", text_config="english", languages=("en",)),
+            BM25_PROFILE_FALLBACK,
+        ),
+    )
+
+    rows = await bm25.search("NVDA 毛利率", scope=None, top_k=5)
+
+    queried_profiles = [
+        call.kwargs["profile_name"] for call in searcher.search_profile.await_args_list
+    ]
+    assert queried_profiles == ["zh", "en", "simple"]
+    # Zero-score rows are excluded; shared-bilingual wins via RRF agreement, en-10k is retained.
+    assert [row["chunk_id"] for row in rows] == ["shared-bilingual", "en-10k"]
+
+
+async def test_pg_bm25_active_languages_caches_and_filters_non_positive_scores() -> None:
+    now = 0.0
+    conn = AsyncMock()
+    conn.fetch.side_effect = [
+        [{"dlightrag_bm25_language": "en"}, {"dlightrag_bm25_language": "zh"}],
+        [
+            {"id": "hit", "content": "ok", "file_path": "a.md", "full_doc_id": "d1", "score": 1.2},
+            {"id": "miss", "content": "no", "file_path": "b.md", "full_doc_id": "d2", "score": 0.0},
+        ],
+    ]
+    pool = MagicMock()
+    pool.acquire.return_value.__aenter__.return_value = conn
+    bm25 = PGBM25ProfileSearch(
+        pool=pool,
+        workspace="finance",
+        profiles=(
+            BM25Profile(name="en", text_config="english", languages=("en",)),
+            BM25Profile(name="zh", text_config="public.jiebacfg", languages=("zh",)),
+            BM25_PROFILE_FALLBACK,
+        ),
+        clock=lambda: now,
+    )
+
+    assert await bm25.active_languages() == ("en", "zh")
+    now = 10.0
+    # Cached within TTL — does not re-query PG.
+    assert await bm25.active_languages() == ("en", "zh")
+    assert conn.fetch.await_count == 1
+
+    rows = await bm25.search_profile("query", profile_name="en", language="en", scope=None, limit=5)
+    assert [row["chunk_id"] for row in rows] == ["hit"]
 
 
 async def test_bm25_routes_unknown_language_to_simple_fallback(
@@ -684,3 +790,93 @@ async def test_bm25_routes_unknown_language_to_simple_fallback(
     assert searcher.search_profile.await_args.kwargs["profile_name"] == "simple"
     assert searcher.search_profile.await_args.kwargs["language"] is None
     assert {row["chunk_id"] for row in rows} == {"simple-hit"}
+
+
+async def test_bm25_deduplicates_language_hits_from_simple_and_guards_null_nan_scores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Global simple index must not double-vote English hits over Chinese hits in bilingual RRF."""
+    monkeypatch.setattr(
+        BM25LanguageClassifier, "detect", lambda _self, text: "zh" if "安全" in text else "en"
+    )
+
+    async def search_profile(
+        _query: str, *, profile_name: str, language: str | None, scope: Any, limit: int
+    ) -> list[dict[str, Any]]:
+        if profile_name == "zh":
+            return [
+                {"chunk_id": "zh-top", "content": "并发安全", "score": 3.0},
+                {"chunk_id": "zh-nan", "content": "bad", "score": float("nan")},
+                {"chunk_id": "zh-none", "content": "null", "score": None},
+            ]
+        if profile_name == "en":
+            return [
+                {"chunk_id": "en-top", "content": "Python concurrency", "score": 2.0},
+                {"chunk_id": "en-inf", "content": "inf", "score": float("inf")},
+            ]
+        if profile_name == "simple":
+            # English hit also matched simple; ticker-only hit did not match en or zh.
+            return [
+                {"chunk_id": "en-top", "content": "Python concurrency", "score": 5.0},
+                {"chunk_id": "ticker-only", "content": "PY-402", "score": 1.0},
+            ]
+        return []
+
+    searcher = SimpleNamespace(
+        search_profile=AsyncMock(side_effect=search_profile),
+        active_languages=AsyncMock(return_value=("en", "zh")),
+    )
+    bm25 = _profiled_bm25(
+        searcher,
+        profiles=(
+            BM25Profile(name="zh", text_config="public.jiebacfg", languages=("zh",)),
+            BM25Profile(name="en", text_config="english", languages=("en",)),
+            BM25_PROFILE_FALLBACK,
+        ),
+    )
+
+    rows = await bm25.search("Python 并发安全", scope=None, top_k=5)
+
+    assert [row["chunk_id"] for row in rows] == ["zh-top", "en-top", "ticker-only"]
+    # Equal single-leg rank-1 RRF scores: en-top was NOT double-voted by simple.
+    by_id = {row["chunk_id"]: row["score"] for row in rows}
+    assert by_id["zh-top"] == pytest.approx(by_id["en-top"])
+
+
+async def test_pg_bm25_active_languages_uses_skip_scan_and_guards_null_nan() -> None:
+    from dlightrag.adapters.postgres.corpus.corpus_bm25 import _ACTIVE_LANGUAGES_SQL
+
+    assert "WITH RECURSIVE" in _ACTIVE_LANGUAGES_SQL
+    assert "CROSS JOIN LATERAL" in _ACTIVE_LANGUAGES_SQL
+
+    conn = AsyncMock()
+    conn.fetch.return_value = [
+        {"id": "ok", "content": "a", "file_path": "a.md", "full_doc_id": "d1", "score": 1.5},
+        {"id": "null", "content": "b", "file_path": "b.md", "full_doc_id": "d2", "score": None},
+        {
+            "id": "nan",
+            "content": "c",
+            "file_path": "c.md",
+            "full_doc_id": "d3",
+            "score": float("nan"),
+        },
+        {
+            "id": "inf",
+            "content": "d",
+            "file_path": "d.md",
+            "full_doc_id": "d4",
+            "score": float("inf"),
+        },
+    ]
+    pool = MagicMock()
+    pool.acquire.return_value.__aenter__.return_value = conn
+    bm25 = PGBM25ProfileSearch(
+        pool=pool,
+        workspace="default",
+        profiles=(BM25_PROFILE_FALLBACK,),
+    )
+
+    rows = await bm25.search_profile(
+        "query", profile_name="simple", language=None, scope=None, limit=5
+    )
+    assert [row["chunk_id"] for row in rows] == ["ok"]

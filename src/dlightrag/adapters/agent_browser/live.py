@@ -461,6 +461,16 @@ class PlaywrightLivePage:
         """The Playwright page the Run drives now, or None while it drives none."""
         return self._browser.live_page()
 
+    def url(self) -> str | None:
+        """The redacted URL of the active page the Run drives now, or None."""
+        live_url = getattr(self._browser, "live_url", None)
+        if callable(live_url):
+            value = live_url()
+            return value if isinstance(value, str) and value else None
+        page = self.page()
+        raw = None if page is None else getattr(page, "url", None)
+        return raw if isinstance(raw, str) and raw else None
+
 
 class LiveBrowserSession:
     """One Run's live preview: its page's frames, and the driving seat of that page.
@@ -518,6 +528,9 @@ class LiveBrowserSession:
         #: The highest input sequence this seat has run, so an event the wire overtook is
         #: dropped rather than run over the state a later one already left.
         self._input_sequence = 0
+        #: Serializes Playwright input dispatch and sequence checks per live session so rapid
+        #: concurrent HTTP input requests never interleave or drop discrete keystrokes.
+        self._input_lock = asyncio.Lock()
 
     @property
     def owner_id(self) -> str:
@@ -652,26 +665,27 @@ class LiveBrowserSession:
         already run is dropped for ordering rather than run: it describes a page that the
         event which overtook it has already changed.
         """
-        self._require_live()
-        if not self._control.taken_over or self._seat is None or token != self._seat:
-            raise page_failure("taken_over")
-        if key and key in self._keys:
-            return
-        if event.sequence and event.sequence <= self._input_sequence:
-            return
-        page = self._page.page()
-        if page is None:
-            raise page_failure("no_page")
-        await self._dispatch(page, event)
-        if self._screencast is not None and self._page.page() is not self._active_page:
-            self._screencast.wake()
-        if event.sequence:
-            self._input_sequence = event.sequence
-        if key:
-            self._keys[key] = None
-            if len(self._keys) > _REMEMBERED_INPUT_KEYS:
-                self._keys.pop(next(iter(self._keys)))
-        self._input.set()
+        async with self._input_lock:
+            self._require_live()
+            if not self._control.taken_over or self._seat is None or token != self._seat:
+                raise page_failure("taken_over")
+            if key and key in self._keys:
+                return
+            if event.sequence and event.sequence <= self._input_sequence:
+                return
+            page = self._page.page()
+            if page is None:
+                raise page_failure("no_page")
+            if event.sequence:
+                self._input_sequence = event.sequence
+            if key:
+                self._keys[key] = None
+                if len(self._keys) > _REMEMBERED_INPUT_KEYS:
+                    self._keys.pop(next(iter(self._keys)))
+            await self._dispatch(page, event)
+            if self._screencast is not None and self._page.page() is not self._active_page:
+                self._screencast.wake()
+            self._input.set()
 
     async def close(self) -> None:
         """End the session: stop the screencast and give the driving seat back.
@@ -924,6 +938,17 @@ class LiveBrowserSession:
         """
         return 1.0 / max(self._budget.frames_per_second, _MIN_FRAMES_PER_SECOND)
 
+    def _active_url(self) -> str | None:
+        if self._closed:
+            return None
+        url_getter = getattr(self._page, "url", None)
+        if callable(url_getter):
+            value = url_getter()
+            return value if isinstance(value, str) and value else None
+        page = self._page.page()
+        raw = None if page is None else getattr(page, "url", None)
+        return raw if isinstance(raw, str) and raw else None
+
     def _update(self, frame: Frame | None = None) -> LiveUpdate:
         """One state update, carrying the frame it describes in the bytes a reader reads.
 
@@ -943,6 +968,7 @@ class LiveBrowserSession:
             budget=self._budget,
             at=time.time(),
             ended=self._ended,
+            url=self._active_url(),
         )
 
     def _end_subscribers(self) -> None:

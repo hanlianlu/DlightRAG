@@ -33,6 +33,7 @@ from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
 from dlightrag.engine.agent.run.bindings import RunToolClaim
 from dlightrag.engine.agent.run.contract import (
     ENVIRONMENT,
+    EVERY_REQUEST,
     Accepted,
     Admission,
     Bound,
@@ -173,8 +174,8 @@ class ConversationsModule:
         # What is copied lands in the workspace, so there is nothing to bring without one.
         files = (
             (
-                DeclaredTool(read_conversation_declaration()),
-                DeclaredTool(copy_from_conversation_declaration()),
+                DeclaredTool(read_conversation_declaration(), EVERY_REQUEST),
+                DeclaredTool(copy_from_conversation_declaration(), EVERY_REQUEST),
             )
             if ENVIRONMENT in shape.held
             else ()
@@ -188,7 +189,8 @@ class ConversationsModule:
             (ReferenceSection(block, frozenset({SEND_TO_CONVERSATION}), order=30),) if block else ()
         )
         return Declared(
-            (*files, DeclaredTool(send_to_conversation_declaration())), references=references
+            (*files, DeclaredTool(send_to_conversation_declaration(), EVERY_REQUEST)),
+            references=references,
         )
 
     def bind(self, pin: ConversationsPin, shape: Shape, run: RunServices) -> Bound:

@@ -15,6 +15,8 @@ names what the Run is doing rather than a stage of a pipeline the Run no longer 
   result, returns the Run here.
 - ``generating``: the text of the answer is being written to the client, from its first streamed
   token, or from the moment a finished answer is read out whole, until the Run settles.
+- ``waiting_for_human``: the Run has durably suspended in ``WaitingForHuman`` (ADR 0136) for a
+  person's response and released its worker slot until the owner responds or the wait expires.
 """
 
 from __future__ import annotations
@@ -24,5 +26,6 @@ from typing import Final
 PREPARING: Final = "preparing"
 WORKING: Final = "working"
 GENERATING: Final = "generating"
+WAITING_FOR_HUMAN: Final = "waiting_for_human"
 
-__all__ = ["GENERATING", "PREPARING", "WORKING"]
+__all__ = ["GENERATING", "PREPARING", "WAITING_FOR_HUMAN", "WORKING"]

@@ -69,6 +69,7 @@ from dlightrag.engine.agent.session.runtime import (
     AgentOperationCancelled,
     AgentSessionEvent,
     AgentSessionRuntime,
+    ToolEffectResult,
 )
 from dlightrag.engine.agent.skills import LoadSkillInput
 from dlightrag.engine.agent.tool_content import ToolTextPart
@@ -368,6 +369,7 @@ async def test_a_tool_effect_touches_shared_run_state_only_in_source_order() -> 
 
     earlier_returned.set()
     settled = await settling
+    assert isinstance(settled, ToolEffectResult)
 
     assert settled.result.outcome == "succeeded"
     assert [row["call_id"] for row in prepared.trace["tool_observations"]] == ["lookup-call"]
@@ -816,6 +818,7 @@ async def test_artifact_attachment_settles_as_a_typed_host_update(tmp_path: Path
         already_in_source_order,
     )
 
+    assert isinstance(settled, ToolEffectResult)
     assert settled.host_delta is not None
     attachment = settled.host_delta.artifact_attachment
     assert attachment is not None
@@ -973,6 +976,7 @@ async def test_the_runtime_measures_one_tool_attempt_and_publishes_it_on_settlem
         already_in_source_order,
     )
 
+    assert isinstance(settled, ToolEffectResult)
     assert settled.result.outcome == "failed"
     assert settled.duration_ms is not None
     assert settled.duration_ms >= 25
@@ -2363,8 +2367,20 @@ async def test_a_follow_up_run_extends_the_previous_runs_last_request_on_the_wir
     earlier, later = wire.bodies[1], wire.bodies[2]
 
     assert json.dumps(later["tools"]) == json.dumps(earlier["tools"])
-    # Pydantic's generated field titles restate the field names, so the model is not sent them.
-    assert '"title"' not in json.dumps(earlier["tools"])
+
+    # Pydantic's generated schema "title" annotations restate the field names, so the model is not
+    # sent them (while genuine parameter names like MetadataFilter.title remain property keys).
+    def _has_schema_title_annotation(node: Any) -> bool:
+        if isinstance(node, dict):
+            return any(
+                (key == "title" and isinstance(value, str)) or _has_schema_title_annotation(value)
+                for key, value in node.items()
+            )
+        if isinstance(node, list):
+            return any(_has_schema_title_annotation(item) for item in node)
+        return False
+
+    assert not _has_schema_title_annotation(earlier["tools"])
     # Run 1's `<run_context>` (including Run 1's query-scoped memory) persists on Run 1's user
     # turn, while Run 2's updated memory attaches to Run 2's own user turn after the transcript.
     # Run 2 therefore STILL extends 100% of Run 1's wire request byte-for-byte even when memory

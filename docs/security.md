@@ -810,8 +810,9 @@ DlightRAG checks only the URLs it hands over and accepts back.
   binding of page, Resource Handle and URL, not that an anonymous GET serves the same page.
   Each row's acquisition is `browser_render`, `browser_capture` or `browser_download`. Page
   text, snapshots, dialogs and screenshots are untrusted context, never Evidence; only
-  `capture` and a downloaded file become Resources, a download Evidence once read. Citing and
-  keeping signed or script-made URLs private:
+  `capture` and a downloaded file become Web Resources, a download Evidence once read. A
+  screenshot an Answer shows is served like every Run Resource, to the Run's owner alone.
+  Citing and keeping signed or script-made URLs private:
   [Resource reading](resource-reading.md#browser-captures-and-downloads).
 - **Verification walls.** A CAPTCHA or other human-verification check surfaces as an HTTP
   error or page text; the tool's description tells the model to stop and report it, sign-ups

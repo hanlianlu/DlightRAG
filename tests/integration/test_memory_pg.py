@@ -703,14 +703,26 @@ async def test_pg_recall_needs_a_chinese_content_word_not_a_space_or_a_function_
     assert _bodies(related.relevant) == ["周末 在 上海 跑步"]
 
 
-async def test_pg_recall_finds_a_fact_restated_word_for_word(store: PostgresMemoryStore) -> None:
+async def test_pg_search_omits_exact_full_prompt_scan_while_dedup_keeps_exact_match(
+    store: PostgresMemoryStore,
+) -> None:
     memory = Memory(store)
-    # Every word is a stopword, so only the exact leg can find it.
-    await _remember(memory, "It is what it is.")
+    # Every word is a stopword: natural-language search skips the wasted exact-body scan, while
+    # write deduplication and exact-body forget still resolve by normalized_body.
+    first = await _remember(memory, "It is what it is.")
 
     result = await memory.recall(owner_id="alpha", query="it is what it is.")
+    duplicate = await memory.remember(
+        owner_id="alpha",
+        kind="fact",
+        body="  IT IS what it is. ",
+        provenance=_provenance(),
+        idempotency_key="dup-stopwords",
+    )
 
-    assert _bodies(result.relevant) == ["It is what it is."]
+    assert result.relevant == ()
+    assert duplicate.outcome == "unchanged"
+    assert duplicate.memory_id == first.memory_id
 
 
 @pytest.mark.parametrize(("floor", "recalled"), [(0.5, ["Runs a small coffeehouse."]), (None, [])])
@@ -907,7 +919,9 @@ async def test_pg_memory_runs_on_whatever_text_search_a_managed_server_has(
     assert installed == set(preinstalled)
     assert _bodies(shared_word.standing) == ["Answer in Chinese."]
     assert _bodies(shared_word.relevant) == (["Lives in Berlin."] if bm25 else [])
-    assert _bodies(restated.relevant) == ["It is what it is."]
+    # Natural-language search omits the wasted exact-body scan; stopword-only facts are not
+    # surfaced by sparse BM25 alone.
+    assert restated.relevant == ()
 
 
 async def test_pg_a_running_process_keeps_recalling_while_the_writer_rebuilds_bm25() -> None:
@@ -3035,7 +3049,7 @@ async def test_pg_every_search_leg_leaves_a_scoped_record_out_and_finds_it_in_sc
         legs = {
             candidate.leg for candidate in found if candidate.record.memory_id == scoped.memory_id
         }
-        assert legs == ({"exact", "sparse", "dense"} if present else set()), scopes
+        assert legs == ({"sparse", "dense"} if present else set()), scopes
 
 
 async def test_pg_a_correction_keeps_the_scope_of_the_record_it_replaces(
@@ -3199,3 +3213,468 @@ async def test_pg_a_scope_that_cannot_stand_is_refused_and_nothing_is_written(
         )
 
     assert await _active(memory) == ()
+
+
+# ----------------------------------------------------------------- Wave 2B durable memory upgrades
+
+
+async def test_pg_dense_index_is_partial_active_and_upgrades_global_index_idempotently(
+    dense_store: tuple[PostgresMemoryStore, _TopicEmbedder],
+) -> None:
+    store, _ = dense_store
+    pool = store._pool
+    assert pool is not None
+
+    async with pool.acquire() as conn:
+        indexdef = str(
+            await conn.fetchval(
+                "SELECT indexdef FROM pg_indexes "
+                "WHERE tablename = 'dlightrag_memory_records' "
+                "AND indexname = 'idx_dlightrag_memory_records_dense'"
+            )
+        )
+    assert "USING hnsw" in indexdef and "WHERE (status = 'active'::text)" in indexdef
+
+    # Simulate an older deployment with a global unpartitioned HNSW index and verify initialize()
+    # idempotently replaces it with the partial active HNSW index.
+    async with pool.acquire() as conn:
+        await conn.execute("DROP INDEX idx_dlightrag_memory_records_dense")
+        await conn.execute(
+            "CREATE INDEX idx_dlightrag_memory_records_dense "
+            "ON dlightrag_memory_records USING hnsw (embedding halfvec_cosine_ops)"
+        )
+    await store.initialize()
+    async with pool.acquire() as conn:
+        upgraded = str(
+            await conn.fetchval(
+                "SELECT indexdef FROM pg_indexes "
+                "WHERE tablename = 'dlightrag_memory_records' "
+                "AND indexname = 'idx_dlightrag_memory_records_dense'"
+            )
+        )
+    assert "USING hnsw" in upgraded and "WHERE (status = 'active'::text)" in upgraded
+
+
+async def test_pg_dense_search_uses_relaxed_order_iterative_scan_even_when_default_is_off() -> None:
+    await skip_without_postgres()
+    embedder = _TopicEmbedder(relevance_floor=0.0)
+    db_name = f"dlightrag_mem_{uuid.uuid4().hex[:12]}"
+    admin = await asyncpg.connect(**_PG)
+    try:
+        await admin.execute(f'CREATE DATABASE "{db_name}"')
+    finally:
+        await admin.close()
+
+    async def disable_iterative_scan(conn: asyncpg.Connection) -> None:
+        await conn.execute("SET hnsw.iterative_scan = 'off'")
+        await conn.execute("SET enable_sort = off")
+        await conn.execute("SET hnsw.ef_search = 40")
+
+    pool = await asyncpg.create_pool(**{**_PG, "database": db_name}, min_size=1, max_size=4)
+    constrained_pool: asyncpg.Pool | None = None
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        store = PostgresMemoryStore(pool=pool, embedder=embedder)
+        await store.initialize()
+        rng = random.Random(11)
+        rows = [
+            (
+                owner,
+                uuid.uuid4(),
+                f"{owner} {number}",
+                embedder.fingerprint,
+                "["
+                + ",".join(f"{abs(rng.gauss(0.5, 0.2)):.4f}" for _ in range(embedder.dim))
+                + "]",
+            )
+            for owner, count in (("alpha", 40), ("beta", 1500))
+            for number in range(count)
+        ]
+        async with pool.acquire() as conn:
+            await conn.executemany(
+                "INSERT INTO dlightrag_memory_records (owner_id, memory_id, kind, body, "
+                "normalized_body, origin_kind, origin_id, status, embedding_fingerprint, embedding, "
+                "created_at, updated_at) VALUES ($1, $2, 'fact', $3, $3, 'answer_run', 'run-1', "
+                "'active', $4, $5::halfvec, now(), now())",
+                rows,
+            )
+            await conn.execute("ANALYZE dlightrag_memory_records")
+
+        constrained_pool = await asyncpg.create_pool(
+            **{**_PG, "database": db_name},
+            min_size=1,
+            max_size=4,
+            init=disable_iterative_scan,
+        )
+        constrained_store = PostgresMemoryStore(pool=constrained_pool, embedder=embedder)
+        await constrained_store.verify()
+        # With session default hnsw.iterative_scan='off' and enable_sort=off, a raw query without
+        # SET LOCAL hnsw.iterative_scan='relaxed_order' returns < 10 rows; store.search() must
+        # still fill all 10 dense candidates in non-increasing cosine-score order.
+        found = await constrained_store.search(owner_id="alpha", query="tea coffee train", limit=10)
+        dense = [candidate for candidate in found if candidate.leg == "dense"]
+        assert len(dense) == 10
+        assert [c.score for c in dense] == sorted((c.score for c in dense), reverse=True)
+    finally:
+        if constrained_pool is not None:
+            await constrained_pool.close()
+        await pool.close()
+        await drop_database(db_name)
+
+
+async def test_pg_search_overlaps_query_embedding_with_sparse_bm25() -> None:
+    embed_started = asyncio.Event()
+    release_embed = asyncio.Event()
+
+    class _CoordinatedEmbedder(_TopicEmbedder):
+        async def embed_query(self, text: str) -> list[float]:
+            embed_started.set()
+            await release_embed.wait()
+            return await super().embed_query(text)
+
+    async with _scratch_store(_CoordinatedEmbedder()) as store:
+        memory = Memory(store)
+        await _remember(memory, "Prefers green tea.")
+        original_read = store._read
+        sparse_finished_while_embed_blocked = False
+
+        async def observing_read(operation: Any) -> Any:
+            nonlocal sparse_finished_while_embed_blocked
+            result = await original_read(operation)
+            if embed_started.is_set() and not release_embed.is_set():
+                sparse_finished_while_embed_blocked = True
+                release_embed.set()
+            return result
+
+        store._read = observing_read  # type: ignore[method-assign]
+        candidates = await store.search(owner_id="alpha", query="green tea", limit=10)
+
+        assert sparse_finished_while_embed_blocked is True
+        assert {c.leg for c in candidates} == {"sparse", "dense"}
+        assert {c.ranking for c in candidates if c.leg == "sparse"} == {"sparse:en"}
+
+
+async def test_pg_cross_language_bm25_tags_distinct_per_language_rrf_rankings(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    for idx in range(25):
+        await _remember(memory, f"Python engineering guideline {idx}.")
+    await _remember(memory, "Python 代码审查优先看并发安全")
+
+    candidates = await store.search(owner_id="alpha", query="Python 并发安全", limit=5)
+
+    sparse_rankings = {c.ranking for c in candidates if c.leg == "sparse"}
+    assert sparse_rankings == {"sparse:en", "sparse:zh"}
+    recalled = await memory.search(owner_id="alpha", query="Python 并发安全", limit=5)
+    # The top Chinese hit (rank 1 in sparse:zh) must appear in the top 2 beside rank 1 in sparse:en.
+    assert "Python 代码审查优先看并发安全" in _bodies(recalled[:2])
+
+
+class _ScalableEmbedder:
+    """Deterministic embedder supporting arbitrary model names and dimensions."""
+
+    def __init__(self, model: str, dim: int, relevance_floor: float | None = 0.5) -> None:
+        self._model = model
+        self.dim = dim
+        self._floor = relevance_floor
+        self.document_calls: list[tuple[str, ...]] = []
+
+    @property
+    def embedding_fingerprint(self) -> str:
+        return vector_space(self._model, self.dim)
+
+    @property
+    def relevance_floor(self) -> float | None:
+        return self._floor
+
+    def _vector(self, text: str) -> list[float]:
+        lowered = text.lower()
+        axes = [
+            1.0 if word in lowered else 0.01
+            for word in ("tea", "coffee", "train", "munich", "berlin")
+        ]
+        if self.dim <= len(axes):
+            return axes[: self.dim]
+        return axes + [0.01] * (self.dim - len(axes))
+
+    async def embed_documents(self, texts: Sequence[str]) -> Sequence[list[float]]:
+        self.document_calls.append(tuple(texts))
+        return [self._vector(text) for text in texts]
+
+    async def embed_query(self, text: str) -> list[float]:
+        return self._vector(text)
+
+
+async def test_pg_rebuild_embeddings_migrates_dimension_and_backfills_active_only() -> None:
+    embedder_v1 = _ScalableEmbedder("embed-v1", dim=3)
+    async with _scratch_store(embedder_v1) as store_v1:
+        memory = Memory(store_v1)
+        active_a = await _remember(memory, "Prefers green tea.")
+        active_b = await _remember(memory, "Commutes by train.")
+        forgotten_src = await _remember(memory, "Drinks black coffee.")
+        await memory.forget(
+            owner_id="alpha",
+            memory_id=forgotten_src.memory_id,
+            provenance=_provenance(),
+            idempotency_key="forget-coffee",
+        )
+        before_updated = {r.memory_id: r.updated_at for r in await _active(memory)}
+        assert store_v1._pool is not None
+
+        # Migrate 3 -> 5 dimensions with a new model.
+        embedder_v2 = _ScalableEmbedder("embed-v2", dim=5)
+        store_v2 = PostgresMemoryStore(pool=store_v1._pool, embedder=embedder_v2)
+        stats = await store_v2.rebuild_embeddings(batch_size=1)
+
+        assert stats.previous_dim == 3
+        assert stats.current_dim == 5
+        assert stats.embedding_fingerprint == vector_space("embed-v2", 5)
+        assert stats.migrated is True
+        assert stats.backfilled == 2
+
+        async with store_v1._pool.acquire() as conn:
+            assert await embedding_column_dim(conn) == 5
+            indexdef = str(
+                await conn.fetchval(
+                    "SELECT indexdef FROM pg_indexes "
+                    "WHERE tablename = 'dlightrag_memory_records' "
+                    "AND indexname = 'idx_dlightrag_memory_records_dense'"
+                )
+            )
+            assert "WHERE (status = 'active'::text)" in indexdef
+            forgotten_row = await conn.fetchrow(
+                "SELECT embedding_fingerprint, embedding FROM dlightrag_memory_records "
+                "WHERE memory_id = $1",
+                uuid.UUID(str(forgotten_src.memory_id)),
+            )
+            assert forgotten_row is not None
+            assert forgotten_row["embedding_fingerprint"] is None
+            assert forgotten_row["embedding"] is None
+
+        # Active records keep updated_at intact and are immediately reachable via dense search.
+        after_updated = {r.memory_id: r.updated_at for r in await _active(Memory(store_v2))}
+        assert after_updated == before_updated
+        await store_v2.verify()
+        assert await _dense_ids(store_v2, "tea") == [active_a.memory_id]
+        assert await _dense_ids(store_v2, "train") == [active_b.memory_id]
+
+        # Same-dimension model upgrade (5 -> 5, embed-v2 -> embed-v3): no migration, active backfill.
+        embedder_v3 = _ScalableEmbedder("embed-v3", dim=5)
+        store_v3 = PostgresMemoryStore(pool=store_v1._pool, embedder=embedder_v3)
+        same_dim_stats = await store_v3.rebuild_embeddings(batch_size=10)
+        assert same_dim_stats.previous_dim == 5
+        assert same_dim_stats.current_dim == 5
+        assert same_dim_stats.migrated is False
+        assert same_dim_stats.backfilled == 2
+
+        # Idempotent re-run: 0 records left to backfill.
+        rerun_stats = await store_v3.rebuild_embeddings(batch_size=10)
+        assert rerun_stats.migrated is False
+        assert rerun_stats.backfilled == 0
+        await store_v3.verify()
+        assert await _dense_ids(store_v3, "tea") == [active_a.memory_id]
+
+
+async def test_pg_durable_consolidation_counts_mark_and_advisory_lock(
+    store: PostgresMemoryStore,
+) -> None:
+    memory = Memory(store)
+    pass_rec = await memory.remember(
+        owner_id="alpha",
+        kind="preference",
+        body="Prefers dark theme.",
+        provenance=MemoryProvenance(origin_kind="session_pass", origin_id="s:1-2"),
+        idempotency_key="p-1",
+    )
+    tool_rec = await memory.remember(
+        owner_id="alpha",
+        kind="fact",
+        body="Works in Munich.",
+        provenance=MemoryProvenance(origin_kind="answer_run", origin_id="run-2"),
+        idempotency_key="t-1",
+    )
+    before_tool = await store.get(owner_id="alpha", memory_id=str(tool_rec.memory_id))
+    assert before_tool is not None
+
+    # Both session_pass and direct answer_run writes start unconsolidated.
+    assert await memory.consolidation_counts(owner_id="alpha") == (2, 2)
+
+    marked = await memory.mark_consolidated(
+        owner_id="alpha", memory_ids=[str(pass_rec.memory_id), str(tool_rec.memory_id)]
+    )
+    assert marked == 2
+    assert await memory.consolidation_counts(owner_id="alpha") == (2, 0)
+    # Marking consolidated must not mutate updated_at.
+    after_tool = await store.get(owner_id="alpha", memory_id=str(tool_rec.memory_id))
+    assert after_tool is not None and after_tool.updated_at == before_tool.updated_at
+
+    # Cross-process non-blocking advisory lock excludes a concurrent consolidator without
+    # blocking normal owner writes (_LOCK_OWNER lives in a separate advisory lock key space).
+    async with memory.consolidation_lock(owner_id="alpha") as first_acquired:
+        assert first_acquired is True
+        async with memory.consolidation_lock(owner_id="alpha") as second_acquired:
+            assert second_acquired is False
+        concurrent_write = await _remember(memory, "Prefers concise tables.", kind="preference")
+        assert concurrent_write.outcome == "changed"
+
+    # Once released, the lock is available again and the concurrent write is unconsolidated.
+    async with memory.consolidation_lock(owner_id="alpha") as third_acquired:
+        assert third_acquired is True
+    assert await memory.consolidation_counts(owner_id="alpha") == (3, 1)
+
+
+async def test_pg_consolidation_lease_holds_zero_connections_on_single_connection_pool() -> None:
+    """A 1-connection pool must never deadlock while a consolidation lease is held."""
+    await skip_without_postgres()
+    db_name = f"dlightrag_mem_lease_{uuid.uuid4().hex[:12]}"
+    admin = await asyncpg.connect(**_PG)
+    try:
+        await admin.execute(f'CREATE DATABASE "{db_name}"')
+    finally:
+        await admin.close()
+    pool = await asyncpg.create_pool(**{**_PG, "database": db_name}, min_size=1, max_size=1)
+    try:
+        store = PostgresMemoryStore(pool=pool)
+        await store.initialize()
+        memory = Memory(store)
+
+        async with memory.consolidation_lock(
+            owner_id="alpha", holder="worker-1", lease_seconds=60.0
+        ) as acquired:
+            assert acquired is True
+            # All normal DB calls succeed on the 1-connection pool while the lease is held.
+            written = await _remember(memory, "Prefers concise summaries.", kind="preference")
+            assert written.outcome == "changed"
+            assert await memory.consolidation_counts(owner_id="alpha") == (1, 1)
+            assert (
+                await memory.renew_consolidation_lease(
+                    owner_id="alpha", holder="worker-1", lease_seconds=60.0
+                )
+                is True
+            )
+            # Another holder is excluded while the lease is live.
+            assert (
+                await store.acquire_consolidation_lease(
+                    owner_id="alpha", holder="worker-2", lease_seconds=60.0
+                )
+                is False
+            )
+
+        # After release, the lease row is deleted and another holder can acquire immediately.
+        async with pool.acquire() as conn:
+            assert (
+                await conn.fetchval(
+                    "SELECT COUNT(*) FROM dlightrag_memory_consolidation_leases "
+                    "WHERE owner_id = 'alpha'"
+                )
+                == 0
+            )
+
+        # An expired lease row from a crashed holder is atomically taken over.
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO dlightrag_memory_consolidation_leases "
+                "(owner_id, holder, lease_expires_at) VALUES ($1, 'dead', NOW() - INTERVAL '5 seconds')",
+                "alpha",
+            )
+        async with memory.consolidation_lock(
+            owner_id="alpha", holder="worker-2", lease_seconds=60.0
+        ) as taken_over:
+            assert taken_over is True
+    finally:
+        await pool.close()
+        await drop_database(db_name)
+
+
+async def test_pg_dense_index_upgrade_filters_schema_and_cleans_aborted_next_index(
+    dense_store: tuple[PostgresMemoryStore, _TopicEmbedder],
+) -> None:
+    store, _ = dense_store
+    pool = store._pool
+    assert pool is not None
+
+    async with pool.acquire() as conn:
+        # Create a sibling schema with an old non-partial index of the same name to verify
+        # _DENSE_INDEX_DEF filters strictly by schemaname = current_schema().
+        await conn.execute("CREATE SCHEMA other_schema")
+        await conn.execute(
+            "CREATE TABLE other_schema.dlightrag_memory_records (embedding halfvec(3))"
+        )
+        await conn.execute(
+            "CREATE INDEX idx_dlightrag_memory_records_dense "
+            "ON other_schema.dlightrag_memory_records USING hnsw (embedding halfvec_cosine_ops)"
+        )
+        # Replace public's index with a non-partial index AND plant a mismatched `_next` index
+        # simulating an aborted prior upgrade attempt.
+        await conn.execute("DROP INDEX public.idx_dlightrag_memory_records_dense")
+        await conn.execute(
+            "CREATE INDEX idx_dlightrag_memory_records_dense "
+            "ON public.dlightrag_memory_records USING hnsw (embedding halfvec_cosine_ops)"
+        )
+        await conn.execute(
+            "CREATE INDEX idx_dlightrag_memory_records_dense_next "
+            "ON public.dlightrag_memory_records USING hnsw (embedding halfvec_cosine_ops)"
+        )
+
+    await store.initialize()
+
+    async with pool.acquire() as conn:
+        upgraded = str(
+            await conn.fetchval(
+                "SELECT indexdef FROM pg_indexes "
+                "WHERE schemaname = 'public' "
+                "AND tablename = 'dlightrag_memory_records' "
+                "AND indexname = 'idx_dlightrag_memory_records_dense'"
+            )
+        )
+        leftover_next = await conn.fetchval(
+            "SELECT indexdef FROM pg_indexes "
+            "WHERE schemaname = 'public' "
+            "AND indexname = 'idx_dlightrag_memory_records_dense_next'"
+        )
+    assert "USING hnsw" in upgraded and "WHERE (status = 'active'::text)" in upgraded
+    assert leftover_next is None
+
+
+async def test_pg_dense_search_falls_back_cleanly_when_pgvector_lacks_iterative_scan(
+    dense_store: tuple[PostgresMemoryStore, _TopicEmbedder],
+) -> None:
+    store, _ = dense_store
+    memory = Memory(store)
+    created = await _remember(memory, "Prefers green tea.")
+    original_read = store._read
+    set_local_attempts = 0
+
+    class _Pre08ConnProxy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def transaction(self) -> Any:
+            return self._inner.transaction()
+
+        async def fetch(self, query: str, *args: Any) -> Any:
+            return await self._inner.fetch(query, *args)
+
+        async def execute(self, query: str, *args: Any) -> Any:
+            nonlocal set_local_attempts
+            if "hnsw.iterative_scan" in query:
+                set_local_attempts += 1
+                raise asyncpg.UndefinedObjectError(
+                    'unrecognized configuration parameter "hnsw.iterative_scan"'
+                )
+            return await self._inner.execute(query, *args)
+
+    async def proxied_read(operation: Any) -> Any:
+        return await original_read(lambda conn: operation(_Pre08ConnProxy(conn)))
+
+    store._read = proxied_read  # type: ignore[method-assign]
+    first = await store.search(owner_id="alpha", query="tea", limit=5)
+    second = await store.search(owner_id="alpha", query="tea", limit=5)
+
+    assert [c.record.memory_id for c in first if c.leg == "dense"] == [created.memory_id]
+    assert [c.record.memory_id for c in second if c.leg == "dense"] == [created.memory_id]
+    # Probed once and cached as unsupported; second search does not re-issue SET LOCAL.
+    assert set_local_attempts == 1
+    assert store._iterative_scan_supported is False

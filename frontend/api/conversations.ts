@@ -5,9 +5,21 @@ import {type AgentId, readAgents } from '../lib/agent-id.ts';
 import {browserTimeZone} from './browser-time-zone.ts';
 import {csrfHeaders} from './csrf.ts';
 import {answerJudgement} from './feedback.ts';
+import {humanWaitSchema} from './human-wait.ts';
 import {videoPlaybackLink} from './video-playback.ts';
 import {webCommandError} from './web-command-error.ts';
 import {apiError, parseWire} from './wire.ts';
+
+const conversationGoalPhase = v.picklist([
+  'active',
+  'paused',
+  'blocked',
+  'completed',
+  'complete',
+  'stopped',
+  'failed',
+]);
+export type ConversationGoalPhase = v.InferOutput<typeof conversationGoalPhase>;
 
 const conversationSummary = v.pipe(
   v.object({
@@ -18,6 +30,8 @@ const conversationSummary = v.pipe(
     forked_from_conversation_id: v.optional(v.nullable(v.string())),
     forked_from_title: v.optional(v.nullable(v.string())),
     schedule: v.optional(v.nullable(v.object({schedule_id: v.string(), name: v.string()}))),
+    goal_phase: v.optional(v.fallback(v.nullable(conversationGoalPhase), null)),
+    goal_objective: v.optional(v.nullable(v.string())),
   }),
   v.transform((w) => ({
     conversationId: w.conversation_id,
@@ -28,6 +42,8 @@ const conversationSummary = v.pipe(
     forkedFromTitle: w.forked_from_title ?? null,
     /** The Schedule whose Fire wrote this conversation, or null for one a person started. */
     schedule: w.schedule ? {scheduleId: w.schedule.schedule_id, name: w.schedule.name} : null,
+    goalPhase: w.goal_phase ?? null,
+    goalObjective: w.goal_objective ?? null,
   })),
 );
 export type ConversationSummary = v.InferOutput<typeof conversationSummary>;
@@ -609,6 +625,8 @@ const runStep = v.pipe(
     outcome: v.nullable(v.string()),
     duration_ms: v.nullable(v.number()),
     excerpt: v.string(),
+    /** Optional match-centered snippet around matched query terms (e.g. for line 2+ matches). */
+    snippet: v.optional(v.nullable(v.string())),
     /** The decisions the whole Run states about this step; the row never judges one itself. */
     marks: v.array(decisionMark),
   }),
@@ -623,6 +641,7 @@ const runStep = v.pipe(
     outcome: w.outcome,
     durationMs: w.duration_ms,
     excerpt: w.excerpt,
+    snippet: w.snippet ?? null,
     marks: w.marks,
   })),
 );
@@ -641,6 +660,8 @@ const stepSearchPage = v.pipe(
     terms: v.optional(v.array(v.string()), []),
     /** Whether the words as written answered, or the looser reading of them did. */
     match: v.optional(v.string(), 'all'),
+    /** Whole-Run match counts per agent (across all pages), when stated by the server. */
+    agent_counts: v.optional(v.nullable(v.record(v.string(), v.number()))),
   }),
   v.transform((w) => ({
     runId: w.run_id,
@@ -650,6 +671,7 @@ const stepSearchPage = v.pipe(
     matched: w.matched,
     terms: w.terms,
     match: w.match,
+    agentCounts: w.agent_counts ?? null,
   })),
 );
 export type StepSearchPage = v.InferOutput<typeof stepSearchPage>;
@@ -751,6 +773,7 @@ const conversationTurn = v.pipe(
     error_message: v.nullable(v.string()),
     answer_sequence: v.optional(v.nullable(v.number())),
     feedback: v.optional(v.nullable(answerJudgement)),
+    human_wait: v.optional(v.nullable(humanWaitSchema)),
     quiet: v.boolean(),
     created_at: v.string(),
   }),
@@ -774,6 +797,8 @@ const conversationTurn = v.pipe(
     answerSequence: w.answer_sequence ?? null,
     /** The reader's judgement of that message, null when they have given none. */
     feedback: w.feedback ?? null,
+    /** Durable human-wait pause currently awaiting owner input on this Run, if any. */
+    ...(w.human_wait ? {humanWait: w.human_wait} : {}),
     /** Present, and true, for a turn a Schedule's Fire started that told its owner nothing: the page folds it
      *  into a quiet line. A turn that is not one carries no field. */
     ...(w.quiet ? {quiet: true as const} : {}),

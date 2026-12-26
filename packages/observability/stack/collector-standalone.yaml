@@ -19,6 +19,13 @@ receivers:
           scrape_interval: 30s
           static_configs:
             - targets: ['postgres-exporter:9187']
+        # The supervised HyperDX collector's own internal Prometheus exposition
+        # (otelcol_receiver_refused_* and otelcol_receiver_failed_*), which feeds
+        # stack/alerts/collector-ingestion.json in ClickHouse's otel_metrics_sum.
+        - job_name: otel-collector
+          scrape_interval: 30s
+          static_configs:
+            - targets: ['otel-collector:8888']
 extensions:
   # The image healthchecks this process on 13133, and an agent without a supervisor has
   # to serve that itself: the pipelines below cannot answer "am I alive". The image's

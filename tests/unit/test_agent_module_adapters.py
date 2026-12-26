@@ -34,6 +34,7 @@ from dlightrag.engine.agent.run.composer import (
     restore_pins,
 )
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     NO_FACTS,
     Accepted,
     Admission,
@@ -255,7 +256,9 @@ class _Breaking:
         return NO_FACTS
 
     def declare(self, pin: object, shape: Shape) -> Declared:
-        return Declared((DeclaredTool(ToolDeclaration("breaking", "Breaks.", _NoArguments)),))
+        return Declared(
+            (DeclaredTool(ToolDeclaration("breaking", "Breaks.", _NoArguments), EVERY_REQUEST),)
+        )
 
     def bind(self, pin: object, shape: Shape, run: RunServices) -> Bound:
         raise RuntimeError("cannot bind")

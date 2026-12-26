@@ -1,13 +1,13 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
-"""What a Run reads back from its durable records before it works: the Resources and attachments an
-earlier attempt or turn stored, the images it attached for its Model, and the input's own
-attachments. Every read checks the stored bytes against the digest the record names.
+"""What a Run reads back from its durable records: before it works, the Resources and attachments an
+earlier attempt or turn stored and the input's own attachments; when it finishes, the images its
+Answer places. Every read checks the stored bytes against the digest the record names.
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -25,6 +25,7 @@ from dlightrag.engine.agent.run.images import RunImageBudget
 from dlightrag.engine.agent.run.resources.lineage import (
     LINEAGE_ADOPTION_KIND,
     LineageResourceLoader,
+    adopted_resource,
     declared_sources,
 )
 from dlightrag.engine.agent.run.resources.models import ResourceRegistryError
@@ -39,6 +40,10 @@ from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.errors import RunExecutionError
 from dlightrag.engine.runtime.records import RunFetchedResource
+
+#: The rows whose image an Answer may place: what a tool attached for the model, and what a Run
+#: adopted from an earlier turn. A fetched page's image or a document's is neither.
+_PLACEABLE_KINDS = frozenset({"tool_attachment", LINEAGE_ADOPTION_KIND})
 
 
 class RestoreStore(Protocol):
@@ -182,21 +187,39 @@ async def load_attachment_blobs(
     return content_by_resource
 
 
-async def held_image_ids(store: RestoreStore, session: RunSession, answer: str) -> frozenset[str]:
-    """The ids of the images this Run attached for its Model, as its run-resource route serves.
+async def hold_placed_images(
+    store: RestoreStore,
+    session: RunSession,
+    placed: Collection[str],
+    *,
+    lineage: LineageResourceLoader | None,
+) -> frozenset[str]:
+    """Which of the images its Answer places this Run holds, once it adopted an earlier turn's.
 
     Read from the Run's stored rows rather than any one tool's memory, so a screenshot, a viewed
-    picture, a workspace image and a Child's attachment count alike. Only an Answer that places an ``evidence:`` id needs them.
+    picture, a workspace image and a Child's attachment count alike. An Answer is kept as long as its
+    Run, so what it shows is that Run's own: an image an earlier turn of the Session held is adopted,
+    as it is where a tool reads or views it, under the id the Answer names it by.
     """
-    if "evidence:" not in answer.casefold():
+    if not placed:
         return frozenset()
     rows = await store.list_fetched_resources(owner_id=session.owner_id, run_id=session.run_id)
-    return frozenset(
+    held = set(placed) & {
         row.resource_id
         for row in rows
-        if row.capabilities.get("resource_kind") == "tool_attachment"
-        and row.mime_type.lower().startswith("image/")
-    )
+        if _is_placeable(row.capabilities.get("resource_kind"), row.mime_type)
+    }
+    if lineage is not None:
+        for resource_id in sorted(set(placed) - held):
+            earlier = await lineage.load(resource_id)
+            if earlier is not None and _is_placeable(earlier.resource_kind, earlier.media_type):
+                await lineage.record((adopted_resource(earlier, resource_id),), None)
+                held.add(resource_id)
+    return frozenset(held)
+
+
+def _is_placeable(resource_kind: object, media_type: str) -> bool:
+    return resource_kind in _PLACEABLE_KINDS and media_type.lower().startswith("image/")
 
 
 async def restore_registry_fetches(
@@ -401,7 +424,7 @@ def resource_aliases(capabilities: Mapping[str, Any]) -> tuple[str, ...]:
 __all__ = [
     "RestoreStore",
     "RestoredAttachments",
-    "held_image_ids",
+    "hold_placed_images",
     "lineage_loader",
     "load_attachment_blobs",
     "restore_child_attachments",

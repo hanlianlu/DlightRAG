@@ -142,6 +142,7 @@ def web_search_tool(
     trace: dict[str, Any],
     register_web_source: RegisterWebSource | None,
     browser_available: bool = False,
+    browser_on_demand: bool = False,
 ) -> AgentTool:
     async def execute(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
         args = WebSearchInput.model_validate(raw)
@@ -154,6 +155,7 @@ def web_search_tool(
             register_web_source,
             runtime,
             browser_available=browser_available,
+            browser_on_demand=browser_on_demand,
         )
 
     return web_search_declaration().bind(execute)
@@ -215,11 +217,14 @@ async def _search_open_web(
     runtime: ToolRuntime,
     *,
     browser_available: bool,
+    browser_on_demand: bool = False,
 ) -> ToolResult:
     try:
         result = await search(request)
     except WebSourceUnavailable as exc:
-        return _open_web_unavailable(exc, browser_available=browser_available)
+        return _open_web_unavailable(
+            exc, browser_available=browser_available, browser_on_demand=browser_on_demand
+        )
     except Exception as exc:
         raise RuntimeError("open-web search failed") from exc
     await runtime.in_source_order()
@@ -262,6 +267,7 @@ def _open_web_unavailable(
     failure: WebSourceUnavailable,
     *,
     browser_available: bool,
+    browser_on_demand: bool,
 ) -> ToolResult:
     """What the model is told when no provider of the Search chain answered.
 
@@ -270,9 +276,14 @@ def _open_web_unavailable(
     can reach. A Run with the Agent Browser is pointed at it, because a search engine's own page is
     a search this product can still make.
     """
+    drive = (
+        "load the browser tool with load_tools, then drive a search engine's page with it"
+        if browser_on_demand
+        else "drive a search engine's page with the browser tool"
+    )
     next_step = (
-        " The Agent Browser is available in this Run: drive a search engine's page with the browser "
-        "tool, or read a URL you already know with read_resource."
+        f" The Agent Browser is available in this Run: {drive}, or read a URL you already know with "
+        "read_resource."
         if browser_available
         else " Answer from the evidence you already have, or read a URL you already know with read_resource."
     )

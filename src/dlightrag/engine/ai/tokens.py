@@ -13,8 +13,11 @@ Three density buckets:
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict
 from typing import Any
+
+from dlightrag.engine.ai.messages import LOADED_TOOLS, ToolDefinition
 
 # Dense-bucket class and its complement. The CJK range already contains kana and
 # the katakana extensions, so those need no separate clause.
@@ -170,6 +173,32 @@ def _estimate_provider_state_tokens(state: Any) -> int:
     return estimate_tokens(json.dumps(state, ensure_ascii=False, default=str))
 
 
+def declaration_tokens(
+    definitions: Iterable[ToolDefinition | Mapping[str, Any]],
+) -> int:
+    """The token estimate of one array of tool definitions: a request's tools, or what one load brought.
+
+    It is the exact serialization every accounting site measures: acceptance, Run-plan
+    accounting, compaction, and the projections that state what a tool surface costs. A
+    pinned Run plan holds its definitions as JSON objects while a live Tool holds the one
+    definition it generated, so both shapes measure the same.
+    """
+    payload: list[dict[str, Any]] = []
+    for definition in definitions:
+        if isinstance(definition, Mapping):
+            payload.append(dict(definition))
+        else:
+            payload.append(asdict(definition))
+    return estimate_tokens(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     """Estimate a rendered chat request, including per-message framing."""
     total = 2  # assistant priming / provider framing reserve
@@ -183,4 +212,7 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
         provider_state = message.get("provider_state")
         if provider_state:
             total += _estimate_provider_state_tokens(provider_state)
+        loaded = message.get(LOADED_TOOLS)
+        if loaded:
+            total += declaration_tokens(loaded)
     return total

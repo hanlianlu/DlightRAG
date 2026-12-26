@@ -1036,7 +1036,8 @@ async def test_the_turns_before_a_point_walk_the_session_key_by_index(pool: Any)
     assert "Index Scan Backward using dlightrag_agent_session_entries_pkey" in plan
     assert "Index Scan using dlightrag_agent_session_entries_pkey" in plan
     assert "Seq Scan on dlightrag_agent_session_entries" not in plan
-    assert "Sort" not in plan
+    # Only the tiny bounded recursive ``walk`` CTE (last N rounds) is ordered by sequence.
+    assert "Sort Key: walk.sequence" in plan
 
 
 async def _child_session(pool: Any, *entries: tuple[str, str]) -> str:
@@ -2461,3 +2462,479 @@ async def test_a_pass_gives_an_experience_the_skill_its_session_loaded_and_recal
     }
     loaded = await memory.recall(owner_id=OWNER, query="x", scopes=("report-writing",))
     assert len(loaded.standing) == 2
+
+
+# ----------------------------------------------------------------- Wave 2B durable memory upgrades
+
+
+async def test_session_turns_after_walks_active_branch_ancestry_across_forks(pool: Any) -> None:
+    """Interleaved sibling fork entries must never leak into the active branch transcript."""
+    store = PGRunStore(pool=pool)
+    session_id = await _session(
+        pool,
+        ("user_message", "root user"),
+        ("assistant_message", "root assistant"),
+    )
+    fork_point = await _entry_id(pool, session_id, 2)
+
+    # Branch A advances (seq 3..5 including a tool result to verify chain continuity).
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "branch A turn 1"),
+        ("tool_result", "branch A tool output"),
+        ("assistant_message", "branch A reply 1"),
+        after=fork_point,
+    )
+    branch_a_head = await _entry_id(pool, session_id, 5)
+
+    # Sibling Fork B opens at the fork point (seq 6..7).
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "branch B fork turn"),
+        ("assistant_message", "branch B fork reply"),
+        after=fork_point,
+    )
+    branch_b_head = await _entry_id(pool, session_id, 7)
+
+    # Branch A continues after its own head (seq 8..9), interleaving past Fork B's sequences.
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "branch A turn 2"),
+        ("assistant_message", "branch A reply 2"),
+        after=branch_a_head,
+    )
+
+    branch_a_turns = await store.session_turns_after(
+        owner_id=OWNER, session_id=session_id, after=2, limit=20
+    )
+    assert _seen(branch_a_turns) == [
+        (3, "user", "branch A turn 1"),
+        (5, "assistant", "branch A reply 1"),
+        (8, "user", "branch A turn 2"),
+        (9, "assistant", "branch A reply 2"),
+    ]
+
+    # Now Fork B advances past Branch A (seq 10..11): active tip is now Branch B.
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "branch B turn 2"),
+        ("assistant_message", "branch B reply 2"),
+        after=branch_b_head,
+    )
+    branch_b_turns = await store.session_turns_after(
+        owner_id=OWNER, session_id=session_id, after=2, limit=20
+    )
+    assert _seen(branch_b_turns) == [
+        (6, "user", "branch B fork turn"),
+        (7, "assistant", "branch B fork reply"),
+        (10, "user", "branch B turn 2"),
+        (11, "assistant", "branch B reply 2"),
+    ]
+
+
+async def test_sweep_excludes_child_sessions_before_probing_routing(pool: Any) -> None:
+    """Real Child Sessions registered in dlightrag_answer_child_sessions are filtered in
+    ``behind`` before any lateral probe into routing or entries."""
+    parent_run_id = uuid.uuid7()
+    parent_session_id = uuid.uuid4()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO dlightrag_runs (
+                owner_id, run_id, run_kind, lane, submitted_by, access_scope_kind,
+                submission_key, prepared_input_json, accepted_input_json,
+                request_fingerprint, status, result_json, finished_at, retention_seconds
+            )
+            VALUES ($1, $2, 'answer', 'query', $1, 'owner', 'parent-run', NULL, '{}'::jsonb,
+                    'fp', 'succeeded', '{"answer": "ok"}'::jsonb, NOW() - INTERVAL '1 hour',
+                    31536000)
+            """,
+            OWNER,
+            parent_run_id,
+        )
+        await conn.execute(
+            "INSERT INTO dlightrag_agent_sessions (owner_id, session_id, lease_run_id, "
+            "fencing_epoch, last_sequence) VALUES ($1, $2, $3, 1, 2)",
+            OWNER,
+            parent_session_id,
+            parent_run_id,
+        )
+        await conn.execute(
+            "INSERT INTO dlightrag_session_memory_progress (owner_id, session_id, read_through) "
+            "VALUES ($1, $2, 2)",
+            OWNER,
+            parent_session_id,
+        )
+        # Seed 3,000 settled main sessions so routing/runs/entries are large enough for index plans.
+        for table_sql in (_SEED_SESSIONS, _SEED_ENTRIES, _SEED_PROGRESS):
+            await conn.execute(table_sql, OWNER, 3_000, "settled-main-", 2)
+        await conn.execute(_SEED_RUNS, OWNER, 3_000, "settled-main-")
+        await conn.execute(_SEED_ROUTING, OWNER, 3_000, "settled-main-")
+        # Seed 2,000 real Child Sessions (rows in both agent_sessions and answer_child_sessions).
+        await conn.execute(_SEED_SESSIONS, OWNER, 2_000, "real-child-", 5)
+        await conn.execute(
+            """
+            INSERT INTO dlightrag_answer_child_sessions (
+                owner_id, run_id, child_session_id, parent_session_id, parent_call_id,
+                status, depth, context_snapshot_json
+            )
+            SELECT $1, $2, md5('real-child-' || n)::uuid, $3, 'call-' || n,
+                   'succeeded', 1, '{}'::jsonb
+            FROM generate_series(1, 2000) AS n
+            """,
+            OWNER,
+            parent_run_id,
+            parent_session_id,
+        )
+        # Seed 3 lost main sessions.
+        await conn.execute(_SEED_SESSIONS, OWNER, 3, "lost-main-", 2)
+        await conn.execute(_SEED_ENTRIES, OWNER, 3, "lost-main-", 2)
+        await conn.execute(_SEED_RUNS, OWNER, 3, "lost-main-")
+        await conn.execute(_SEED_ROUTING, OWNER, 3, "lost-main-")
+        for table in (
+            "dlightrag_agent_sessions",
+            "dlightrag_agent_session_entries",
+            "dlightrag_session_memory_progress",
+            "dlightrag_answer_child_sessions",
+            "dlightrag_runs",
+            "dlightrag_answer_run_routing",
+        ):
+            await conn.execute(f"VACUUM (ANALYZE) {table}")
+
+        lines = await conn.fetch(f"EXPLAIN (ANALYZE, COSTS OFF) {_SWEEP}", 20)  # noqa: S608
+        found = await conn.fetch(_SWEEP, 20)
+
+    plan = "\n".join(str(line["QUERY PLAN"]) for line in lines)
+    assert len(found) == 3
+    # ``behind`` itself must emit only the 3 lost main sessions (none of the 2,000 children),
+    # and the routing index must only be probed for those 3 sessions.
+    assert re.search(r"CTE behind\n.*rows=3(?:\.00)? loops=1", plan), plan
+    routing_probes = [
+        int(loops)
+        for loops in re.findall(
+            r"idx_dlightrag_answer_run_routing_session.*?loops=(\d+)", plan, flags=re.DOTALL
+        )
+    ]
+    assert routing_probes and max(routing_probes) <= 3, plan
+
+
+async def test_pass_supersedes_low_lexical_overlap_fact_contradiction_in_pg(pool: Any) -> None:
+    memory, service = await _memory(pool)
+    await memory.remember(
+        owner_id=OWNER,
+        kind="fact",
+        body="Lives in Berlin.",
+        provenance=MemoryProvenance(origin_kind="management", origin_id="settings"),
+        idempotency_key="berlin",
+    )
+    session_id = await _session(
+        pool,
+        ("user_message", "I moved to Munich last week."),
+        ("assistant_message", "Welcome to Munich!"),
+    )
+
+    class _ContradictionModel(_Model):
+        async def __call__(self, messages: list[dict[str, Any]], **_kwargs: Any) -> str:
+            self.asked.append(messages)
+            content = messages[1]["content"]
+            found = re.search(r"^\[(\d+)\] \(fact[^)]*\) Lives in Berlin\.$", content, re.M)
+            if found is None:
+                return ConsolidationVerdict(
+                    writes=[VerdictWrite(action="add", kind="fact", body="Lives in Munich.")]
+                ).model_dump_json()
+            return ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="update",
+                        kind="fact",
+                        body="Lives in Munich.",
+                        targets=[int(found.group(1))],
+                    )
+                ]
+            ).model_dump_json()
+
+    model = _ContradictionModel()
+    outcome = await _pass(pool, memory, service, model).run(
+        owner_id=OWNER, session_id=session_id, run_id=RUN
+    )
+
+    assert outcome == "applied"
+    assert len(model.asked) == 2
+    assert "Lives in Berlin." not in model.asked[0][1]["content"]
+    assert "Lives in Berlin." in model.asked[1][1]["content"]
+    active, _ = await memory.browse(owner_id=OWNER, limit=50)
+    assert [record.body for record in active] == ["Lives in Munich."]
+
+
+async def test_durable_profile_consolidation_survives_restart_and_covers_direct_tool_writes(
+    pool: Any,
+) -> None:
+    memory, service = await _memory(pool)
+    # 7 previously consolidated preferences + 5 newly written via direct memory_remember tool calls
+    # (origin_kind='answer_run') = 12 active, 5 unconsolidated in PostgreSQL.
+    old_ids: list[str] = []
+    for idx in range(7):
+        receipt = await memory.remember(
+            owner_id=OWNER,
+            kind="preference",
+            body=f"Consolidated rule {idx}.",
+            provenance=MemoryProvenance(origin_kind="session_pass", origin_id=f"old-{idx}"),
+            idempotency_key=f"old-{idx}",
+        )
+        assert receipt.memory_id is not None
+        old_ids.append(receipt.memory_id)
+    await memory.mark_consolidated(owner_id=OWNER, memory_ids=old_ids)
+
+    for idx in range(5):
+        await memory.remember(
+            owner_id=OWNER,
+            kind="preference",
+            body=f"Direct tool rule {idx}.",
+            provenance=MemoryProvenance(origin_kind="answer_run", origin_id=f"tool-{idx}"),
+            idempotency_key=f"tool-{idx}",
+        )
+    assert await memory.consolidation_counts(owner_id=OWNER) == (12, 5)
+
+    session_id = await _session(pool, ("user_message", "Thanks."), ("assistant_message", "Sure."))
+    (run_id,) = await _answered(pool, session_id, "succeeded")
+
+    class _ConsolidatingModel(_Model):
+        async def __call__(self, messages: list[dict[str, Any]], **_kwargs: Any) -> str:
+            self.asked.append(messages)
+            if "Active memories in this owner's profile" in messages[1]["content"]:
+                return ConsolidationVerdict(
+                    writes=[
+                        VerdictWrite(
+                            action="fuse",
+                            kind="preference",
+                            body="Merged direct tool rules 0 and 1.",
+                            targets=[1, 2],
+                        )
+                    ]
+                ).model_dump_json()
+            return ConsolidationVerdict().model_dump_json()
+
+    model = _ConsolidatingModel()
+    # Brand-new runner instance (simulating a process restart with zero in-memory add counter).
+    runner = SessionMemoryPassRunner(
+        session_pass=_pass(pool, memory, service, model), store=PGRunStore(pool=pool)
+    )
+    runner.run_settled(
+        SettledRun(owner_id=OWNER, run_id=run_id, run_kind="answer", status="succeeded")
+    )
+    async with asyncio.timeout(10):
+        while (await memory.consolidation_counts(owner_id=OWNER))[1] != 0:
+            await asyncio.sleep(0.02)
+    await runner.aclose()
+
+    assert len(model.asked) == 2
+    assert await memory.consolidation_counts(owner_id=OWNER) == (11, 0)
+    active, _ = await memory.browse(owner_id=OWNER, limit=50)
+    assert "Merged direct tool rules 0 and 1." in {r.body for r in active}
+
+    # A second process/replica running after consolidation sees 0 unconsolidated and makes no call.
+    second_model = _ConsolidatingModel()
+    assert (
+        await _pass(
+            pool, memory, service, second_model, holder="replica-2"
+        ).maybe_consolidate_profile(owner_id=OWNER, run_id=run_id)
+        == 0
+    )
+    assert second_model.asked == []
+
+
+async def test_session_turns_before_walks_branch_ancestry_without_leaking_sibling_fork(
+    pool: Any,
+) -> None:
+    """Context rounds before a forked batch must walk parent_entry_id, never sibling forks."""
+    memory, service = await _memory(pool)
+    store = PGRunStore(pool=pool)
+    session_id = await _session(
+        pool,
+        ("user_message", "root user question"),
+        ("assistant_message", "root assistant answer"),
+    )
+    fork_point = await _entry_id(pool, session_id, 2)
+
+    # Branch A advances (seq 3..4).
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "sibling branch A secret"),
+        ("assistant_message", "sibling branch A reply"),
+        after=fork_point,
+    )
+    # Branch B forks from seq 2 (seq 5..6).
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "branch B new preference"),
+        ("assistant_message", "branch B reply"),
+        after=fork_point,
+    )
+
+    context_before_b = await store.session_turns_before(
+        owner_id=OWNER, session_id=session_id, before=5, rounds=5
+    )
+    assert _seen(context_before_b) == [
+        (1, "user", "root user question"),
+        (2, "assistant", "root assistant answer"),
+    ]
+
+    # Run a pass starting at watermark=4 (after Branch A): the pass reads Branch B (5..6)
+    # and must show only root (1..2) as earlier context, never Branch A (3..4).
+    await store.claim_session_memory(
+        owner_id=OWNER, session_id=session_id, holder="seed", lease_seconds=60
+    )
+    await store.advance_session_memory(
+        owner_id=OWNER, session_id=session_id, holder="seed", through=4
+    )
+    await store.release_session_memory(owner_id=OWNER, session_id=session_id, holder="seed")
+
+    model = _Model(ConsolidationVerdict())
+    assert (
+        await _pass(pool, memory, service, model).run(
+            owner_id=OWNER, session_id=session_id, run_id=RUN
+        )
+        == "applied"
+    )
+    prompt = model.asked[0][1]["content"]
+    assert "root user question" in prompt
+    assert "branch B new preference" in prompt
+    assert "sibling branch A secret" not in prompt
+
+
+async def test_turns_after_and_sweep_agree_when_non_own_entry_sits_on_sibling_branch(
+    pool: Any,
+) -> None:
+    """A trailing non-own tool/notification entry on a sibling fork must not blind _TURNS_AFTER."""
+    store = PGRunStore(pool=pool)
+    session_id = await _session(
+        pool,
+        ("user_message", "root"),
+        ("assistant_message", "root reply"),
+    )
+    fork_point = await _entry_id(pool, session_id, 2)
+    await _answered(pool, session_id, "succeeded")
+    await store.claim_session_memory(
+        owner_id=OWNER, session_id=session_id, holder="seed", lease_seconds=60
+    )
+    await store.advance_session_memory(
+        owner_id=OWNER, session_id=session_id, holder="seed", through=2
+    )
+    await store.release_session_memory(owner_id=OWNER, session_id=session_id, holder="seed")
+
+    # Branch A writes an unread own turn (seq 3..4).
+    await _append(
+        pool,
+        session_id,
+        ("user_message", "unread branch A user"),
+        ("assistant_message", "unread branch A assistant"),
+        after=fork_point,
+    )
+    # Branch B appends only a non-own tool_result at a higher sequence (seq 5) off fork_point.
+    await _append(pool, session_id, ("tool_result", "branch B tool noise"), after=fork_point)
+
+    pending = await store.pending_session_memory(limit=10)
+    assert any(item.session_id == session_id for item in pending)
+    # _TURNS_AFTER picks the newest own turn (seq 4) as tip instead of seq 5, so it returns
+    # Branch A's unread turns rather than [] (preventing an infinite sweep loop).
+    unread = await store.session_turns_after(
+        owner_id=OWNER, session_id=session_id, after=2, limit=20
+    )
+    assert _seen(unread) == [
+        (3, "user", "unread branch A user"),
+        (4, "assistant", "unread branch A assistant"),
+    ]
+
+
+async def test_recursive_session_ctes_terminate_cleanly_on_parent_cycle(pool: Any) -> None:
+    """parent.sequence < child.sequence guarantees termination even if a corrupted parent cycle exists."""
+    store = PGRunStore(pool=pool)
+    session_id = await _session(
+        pool,
+        ("user_message", "u1"),
+        ("assistant_message", "a1"),
+        ("user_message", "u2"),
+        ("assistant_message", "a2"),
+    )
+    entry_2 = await _entry_id(pool, session_id, 2)
+    entry_4 = await _entry_id(pool, session_id, 4)
+    # Introduce a parent cycle (seq 2 -> seq 4 -> seq 3 -> seq 2).
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dlightrag_agent_session_entries "
+            "SET parent_entry_id = $3 "
+            "WHERE owner_id = $1 AND session_id = $2 AND entry_id = $4",
+            OWNER,
+            uuid.UUID(session_id),
+            entry_4,
+            entry_2,
+        )
+
+    after = await store.session_turns_after(
+        owner_id=OWNER, session_id=session_id, after=0, limit=20
+    )
+    before = await store.session_turns_before(
+        owner_id=OWNER, session_id=session_id, before=4, rounds=5
+    )
+    assert [t.sequence for t in after] == [2, 3, 4]
+    assert [t.sequence for t in before] == [3]
+
+
+async def test_pg_profile_consolidation_reaches_older_unconsolidated_rows_past_820(
+    pool: Any,
+) -> None:
+    """Older unconsolidated records beyond #820 must be prioritized and stamped without looping."""
+    memory, service = await _memory(pool)
+    now = datetime.now(UTC)
+    old_time = now - timedelta(days=30)
+
+    # Insert 6 older unconsolidated active records + 850 newer already-consolidated active records.
+    async with pool.acquire() as conn:
+        await conn.executemany(
+            "INSERT INTO dlightrag_memory_records (owner_id, memory_id, kind, body, "
+            "normalized_body, origin_kind, origin_id, status, created_at, updated_at, "
+            "consolidated_at) VALUES ($1, $2, 'fact', $3, $4, 'session_pass', 'seed', 'active', "
+            "$5, $5, NULL)",
+            [
+                (
+                    OWNER,
+                    uuid.uuid4(),
+                    f"Old unconsolidated fact {i}.",
+                    f"old unconsolidated fact {i}.",
+                    old_time,
+                )
+                for i in range(6)
+            ],
+        )
+        await conn.executemany(
+            "INSERT INTO dlightrag_memory_records (owner_id, memory_id, kind, body, "
+            "normalized_body, origin_kind, origin_id, status, created_at, updated_at, "
+            "consolidated_at) VALUES ($1, $2, 'preference', $3, $4, 'session_pass', 'seed', 'active', "
+            "$5, $5, $5)",
+            [
+                (
+                    OWNER,
+                    uuid.uuid4(),
+                    f"Newer consolidated preference {i}.",
+                    f"newer consolidated preference {i}.",
+                    now - timedelta(seconds=i),
+                )
+                for i in range(850)
+            ],
+        )
+
+    assert await memory.consolidation_counts(owner_id=OWNER) == (856, 6)
+
+    model = _Model(ConsolidationVerdict())
+    await _pass(pool, memory, service, model).maybe_consolidate_profile(owner_id=OWNER, run_id=RUN)
+
+    # All 6 older unconsolidated facts are reached and stamped in 1 LLM call (not 10).
+    assert len(model.asked) == 1
+    assert "Old unconsolidated fact 0." in model.asked[0][1]["content"]
+    assert await memory.consolidation_counts(owner_id=OWNER) == (856, 0)

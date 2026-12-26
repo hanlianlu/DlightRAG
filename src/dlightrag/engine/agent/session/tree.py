@@ -55,8 +55,11 @@ class AgentSessionTree:
         if self.commit_sequence < 0:
             raise ValueError("Session commit sequence cannot be negative")
         graph = AgentSessionGraph.from_entries(self.session_id, self.entries)
+        self._init_with_graph(graph)
+
+    def _init_with_graph(self, graph: AgentSessionGraph) -> None:
         object.__setattr__(self, "_graph", graph)
-        known = {entry.entry_id for entry in graph.entries}
+        known = graph._index()
         lane_ids: set[LaneId] = set()
         for lane in self.lanes:
             if lane.lane_id in lane_ids:
@@ -66,6 +69,28 @@ class AgentSessionTree:
                 raise ValueError("Lane head must name an Entry in the same Session")
         if self.entries and LaneId.main() not in lane_ids:
             raise ValueError("a non-empty Session Tree requires the main Lane")
+
+    @classmethod
+    def _from_validated_graph(
+        cls,
+        *,
+        session_id: SessionId,
+        commit_sequence: int,
+        entries: tuple[SessionEntry, ...],
+        lanes: tuple[LaneSnapshot, ...],
+        graph: AgentSessionGraph,
+    ) -> AgentSessionTree:
+        """Build a Tree view reusing an already-validated :class:`AgentSessionGraph`."""
+        if commit_sequence < 0:
+            raise ValueError("Session commit sequence cannot be negative")
+        unselected = graph.append_entries(()) if graph.head_entry_id is not None else graph
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "session_id", session_id)
+        object.__setattr__(instance, "commit_sequence", commit_sequence)
+        object.__setattr__(instance, "entries", entries)
+        object.__setattr__(instance, "lanes", lanes)
+        instance._init_with_graph(unselected)
+        return instance
 
     @property
     def graph(self) -> AgentSessionGraph:

@@ -158,7 +158,10 @@ class RunRuntimeControls:
 
 
 def run_tool_event_sink(
-    session: RunSession, *, child_session_id: str | None = None
+    session: RunSession,
+    *,
+    child_session_id: str | None = None,
+    on_human_wait_resolved: Callable[[str], Awaitable[None]] | None = None,
 ) -> Callable[[AgentSessionEvent], Awaitable[None]]:
     """Publish a Session's Tool events under the Run's id.
 
@@ -168,6 +171,67 @@ def run_tool_event_sink(
     """
 
     async def publish(event: AgentSessionEvent) -> None:
+        if event.kind == "human_wait_started":
+            wait_payload: dict[str, Any] = {
+                "wait_id": str(event.data.get("wait_id") or ""),
+                "wait_kind": str(event.data.get("wait_kind") or "ask_user"),
+                "prompt": (
+                    dict(event.data["prompt"])
+                    if isinstance(event.data.get("prompt"), Mapping)
+                    else {}
+                ),
+                **(
+                    {"expires_at": str(event.data["expires_at"])}
+                    if isinstance(event.data.get("expires_at"), str)
+                    else {}
+                ),
+                **(
+                    {"call_id": str(event.data["call_id"])}
+                    if isinstance(event.data.get("call_id"), str)
+                    else {}
+                ),
+                **(
+                    {"tool_name": str(event.data["tool_name"])}
+                    if isinstance(event.data.get("tool_name"), str)
+                    else {}
+                ),
+            }
+            if event.commit_sequence is not None:
+                wait_payload["session_commit_sequence"] = event.commit_sequence
+            await session.emit_tool_event("human_wait", wait_payload)
+            return
+        if event.kind == "human_wait_resolved":
+            wait_id = str(event.data.get("wait_id") or "")
+            resolved_payload: dict[str, Any] = {
+                "wait_id": wait_id,
+                "wait_kind": str(event.data.get("wait_kind") or "ask_user"),
+                **(
+                    {"action": str(event.data["action"])}
+                    if isinstance(event.data.get("action"), str)
+                    else {}
+                ),
+                **(
+                    {"reason": str(event.data["reason"])}
+                    if isinstance(event.data.get("reason"), str)
+                    else {}
+                ),
+                **(
+                    {"call_id": str(event.data["call_id"])}
+                    if isinstance(event.data.get("call_id"), str)
+                    else {}
+                ),
+                **(
+                    {"tool_name": str(event.data["tool_name"])}
+                    if isinstance(event.data.get("tool_name"), str)
+                    else {}
+                ),
+            }
+            if event.commit_sequence is not None:
+                resolved_payload["session_commit_sequence"] = event.commit_sequence
+            await session.emit_tool_event("human_wait_resolved", resolved_payload)
+            if on_human_wait_resolved is not None and wait_id:
+                await on_human_wait_resolved(wait_id)
+            return
         event_type = {
             "tool_start": "tool_start",
             "tool_update": "tool_progress",

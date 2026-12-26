@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag"
-version = "5.1.19"
+version = "5.2.0"
 description = "An agent that runs long, reads deep, and remembers — frontier RAG and durable memory, with the harness that keeps both running"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -11,8 +11,8 @@ license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
     # Standalone workspace packages
-    "dlightrag-memory==5.1.19",
-    "dlightrag-observability==5.1.19",
+    "dlightrag-memory==5.2.0",
+    "dlightrag-observability==5.2.0",
     # Built-in model providers (batteries included)
     "openai>=3.76.1",
     "anthropic>=2.25.0",
@@ -333,6 +333,7 @@ source_modules = [
     "dlightrag.engine.agent.path_component",
     "dlightrag.engine.agent.sealed_artifact",
     "dlightrag.engine.agent.session",
+    "dlightrag.engine.agent.shell_parse",
     "dlightrag.engine.agent.skill_delivery",
     "dlightrag.engine.agent.skill_protection",
     "dlightrag.engine.agent.skill_reads",
@@ -580,6 +581,12 @@ name = "Configuration does not import projections, Answer, PostgreSQL, or Observ
 type = "forbidden"
 source_modules = ["dlightrag.application.config"]
 forbidden_modules = ["dlightrag.application.settings", "dlightrag.adapters.postgres", "dlightrag_observability", "dlightrag.engine.agent.run", "dlightrag.application.answer", "dlightrag.agent_modules", "dlightrag.engine.documents", "dlightrag.engine.evidence", "dlightrag.engine.web_sources"]
+# The neutral stdlib-only privacy classifier is the single source of truth for secret-key
+# redaction shared by configuration dumps and telemetry export; Configuration still must not
+# import OTLP export or the Observability CLI.
+ignored_imports = [
+    "dlightrag.engine.ai.telemetry -> dlightrag_observability.privacy",
+]
 
 [[tool.importlinter.contracts]]
 id = "transport-postgres-adapter-direction"
@@ -619,6 +626,7 @@ source_modules = [
     "dlightrag.agent_modules.conversations.tools",
     "dlightrag.agent_modules.corpus.tools",
     "dlightrag.agent_modules.goals.tools",
+    "dlightrag.agent_modules.human_wait.tools",
     "dlightrag.agent_modules.profile_memory.tools",
     "dlightrag.agent_modules.resources.tools",
     "dlightrag.agent_modules.schedules.flag",

@@ -3,7 +3,7 @@
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
-import type {ConversationSummary} from '../api/conversations.ts';
+import type {ConversationGoalPhase, ConversationSummary} from '../api/conversations.ts';
 import {
   type DlMenu,
   icon,
@@ -16,6 +16,11 @@ import {raise} from '../lib/dom.ts';
 import {LightElement, StoreController} from '../lib/lit-host.ts';
 import {type AppHandles, productionHandles } from '../stores/app-handles.ts';
 import {loadOlderControl} from './load-older.ts';
+
+/** Goal phases that warrant immediate visibility across conversations in the sidebar. */
+export function isAttentionGoalPhase(phase: ConversationGoalPhase | undefined | null): boolean {
+  return phase === 'active' || phase === 'paused' || phase === 'blocked' || phase === 'failed';
+}
 
 export interface ConversationIntentDetail {
   conversationId: string;
@@ -47,6 +52,7 @@ export class DlConversationList extends LightElement {
     selectMode: {attribute: false},
     selectedIds: {attribute: false},
     filterQuery: {attribute: false},
+    goalsOnly: {attribute: false},
     openMenuId: {state: true},
     renameId: {state: true},
   };
@@ -56,6 +62,7 @@ export class DlConversationList extends LightElement {
   declare selectMode: boolean;
   declare selectedIds: ReadonlySet<string>;
   declare filterQuery: string;
+  declare goalsOnly: boolean;
   declare openMenuId: string | null;
   declare renameId: string | null;
 
@@ -66,6 +73,7 @@ export class DlConversationList extends LightElement {
     this.selectMode = false;
     this.selectedIds = new Set();
     this.filterQuery = '';
+    this.goalsOnly = false;
     this.openMenuId = null;
     this.renameId = null;
     /** Store reads: conversations, listState, olderConversations, activeConversationId, and the
@@ -133,7 +141,7 @@ export class DlConversationList extends LightElement {
   #rowIdFromEvent(event: Event): string | null {
     const target = event.target;
     if (!(target instanceof Element)) return null;
-    if (target.closest('dl-menu, .conversation-actions-button, input')) return null;
+    if (target.closest('dl-menu, .conversation-actions-button, .conversation-lineage--link, input')) return null;
     return target.closest('[data-conversation-id]')?.getAttribute('data-conversation-id') ?? null;
   }
 
@@ -309,7 +317,71 @@ export class DlConversationList extends LightElement {
     >${icon('clock', {size: 'xs'})}</span>`;
   }
 
-  #renderRow(conversation: ConversationSummary): TemplateResult {
+  #goalPhaseText(phase: ConversationGoalPhase): string {
+    switch (phase) {
+      case 'active': return msg('Active goal', {id: 'conversationList.goal.active'});
+      case 'paused': return msg('Paused goal', {id: 'conversationList.goal.paused'});
+      case 'blocked': return msg('Blocked goal', {id: 'conversationList.goal.blocked'});
+      case 'failed': return msg('Failed goal', {id: 'conversationList.goal.failed'});
+      default: return '';
+    }
+  }
+
+  #renderGoalIndicator(conversation: ConversationSummary): TemplateResult | typeof nothing {
+    const phase = conversation.goalPhase;
+    if (!phase || !isAttentionGoalPhase(phase)) return nothing;
+    const label = this.#goalPhaseText(phase);
+    const objective = conversation.goalObjective?.trim() ?? '';
+    return html`
+      <span
+        class="conversation-goal-indicator"
+        data-goal-phase=${phase}
+        title=${objective ? `${label}: ${objective}` : label}
+      >
+        <span class="conversation-goal-dot" aria-hidden="true"></span>
+        <span class="conversation-goal-label">${label}</span>
+        ${objective ? html`<span class="conversation-goal-objective">${objective}</span>` : nothing}
+      </span>
+    `;
+  }
+
+  #renderForkCount(count: number): TemplateResult | typeof nothing {
+    if (count <= 0) return nothing;
+    const label = count === 1
+      ? msg('1 fork', {id: 'conversationList.oneFork'})
+      : msg(str`${count} forks`, {id: 'conversationList.manyForks'});
+    return html`<span class="dl-tag conversation-fork-badge" data-fork-count=${count}>${label}</span>`;
+  }
+
+  #renderLineage(conversation: ConversationSummary, interactive: boolean): TemplateResult | typeof nothing {
+    if (!conversation.forkedFromTitle) return nothing;
+    const text = msg(str`Forked from ${conversation.forkedFromTitle}`, {id: 'conversationList.forkedFrom'});
+    const parentId = conversation.forkedFromConversationId;
+    if (interactive && parentId) {
+      return html`
+        <button
+          type="button"
+          class="dl-note conversation-lineage conversation-lineage--link"
+          data-fork-parent=${parentId}
+          ?disabled=${this.busy}
+          title=${msg('Open parent conversation', {id: 'conversationList.openParentTitle'})}
+          @click=${(event: MouseEvent) => {
+            event.stopPropagation();
+            if (this.busy) return;
+            raise(this, 'dl-conversation-select', {conversationId: parentId});
+          }}
+        >${text}</button>
+      `;
+    }
+    return html`
+      <span
+        class="dl-note conversation-lineage"
+        title=${msg('Forked from another conversation', {id: 'conversationList.forkedFromTitle'})}
+      >${text}</span>
+    `;
+  }
+
+  #renderRow(conversation: ConversationSummary, forkCount: number): TemplateResult {
     const conversationId = conversation.conversationId;
     const active = conversationId === this.handles.conversations.activeConversationId;
     if (this.selectMode) {
@@ -337,14 +409,8 @@ export class DlConversationList extends LightElement {
               <span class="conversation-select-title">
                 ${this.#renderScheduleMark(conversation)}${conversation.title || msg('New chat', {id: 'conversationList.newChat'})}
               </span>
-              ${conversation.forkedFromTitle ? html`
-                <span
-                  class="dl-note conversation-lineage"
-                  title=${msg('Forked from another conversation', {id: 'conversationList.forkedFromTitle'})}
-                >
-                  ${msg(str`Forked from ${conversation.forkedFromTitle}`, {id: 'conversationList.forkedFrom'})}
-                </span>
-              ` : nothing}
+              ${this.#renderGoalIndicator(conversation)}
+              ${this.#renderLineage(conversation, false)}
             </span>
           </label>
           ${this.#renderRunMarkers(conversationId)}
@@ -371,13 +437,12 @@ export class DlConversationList extends LightElement {
                 : msg('Open untitled conversation', {id: 'conversationList.openUntitled'})}
             >${this.#renderScheduleMark(conversation)}${conversation.title || msg('New chat', {id: 'conversationList.newChat'})}</button>
           `}
-          ${conversation.forkedFromTitle ? html`
-            <span
-              class="dl-note conversation-lineage"
-              title=${msg('Forked from another conversation', {id: 'conversationList.forkedFromTitle'})}
-            >
-              ${msg(str`Forked from ${conversation.forkedFromTitle}`, {id: 'conversationList.forkedFrom'})}
-            </span>
+          ${this.#renderGoalIndicator(conversation)}
+          ${forkCount > 0 || conversation.forkedFromTitle ? html`
+            <div class="conversation-meta-row">
+              ${this.#renderLineage(conversation, true)}
+              ${this.#renderForkCount(forkCount)}
+            </div>
           ` : nothing}
         </div>
         ${this.#renderRunMarkers(conversationId)}
@@ -416,12 +481,20 @@ export class DlConversationList extends LightElement {
         <span class="dl-sr-only">${msg('Loading conversations', {id: 'conversationList.loadingConversations'})}</span>
       `;
     }
+    const forkCounts = new Map<string, number>();
+    for (const conversation of conversations) {
+      const parentId = conversation.forkedFromConversationId;
+      if (parentId) forkCounts.set(parentId, (forkCounts.get(parentId) ?? 0) + 1);
+    }
     const needle = this.filterQuery.trim().toLowerCase();
-    const visible = needle === ''
-      ? conversations
-      : conversations.filter((conversation) => (
+    const visible = conversations.filter((conversation) => {
+      if (this.goalsOnly && !isAttentionGoalPhase(conversation.goalPhase)) return false;
+      if (needle === '') return true;
+      return (
         (conversation.title ?? '').toLowerCase().includes(needle)
-      ));
+        || (conversation.goalObjective ?? '').toLowerCase().includes(needle)
+      );
+    });
     return html`
       ${listState === 'error'
         ? this.#renderStatus(
@@ -437,7 +510,7 @@ export class DlConversationList extends LightElement {
             'new',
           )
         : nothing}
-      ${needle !== '' && visible.length === 0
+      ${(needle !== '' || this.goalsOnly) && visible.length === 0
         ? html`
           <div class="conversation-list-status" role="status" data-search-empty>
             <span>${msg('No matching conversations.', {id: 'conversationList.noSearchMatch'})}</span>
@@ -450,7 +523,7 @@ export class DlConversationList extends LightElement {
             ${repeat(
               visible,
               (conversation) => conversation.conversationId,
-              (conversation) => this.#renderRow(conversation),
+              (conversation) => this.#renderRow(conversation, forkCounts.get(conversation.conversationId) ?? 0),
             )}
           </div>
         `}

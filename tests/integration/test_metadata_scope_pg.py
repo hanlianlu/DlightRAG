@@ -1045,6 +1045,43 @@ async def test_forced_generic_bm25_plan_rides_the_index_through_the_semi_join(
         await pool.close()
 
 
+async def test_pg_bm25_active_languages_skip_scan_cte_executes_on_postgres(
+    writer_corpus: WriterCorpus,
+    seeded: None,
+) -> None:
+    from dlightrag.adapters.postgres.corpus.corpus_bm25 import PGBM25ProfileSearch
+    from dlightrag.engine.rag.retrieval.bm25 import BM25_PROFILE_FALLBACK
+
+    pool = await asyncpg.create_pool(**_kwargs(_TEST_DB), min_size=1, max_size=1)
+    try:
+        search = PGBM25ProfileSearch(
+            pool=pool,
+            workspace=_WORKSPACE,
+            profiles=(BM25_PROFILE_FALLBACK,),
+        )
+        languages = await search.active_languages()
+        assert languages == ("en",)
+        # Temporarily label one chunk with another language and verify skip-scan finds both in order.
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE lightrag_doc_chunks SET dlightrag_bm25_language = 'zh' "
+                "WHERE workspace = $1 AND id = 'c-in-0'",
+                _WORKSPACE,
+            )
+        try:
+            search._active_languages_cache = None
+            assert await search.active_languages() == ("en", "zh")
+        finally:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE lightrag_doc_chunks SET dlightrag_bm25_language = 'en' "
+                    "WHERE workspace = $1 AND id = 'c-in-0'",
+                    _WORKSPACE,
+                )
+    finally:
+        await pool.close()
+
+
 # ---------------------------------------------------------------------------
 # One-query graph chunk guard
 # ---------------------------------------------------------------------------

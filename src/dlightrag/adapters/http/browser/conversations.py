@@ -14,6 +14,7 @@ from dlightrag.adapters.http.browser.conversation_models import (
     ConversationSchedule,
     ConversationSummary,
     ConversationTurn,
+    HumanWaitState,
     QueuedMessage,
     TurnFeedback,
     WebRunActivity,
@@ -29,6 +30,7 @@ from dlightrag.application.provenance import (
     ArtifactAttestation,
     stamp_when_publishing,
 )
+from dlightrag.application.runs import HumanWaitView
 from dlightrag.application.web_conversations.models import (
     ConversationCommand as ApplicationConversationCommand,
 )
@@ -51,7 +53,7 @@ from dlightrag.application.web_conversations.service import (
     WebAnswerDelivery as ApplicationAnswerDelivery,
 )
 from dlightrag.application.web_conversations.transcript import reader_visible_query
-from dlightrag.engine.agent.skill_protection import ReaderView
+from dlightrag.engine.agent.skill_protection import ReaderView, mask_reader_strings
 from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
 WEB_SOURCE_DOWNLOAD_BASE = "/web/api/files/raw"
@@ -121,10 +123,18 @@ def project_conversation_goal(
 
 def project_conversation_summary(
     summary: ApplicationConversationSummary | Mapping[str, Any],
+    *,
+    reader: ReaderView | None = None,
 ) -> ConversationSummary:
     """Project an Application conversation summary into its browser model."""
     if isinstance(summary, Mapping):
-        return ConversationSummary.model_validate(summary)
+        projected = ConversationSummary.model_validate(summary)
+        if reader is not None and projected.goal_objective is not None:
+            return projected.model_copy(update={"goal_objective": reader(projected.goal_objective)})
+        return projected
+    goal_objective = summary.goal_objective
+    if reader is not None and goal_objective is not None:
+        goal_objective = reader(goal_objective)
     return ConversationSummary(
         conversation_id=summary.conversation_id,
         title=summary.title,
@@ -139,6 +149,8 @@ def project_conversation_summary(
             if summary.schedule is not None
             else None
         ),
+        goal_phase=summary.goal_phase,
+        goal_objective=goal_objective,
     )
 
 
@@ -163,20 +175,29 @@ def project_conversation_history(
     """
     rewrites = image_rewrites or {}
     records = attestations or {}
+    projected_turns = [
+        project_conversation_turn(
+            turn,
+            downloadable_workspaces=downloadable_workspaces,
+            visual_workspaces=visual_workspaces,
+            image_rewrites=rewrites.get(turn.run.run_id),
+            attestation=records.get(turn.run.run_id),
+            reader=reader,
+        )
+        for turn in page.turns
+    ]
+    active_human_wait = next(
+        (
+            wait
+            for turn in reversed(projected_turns)
+            if (wait := getattr(turn, "human_wait", None)) is not None
+        ),
+        None,
+    )
     return ConversationHistory(
-        conversation=_head_summary(page.conversation),
+        conversation=_head_summary(page.conversation, reader=reader),
         independent=page.conversation.independent,
-        turns=[
-            project_conversation_turn(
-                turn,
-                downloadable_workspaces=downloadable_workspaces,
-                visual_workspaces=visual_workspaces,
-                image_rewrites=rewrites.get(turn.run.run_id),
-                attestation=records.get(turn.run.run_id),
-                reader=reader,
-            )
-            for turn in page.turns
-        ],
+        turns=projected_turns,
         commands=[
             project_conversation_command(command, reader=reader) for command in page.commands
         ],
@@ -193,6 +214,7 @@ def project_conversation_history(
             )
             for message in page.messages
         ],
+        human_wait=active_human_wait,
         next_cursor=next_cursor,
     )
 
@@ -336,7 +358,20 @@ def project_conversation_turn(
             None if turn.feedback is None else TurnFeedback.model_validate(turn.feedback.payload())
         ),
         quiet=turn.quiet,
+        human_wait=_project_human_wait(run.human_wait, reader=reader),
         created_at=turn.created_at,
+    )
+
+
+def _project_human_wait(wait: HumanWaitView | None, *, reader: ReaderView) -> HumanWaitState | None:
+    if wait is None:
+        return None
+    prompt = mask_reader_strings(dict(wait.prompt), reader)
+    return HumanWaitState(
+        wait_id=wait.wait_id,
+        wait_kind=wait.wait_kind,
+        prompt=dict(prompt) if isinstance(prompt, Mapping) else {},
+        expires_at=wait.expires_at,
     )
 
 
@@ -361,12 +396,19 @@ def project_run_activity(activity: ApplicationWebRunActivity) -> WebRunActivity:
     )
 
 
-def _head_summary(head: ConversationHead) -> ConversationSummary:
+def _head_summary(
+    head: ConversationHead, *, reader: ReaderView | None = None
+) -> ConversationSummary:
+    goal_objective = head.goal_objective
+    if reader is not None and goal_objective is not None:
+        goal_objective = reader(goal_objective)
     return ConversationSummary(
         conversation_id=head.conversation_id,
         title=head.title,
         created_at=head.created_at,
         updated_at=head.updated_at,
+        goal_phase=head.goal_phase,
+        goal_objective=goal_objective,
     )
 
 

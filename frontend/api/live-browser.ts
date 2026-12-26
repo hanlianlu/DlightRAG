@@ -82,6 +82,8 @@ export interface LiveUpdate {
   jpegQuality: number | null;
   maxWidth: number | null;
   at: number;
+  /** The active page URL reported by the server, when available. */
+  url?: string | null;
 }
 
 /** The newest frame the session has delivered, restated by a quiet moment.
@@ -205,7 +207,7 @@ function liveRefusalReason(named: unknown): LiveRefusalReason {
 /** One input event, exactly as the input route accepts it. */
 export interface LiveInputEvent {
   type: 'mouse' | 'wheel' | 'key' | 'navigate';
-  action?: string;
+  action?: 'move' | 'down' | 'up' | 'click' | 'press' | 'type' | 'wheel' | 'go';
   x?: number;
   y?: number;
   button?: 'left' | 'right' | 'middle';
@@ -215,6 +217,87 @@ export interface LiveInputEvent {
   key?: string;
   text?: string;
   url?: string;
+  sequence?: number;
+}
+
+const MAX_WHEEL_DELTA = 10_000;
+
+function clampWheelDelta(value: number | undefined): number {
+  const raw = value ?? 0;
+  if (!Number.isFinite(raw)) return 0;
+  return Math.max(-MAX_WHEEL_DELTA, Math.min(MAX_WHEEL_DELTA, raw));
+}
+
+/** Ordered sequential input pump for live browser control.
+ *
+ *  Discrete events (`click`, `down`, `up`, `key`, `type`, `navigate`) are sent strictly one
+ *  at a time in FIFO order so fast typing never arrives out-of-order and drops keystrokes.
+ *  Consecutive high-frequency `mouse`/`move` or `wheel` events waiting at the queue tail are
+ *  coalesced so pointer movement and smooth scrolling stay responsive without building lag.
+ */
+export class LiveInputQueue {
+  readonly #deliver: (event: LiveInputEvent) => Promise<void>;
+  readonly #queue: LiveInputEvent[] = [];
+  #sequence = 0;
+  #draining = false;
+  #generation = 0;
+
+  constructor(deliver: (event: LiveInputEvent) => Promise<void>) {
+    this.#deliver = deliver;
+  }
+
+  enqueue(event: LiveInputEvent): void {
+    const tail = this.#queue.at(-1);
+    if (
+      event.type === 'mouse'
+      && event.action === 'move'
+      && tail?.type === 'mouse'
+      && tail.action === 'move'
+    ) {
+      this.#queue[this.#queue.length - 1] = event;
+    } else if (event.type === 'wheel' && tail?.type === 'wheel') {
+      this.#queue[this.#queue.length - 1] = {
+        ...event,
+        delta_x: clampWheelDelta((tail.delta_x ?? 0) + (event.delta_x ?? 0)),
+        delta_y: clampWheelDelta((tail.delta_y ?? 0) + (event.delta_y ?? 0)),
+      };
+    } else if (event.type === 'wheel') {
+      this.#queue.push({
+        ...event,
+        delta_x: clampWheelDelta(event.delta_x),
+        delta_y: clampWheelDelta(event.delta_y),
+      });
+    } else {
+      this.#queue.push(event);
+    }
+    if (!this.#draining) void this.#drain();
+  }
+
+  clear(resetSequence = false): void {
+    this.#queue.length = 0;
+    this.#generation += 1;
+    if (resetSequence) this.#sequence = 0;
+  }
+
+  async #drain(): Promise<void> {
+    this.#draining = true;
+    const generation = this.#generation;
+    try {
+      while (this.#queue.length > 0 && this.#generation === generation) {
+        const next = this.#queue.shift();
+        if (next === undefined) break;
+        this.#sequence += 1;
+        try {
+          await this.#deliver({...next, sequence: this.#sequence});
+        } catch {
+          // A transient refusal or transport error drops that single input without jamming the queue.
+        }
+      }
+    } finally {
+      this.#draining = false;
+      if (this.#queue.length > 0) void this.#drain();
+    }
+  }
 }
 
 /** The close codes the frames socket is refused with, all before any frame. */
@@ -242,6 +325,7 @@ const liveUpdate = v.object({
   frames_per_second: v.optional(v.nullable(v.number()), null),
   jpeg_quality: v.optional(v.nullable(v.number()), null),
   max_width: v.optional(v.nullable(v.number()), null),
+  url: v.optional(v.nullable(v.string())),
   at: v.number(),
 });
 
@@ -413,6 +497,7 @@ async function followFrames(
           jpegQuality: update.jpeg_quality,
           maxWidth: update.max_width,
           at: update.at,
+          ...(update.url === undefined ? {} : {url: update.url}),
         });
         if (ended) socket.close(1000, 'session ended');
         return;

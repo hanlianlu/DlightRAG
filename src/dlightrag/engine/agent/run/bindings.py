@@ -5,7 +5,9 @@ Bindings pin local definitions, not remote code, account isolation or effects.
 The host obtains claims from trusted Run execution, never model arguments.
 """
 
+import hashlib
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
@@ -19,11 +21,46 @@ from dlightrag.engine.agent.tools.contracts import (
 #: Every Connection tool's name starts with this and no other tool's does, so the name itself
 #: tells the model that an external server the user connected provides the tool.
 CONNECTION_TOOL_PREFIX = "mcp__"
+#: Stands between a published name's Connection part and the server's own name for the tool.
+CONNECTION_NAME_SEPARATOR = "__"
+#: The length of the hash a published name carries where readable text alone would collide or not fit.
+CONNECTION_HASH_CHARS = 6
+#: The most of a label a name keeps; the server's tool name has the rest.
+_LABEL_CHARS = 24
+_NOT_LABEL = re.compile(r"[^A-Za-z0-9]+")
 
 
 def is_connection_tool(name: str) -> bool:
     """Whether a tool name is a Connection tool's."""
     return name.startswith(CONNECTION_TOOL_PREFIX)
+
+
+def split_connection_tool(name: str) -> tuple[str, str] | None:
+    """The Connection part and the tool part of a published name, or ``None`` for another shape."""
+    if not is_connection_tool(name):
+        return None
+    part, separator, tool = name.removeprefix(CONNECTION_TOOL_PREFIX).partition(
+        CONNECTION_NAME_SEPARATOR
+    )
+    return (part, tool) if separator else None
+
+
+def connection_name_hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:CONNECTION_HASH_CHARS]
+
+
+def connection_name_parts(label: str, connection_id: str) -> tuple[str, str, str]:
+    """The Connection parts its tools can be published under, the preferred first: the label's
+    letters and digits (empty where it keeps none), those with a hash of its id, and the id.
+
+    Publication takes the first that no other Connection of the owner holds, and a reader of a Run's
+    names finds the Connection a part came from by the same three.
+    """
+    ascii_label = unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode()
+    readable = _NOT_LABEL.sub("_", ascii_label).strip("_")[:_LABEL_CHARS].rstrip("_")
+    head = readable[: _LABEL_CHARS - CONNECTION_HASH_CHARS - 1].rstrip("_")
+    digest = connection_name_hash(connection_id)
+    return readable, f"{head}_{digest}" if head else digest, connection_id
 
 
 @dataclass(frozen=True, slots=True)

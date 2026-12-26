@@ -249,6 +249,16 @@ class AgentControlReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class HumanWaitResponseReceipt:
+    """Result of one owner human-wait response against a paused Answer Run (ADR 0136)."""
+
+    status: Literal["resumed", "already_resolved", "conflict"]
+    run_id: str
+    wait_id: str
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ChildControlReceipt:
     """Durable result of one owner-scoped Child intervention."""
 
@@ -445,6 +455,18 @@ class AnswerRunRepository(AnswerRunAcceptor[RuntimeRunCreation], Protocol):
     async def enqueue_agent_control(
         self, *, owner_id: str, run_id: str, kind: str, content: str
     ) -> Mapping[str, Any] | None: ...
+
+    async def resolve_human_wait(
+        self,
+        *,
+        owner_id: str,
+        run_id: str,
+        wait_id: str,
+        action: Literal["reply", "hand_back"],
+        selected_option: str | None = None,
+        text: str | None = None,
+        observation_text: str | None = None,
+    ) -> Mapping[str, Any]: ...
 
     async def list_child_sessions(
         self, *, owner_id: str, run_id: str

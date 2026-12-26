@@ -26,6 +26,7 @@ from dlightrag.engine.ai.bindings import (
     BindingsSource,
     ConnectionRevokedError,
     EmbeddingSpaceChangedError,
+    current_pin,
     require_pin,
 )
 from dlightrag.engine.ai.client_cache import ClientCache, ClientKey, Lease, Leased
@@ -41,6 +42,7 @@ from dlightrag.engine.ai.settings import (
     ModelSettings,
 )
 from dlightrag.engine.ai.telemetry import Telemetry
+from dlightrag.engine.rag.retrieval.filtering import deduplicated_query_embeddings
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +82,20 @@ def build_lightrag_embedding(
 
     async def embed_func(texts: list[str], *, context: str = "document") -> Any:
         embed_context = "query" if context == "query" else "document"
-        result = await embedder.embed_texts(texts, context=embed_context)
+        if embed_context == "query":
+            namespace = (
+                current_pin(),
+                settings.model,
+                settings.dim,
+                getattr(embedder, "fingerprint", id(embedder)),
+            )
+            result = await deduplicated_query_embeddings(
+                namespace,
+                list(texts),
+                lambda batch: embedder.embed_texts(batch, context="query"),
+            )
+        else:
+            result = await embedder.embed_texts(texts, context="document")
         return np.array(result)
 
     return EmbeddingFunc(

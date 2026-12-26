@@ -24,20 +24,23 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from dlightrag.adapters.postgres.core._errors import guard_payload, is_transient_postgres_failure
 from dlightrag.adapters.postgres.core._operations import ConnectionPool
 from dlightrag.adapters.postgres.core._pool import pg_pool
-from dlightrag.adapters.postgres.runtime._lease import hold_run_lease
+from dlightrag.adapters.postgres.runtime._lease import hold_run_lease, share_run_lease
 from dlightrag.adapters.postgres.runtime._session_memory import BRANCH_RUNS_CTE
 from dlightrag.adapters.postgres.runtime.run_blob_store import (
     BlobSizeConflict,
     write_complete_blob,
 )
 from dlightrag.engine.agent.run.resources.lineage import LineageAdoptionConflict
+from dlightrag.engine.agent.session.effects import ToolResultEntry
 from dlightrag.engine.agent.session.entries import (
     SessionEntry,
+    ToolResultMessageEntry,
 )
 from dlightrag.engine.agent.session.ids import (
     EntryId,
@@ -45,10 +48,19 @@ from dlightrag.engine.agent.session.ids import (
     LaneId,
     SessionId,
 )
+from dlightrag.engine.agent.session.operation import (
+    OperationCancelled,
+    OperationCompleted,
+    OperationFailed,
+    WaitingForHuman,
+    format_human_wait_reply,
+    next_state_after_human_wait,
+)
 from dlightrag.engine.agent.session.registers import (
     DeleteRegister,
     LaneHead,
     LaneState,
+    OperationStateRegister,
     RegisterRecord,
     RegisterRef,
     RegisterWrite,
@@ -99,6 +111,242 @@ INSERT INTO dlightrag_agent_sessions (
 VALUES ($1, $2, $3, 0, $4)
 ON CONFLICT (owner_id, session_id) DO NOTHING
 """
+
+
+_SELECT_SINGLE_REGISTER = """
+SELECT sequence, payload_json
+FROM dlightrag_agent_session_registers
+WHERE owner_id = $1 AND session_id = $2
+  AND register_kind = $3 AND register_key = $4
+"""
+
+
+async def resolve_human_wait_in_session(
+    conn: Any,
+    *,
+    owner_id: str,
+    run_id: uuid.UUID,
+    session_id_str: str,
+    lane_id_str: str,
+    wait_id: str,
+    action: Literal["reply", "hand_back"],
+    selected_option: str | None = None,
+    text: str | None = None,
+    observation_text: str | None = None,
+) -> dict[str, Any]:
+    """Atomically settle one ``WaitingForHuman`` Operation state inside a PG transaction.
+
+    Caller must hold ``FOR UPDATE`` on ``dlightrag_runs`` for ``(owner_id, run_id)``.
+    Returns one of:
+    - ``{"status": "resumed", ...}`` with paired ``tool_end`` and ``human_wait_resolved`` payloads
+    - ``{"status": "invalid_action", "detail": ...}``
+    - ``{"status": "invalid_reply", "detail": ...}``
+    - ``{"status": "not_waiting"}``
+    """
+    session_uuid = _uuid(session_id_str)
+    session_row = await conn.fetchrow(_LOCK_SESSION, owner_id, session_uuid)
+    if session_row is None:
+        return {"status": "not_waiting"}
+
+    lane_state_row = await conn.fetchrow(
+        _SELECT_SINGLE_REGISTER, owner_id, session_uuid, "lane_state", lane_id_str
+    )
+    if lane_state_row is None:
+        return {"status": "not_waiting"}
+    lane_state = decode_register(
+        kind="lane_state",
+        payload=_json_payload(lane_state_row["payload_json"]),
+    )
+    if (
+        not isinstance(lane_state, LaneState)
+        or lane_state.holder != str(run_id)
+        or lane_state.active_operation_id is None
+    ):
+        return {"status": "not_waiting"}
+
+    op_state_row = await conn.fetchrow(
+        _SELECT_SINGLE_REGISTER,
+        owner_id,
+        session_uuid,
+        "operation_state",
+        lane_state.active_operation_id,
+    )
+    if op_state_row is None:
+        return {"status": "not_waiting"}
+    op_reg = decode_register(
+        kind="operation_state",
+        payload=_json_payload(op_state_row["payload_json"]),
+    )
+    if not isinstance(op_reg, OperationStateRegister):
+        return {"status": "not_waiting"}
+    state = op_reg.state
+    if not isinstance(state, WaitingForHuman) or state.wait_id != wait_id:
+        return {"status": "not_waiting"}
+
+    expected_action = "reply" if state.wait_kind == "ask_user" else "hand_back"
+    if action != expected_action:
+        return {
+            "status": "invalid_action",
+            "detail": f"wait_kind {state.wait_kind!r} requires action {expected_action!r}",
+        }
+
+    norm_option = selected_option.strip() if isinstance(selected_option, str) else None
+    norm_option = norm_option or None
+    norm_text = text.strip() if isinstance(text, str) else None
+    norm_text = norm_text or None
+    if state.wait_kind == "ask_user":
+        if norm_option is None and norm_text is None:
+            return {
+                "status": "invalid_reply",
+                "detail": "reply requires either selected_option or text",
+            }
+        raw_options = state.prompt_payload.get("options")
+        options = [str(opt) for opt in raw_options] if isinstance(raw_options, list) else []
+        if norm_option is not None and options and norm_option not in options:
+            return {
+                "status": "invalid_reply",
+                "detail": "selected_option must match one of the offered options",
+            }
+        if state.prompt_payload.get("allow_free_text") is False and norm_option is None:
+            return {
+                "status": "invalid_reply",
+                "detail": "free-text replies are disabled for this prompt; select one of the options",
+            }
+
+    lane_head_row = await conn.fetchrow(
+        _SELECT_SINGLE_REGISTER, owner_id, session_uuid, "lane_head", lane_id_str
+    )
+    if lane_head_row is None:
+        raise ValueError("WaitingForHuman lane is missing its lane_head register")
+    lane_head = decode_register(
+        kind="lane_head",
+        payload=_json_payload(lane_head_row["payload_json"]),
+    )
+    if not isinstance(lane_head, LaneHead):
+        raise ValueError("lane_head register has the wrong type")
+
+    item = state.batch.items[state.source_index]
+    result_text = format_human_wait_reply(
+        action=action,
+        selected_option=norm_option,
+        text=norm_text,
+        observation_text=observation_text,
+    )
+    facts: dict[str, Any] = {
+        "wait_id": state.wait_id,
+        "wait_kind": state.wait_kind,
+        "action": action,
+    }
+    if norm_option is not None:
+        facts["selected_option"] = norm_option
+    if norm_text is not None:
+        facts["text"] = norm_text
+    durable_result = ToolResultEntry.text(
+        tool_name=item.tool_name,
+        call_id=item.call_id,
+        outcome="succeeded",
+        text=result_text,
+        facts=facts,
+    )
+    session_id = SessionId(session_id_str)
+    lane_id = LaneId(lane_id_str)
+    entry = ToolResultMessageEntry(
+        entry_id=item.result_entry_id,
+        session_id=session_id,
+        timestamp=datetime.now(UTC),
+        parent_entry_id=lane_head.entry_id,
+        result=durable_result,
+        intent_id=item.intent_id,
+        source_index=item.source_index,
+        contract_version=item.contract_version,
+        input_schema_digest=item.input_schema_digest,
+        replay_policy=item.replay_policy,
+        attempt_id=state.attempt_id,
+        effective_input_digest=item.effective_input_digest,
+    )
+    next_state = next_state_after_human_wait(state)
+    next_commit_seq = int(session_row["commit_sequence"]) + 1
+    entry_sequence = int(session_row["last_sequence"]) + 1
+
+    entry_payload = [
+        {
+            "sequence": entry_sequence,
+            "entry_id": entry.entry_id.value,
+            "parent_entry_id": (
+                entry.parent_entry_id.value if entry.parent_entry_id is not None else None
+            ),
+            "entry_type": entry.entry_type,
+            "schema_version": entry.schema_version,
+            "entry_timestamp": entry.timestamp.isoformat(),
+            "payload_json": entry.canonical_payload(),
+        }
+    ]
+    await guard_payload(
+        conn.execute(
+            _INSERT_ENTRIES,
+            owner_id,
+            session_uuid,
+            json.dumps(entry_payload, ensure_ascii=False),
+            run_id,
+        ),
+        surface="Session Entry",
+    )
+
+    sets = [
+        SetRegister(LaneHead(lane_id, entry.entry_id)),
+        SetRegister(OperationStateRegister(next_state)),
+    ]
+    register_payload = [
+        {
+            "register_kind": write.ref.kind,
+            "register_key": write.ref.key,
+            "payload_json": write.value.canonical_payload(),
+        }
+        for write in sets
+    ]
+    await guard_payload(
+        conn.execute(
+            _SET_REGISTERS,
+            owner_id,
+            session_uuid,
+            next_commit_seq,
+            json.dumps(register_payload, ensure_ascii=False),
+        ),
+        surface="Session Register",
+    )
+    if item.intent_id is not None:
+        await conn.execute(
+            _DELETE_REGISTERS,
+            owner_id,
+            session_uuid,
+            ["tool_arguments"],
+            [item.intent_id.value],
+        )
+    await conn.execute(_ADVANCE_SESSION, owner_id, session_uuid, 1)
+
+    return {
+        "status": "resumed",
+        "wait_id": state.wait_id,
+        "wait_kind": state.wait_kind,
+        "tool_end_payload": {
+            "tool_name": item.tool_name,
+            "call_id": item.call_id,
+            "source_index": item.source_index,
+            "outcome": "succeeded",
+            "text_chars": len(result_text),
+            "entry_sequence": entry_sequence,
+            "facts": facts,
+            "session_commit_sequence": next_commit_seq,
+        },
+        "resolved_payload": {
+            "wait_id": state.wait_id,
+            "wait_kind": state.wait_kind,
+            "action": action,
+            "call_id": item.call_id,
+            "tool_name": item.tool_name,
+            "session_commit_sequence": next_commit_seq,
+        },
+    }
 
 
 async def ensure_agent_session(
@@ -213,10 +461,31 @@ ORDER BY sequence
 """
 
 _SELECT_REGISTERS = """
-SELECT register_kind, register_key, sequence, payload_json
-FROM dlightrag_agent_session_registers
+SELECT r.register_kind, r.register_key, r.sequence,
+       CASE
+           WHEN r.register_kind = 'operation_meta'
+            AND op.payload_json->>'state_type' IN ('completed', 'cancelled', 'failed')
+           THEN r.payload_json || '{"plan_json": "{}"}'::jsonb
+           ELSE r.payload_json
+       END AS payload_json
+FROM dlightrag_agent_session_registers AS r
+LEFT JOIN dlightrag_agent_session_registers AS op
+  ON r.register_kind = 'operation_meta'
+ AND op.owner_id = r.owner_id
+ AND op.session_id = r.session_id
+ AND op.register_kind = 'operation_state'
+ AND op.register_key = r.register_key
+WHERE r.owner_id = $1 AND r.session_id = $2
+ORDER BY r.register_kind, r.register_key
+"""
+
+_SLIM_TERMINAL_OPERATION_META = """
+UPDATE dlightrag_agent_session_registers
+SET payload_json = payload_json || '{"plan_json": "{}"}'::jsonb
 WHERE owner_id = $1 AND session_id = $2
-ORDER BY register_kind, register_key
+  AND register_kind = 'operation_meta'
+  AND register_key = ANY($3::text[])
+  AND payload_json->>'plan_json' <> '{}'
 """
 
 _SELECT_EXPECTED_REGISTERS = """
@@ -680,15 +949,36 @@ class PGAgentSessionRepository:
                     through_sequence=last_entry_sequence,
                 )
                 registers = await self._load_registers(conn, session_id)
+                delta = tuple(entries)
                 # Tuple concatenation reuses every decoded immutable old Entry reference.
-                return AgentSessionSnapshot(
+                refreshed = AgentSessionSnapshot(
                     session_id=session_id,
                     commit_sequence=commit_sequence,
                     last_entry_sequence=last_entry_sequence,
-                    entries=previous.entries + tuple(entries),
+                    entries=previous.entries + delta,
                     registers=tuple(registers),
                     selected_lane_id=previous.selected_lane_id,
                 )
+                base_graph = previous._tree.graph if previous._tree is not None else previous._graph
+                if base_graph is not None:
+                    try:
+                        next_graph = base_graph.append_entries(delta)
+                    except KeyError, ValueError:
+                        return refreshed
+                    selected_graph = next_graph
+                    for record in refreshed.registers:
+                        if (
+                            isinstance(record.value, LaneHead)
+                            and record.value.lane_id == refreshed.selected_lane_id
+                            and record.value.entry_id is not None
+                        ):
+                            try:
+                                selected_graph = next_graph.select_head(record.value.entry_id)
+                            except KeyError:
+                                return refreshed
+                            break
+                    object.__setattr__(refreshed, "_graph", selected_graph)
+                return refreshed
 
     async def _load_entries(
         self,
@@ -799,20 +1089,27 @@ class PGAgentSessionRepository:
             and session_id != self._primary_session_id
         ):
             return TransactionLeaseLost()
+        has_parent_row_write = self._child_session_id is None or any(
+            settlement.value.memory_operation is not None for settlement in transaction.settlements
+        )
         async with self._connection() as conn:
             async with conn.transaction():
-                if not await self._hold_lease(conn):
+                if not await self._hold_lease(conn, exclusive_parent=has_parent_row_write):
                     return TransactionLeaseLost()
-                await conn.execute(
-                    _CREATE_SESSION,
-                    self._owner_id,
-                    _uuid(session_id.value),
-                    self._run_id,
-                    fencing_epoch,
-                )
                 session_row = await conn.fetchrow(
                     _LOCK_SESSION, self._owner_id, _uuid(session_id.value)
                 )
+                if session_row is None:
+                    await conn.execute(
+                        _CREATE_SESSION,
+                        self._owner_id,
+                        _uuid(session_id.value),
+                        self._run_id,
+                        fencing_epoch,
+                    )
+                    session_row = await conn.fetchrow(
+                        _LOCK_SESSION, self._owner_id, _uuid(session_id.value)
+                    )
                 stored_epoch = int(session_row["fencing_epoch"])
                 stored_run_id = str(session_row["lease_run_id"])
                 current_run_id = str(self._run_id)
@@ -878,13 +1175,19 @@ class PGAgentSessionRepository:
                         write_evidence=idx == last_evidence_index,
                     )
                     if settlement.value.memory_operation is not None:
+                        run_fencing_epoch = (
+                            self._parent_fencing_epoch
+                            if self._child_session_id is not None
+                            and self._parent_fencing_epoch is not None
+                            else self._fencing_epoch
+                        )
                         await guard_payload(
                             conn.execute(
                                 _INSERT_MEMORY_OPERATION_EVENT,
                                 self._owner_id,
                                 self._run_id,
                                 self._lease_owner,
-                                self._fencing_epoch,
+                                run_fencing_epoch,
                                 json.dumps(
                                     _memory_event_payload(
                                         session_id,
@@ -923,7 +1226,7 @@ class PGAgentSessionRepository:
                     _uuid(session_id.value),
                     len(transaction.entries),
                 )
-                if transaction.advances_durable_progress:
+                if transaction.advances_durable_progress and self._child_session_id is None:
                     await conn.execute(_ADVANCE_PROGRESS, self._owner_id, self._run_id)
                 return TransactionCommit(
                     commit_sequence=next_sequence,
@@ -1142,6 +1445,22 @@ class PGAgentSessionRepository:
                 ),
                 surface="Session Register",
             )
+            terminal_op_keys = [
+                write.value.state.operation_id.value
+                for write in sets
+                if isinstance(write.value, OperationStateRegister)
+                and isinstance(
+                    write.value.state,
+                    (OperationCompleted, OperationCancelled, OperationFailed),
+                )
+            ]
+            if terminal_op_keys:
+                await conn.execute(
+                    _SLIM_TERMINAL_OPERATION_META,
+                    self._owner_id,
+                    _uuid(session_id.value),
+                    terminal_op_keys,
+                )
         if deletes:
             await conn.execute(
                 _DELETE_REGISTERS,
@@ -1151,15 +1470,16 @@ class PGAgentSessionRepository:
                 [write.ref.key for write in deletes],
             )
 
-    async def _hold_lease(self, conn: Any) -> bool:
+    async def _hold_lease(self, conn: Any, *, exclusive_parent: bool = True) -> bool:
         if self._child_session_id is not None:
-            # Lock the parent Run before the Child row. Child settlements can
-            # insert Evidence (taking an FK key-share lock) and then advance
-            # parent progress; one lock order prevents sibling lock-upgrade
-            # deadlocks and keeps the parent lease as the final authority.
+            # Lock the parent Run before the Child row. Child settlements use FOR SHARE on
+            # dlightrag_runs (unless writing a parent-row memory event) so up to 16 parallel
+            # children commit to their own disjoint sessions without serializing on the single
+            # parent run row, while still blocking any concurrent reclaim or terminalization.
             if self._parent_fencing_epoch is None:
                 return False
-            if not await hold_run_lease(
+            parent_locker = hold_run_lease if exclusive_parent else share_run_lease
+            if not await parent_locker(
                 conn,
                 self._owner_id,
                 self._run_id,

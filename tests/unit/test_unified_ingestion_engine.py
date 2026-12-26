@@ -2255,8 +2255,12 @@ async def test_sidecar_image_embed_failure_fails_finalization(tmp_path: Path) ->
     deps["stores"].overwrite_chunk_vectors.assert_not_awaited()
 
 
-async def test_sidecar_unreadable_image_fails_required_visual_fusion(tmp_path: Path) -> None:
+async def test_sidecar_isolated_unreadable_image_honors_text_fallback_with_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     import json
+    import logging
 
     artifact_dir = tmp_path / "sample.parsed"
     artifact_dir.mkdir()
@@ -2277,6 +2281,7 @@ async def test_sidecar_unreadable_image_fails_required_visual_fusion(tmp_path: P
     good_chunk = "doc-1-mm-drawing-000"
     bad_chunk = "doc-1-mm-drawing-001"
     engine, deps = _make_engine()
+    deps["stores"].overwrite_chunk_vectors = AsyncMock()
     deps["stores"].fetch_chunk_contents = AsyncMock(
         return_value=[
             {"id": good_chunk, "content": "keep"},
@@ -2287,19 +2292,140 @@ async def test_sidecar_unreadable_image_fails_required_visual_fusion(tmp_path: P
     deps["document_embedder"].aembed_documents.return_value = (
         [
             DocumentEmbeddingVector(good_chunk, [0.5, 0.6], "fused"),
-            DocumentEmbeddingVector(bad_chunk, [0.7, 0.8], "text"),
+            DocumentEmbeddingVector(
+                bad_chunk, [0.7, 0.8], "text", fallback_reason="image_rejected"
+            ),
         ],
         DocumentEmbeddingTrace(fused=1, text=1, fused_to_text_fallback=0, failed=0),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="dlightrag.engine.rag.corpus.ingestion.engine"):
+        visual_trace = await engine._overwrite_sidecar_image_vectors(
+            doc_id="doc-1",
+            sidecar_location=artifact_dir.as_uri(),
+            chunk_ids={good_chunk, bad_chunk},
+        )
+
+    assert visual_trace is not None
+    assert visual_trace["fused"] == 1
+    assert visual_trace["text"] == 1
+    assert visual_trace["image_rejected"] == 1
+    assert visual_trace["warnings"]
+    assert "Sidecar visual embedding degraded" in caplog.text
+    deps["stores"].overwrite_chunk_vectors.assert_awaited_once_with(
+        {good_chunk: [0.5, 0.6], bad_chunk: [0.7, 0.8]},
+        embedding_dim=2,
+    )
+
+
+async def test_sidecar_all_visual_embeddings_failed_still_fails_finalization(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    artifact_dir = tmp_path / "sample.parsed"
+    artifact_dir.mkdir()
+    (artifact_dir / "sample.blocks.jsonl").write_text("{}\n", encoding="utf-8")
+    Image.new("RGB", (128, 128), color=(0, 200, 0)).save(artifact_dir / "good.png")
+    (artifact_dir / "sample.drawings.json").write_text(
+        json.dumps(
+            {
+                "drawings": {
+                    "im-1": {"path": "good.png", "llm_analyze_result": {"status": "success"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    chunk_id = "doc-1-mm-drawing-000"
+    engine, deps = _make_engine()
+    deps["stores"].overwrite_chunk_vectors = AsyncMock()
+    deps["stores"].fetch_chunk_contents = AsyncMock(
+        return_value=[{"id": chunk_id, "content": "chart"}]
+    )
+    deps["document_embedder"].dimension = 2
+    deps["document_embedder"].aembed_documents.return_value = (
+        [],
+        DocumentEmbeddingTrace(
+            fused=0,
+            text=0,
+            fused_to_text_fallback=1,
+            failed=1,
+            error_type="RuntimeError",
+        ),
     )
 
     with pytest.raises(RuntimeError, match="required sidecar visual fusion"):
         await engine._overwrite_sidecar_image_vectors(
             doc_id="doc-1",
             sidecar_location=artifact_dir.as_uri(),
-            chunk_ids={good_chunk, bad_chunk},
+            chunk_ids={chunk_id},
         )
 
     deps["stores"].overwrite_chunk_vectors.assert_not_awaited()
+
+
+async def test_sidecar_all_provider_fallback_with_zero_failed_completes_degraded_with_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import json
+    import logging
+
+    artifact_dir = tmp_path / "sample.parsed"
+    artifact_dir.mkdir()
+    (artifact_dir / "sample.blocks.jsonl").write_text("{}\n", encoding="utf-8")
+    Image.new("RGB", (128, 128), color=(0, 200, 0)).save(artifact_dir / "good.png")
+    (artifact_dir / "sample.drawings.json").write_text(
+        json.dumps(
+            {
+                "drawings": {
+                    "im-1": {"path": "good.png", "llm_analyze_result": {"status": "success"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    chunk_id = "doc-1-mm-drawing-000"
+    engine, deps = _make_engine()
+    deps["stores"].overwrite_chunk_vectors = AsyncMock()
+    deps["stores"].fetch_chunk_contents = AsyncMock(
+        return_value=[{"id": chunk_id, "content": "chart"}]
+    )
+    deps["document_embedder"].dimension = 2
+    deps["document_embedder"].aembed_documents.return_value = (
+        [
+            DocumentEmbeddingVector(
+                chunk_id, [0.7, 0.8], "text", fallback_reason="fused_provider_failed"
+            )
+        ],
+        DocumentEmbeddingTrace(
+            fused=0,
+            text=1,
+            fused_to_text_fallback=1,
+            failed=0,
+            error_type="RuntimeError",
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="dlightrag.engine.rag.corpus.ingestion.engine"):
+        visual_trace = await engine._overwrite_sidecar_image_vectors(
+            doc_id="doc-1",
+            sidecar_location=artifact_dir.as_uri(),
+            chunk_ids={chunk_id},
+        )
+
+    assert visual_trace is not None
+    assert visual_trace["fused"] == 0
+    assert visual_trace["text"] == 1
+    assert visual_trace["fused_to_text_fallback"] == 1
+    assert visual_trace["failed"] == 0
+    assert visual_trace["warnings"]
+    assert "Sidecar visual embedding degraded" in caplog.text
+    deps["stores"].overwrite_chunk_vectors.assert_awaited_once_with(
+        {chunk_id: [0.7, 0.8]},
+        embedding_dim=2,
+    )
 
 
 def test_resolve_sidecar_uri_handles_file_scheme() -> None:

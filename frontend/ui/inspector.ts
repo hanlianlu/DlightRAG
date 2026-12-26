@@ -17,6 +17,7 @@ import type {DlInspectorFiles} from './inspector-files.ts';
 import './inspector-files.ts';
 import type {DlInspectorAgentspace} from './inspector-agentspace.ts';
 import './inspector-agentspace.ts';
+import type {DlInspectorLive} from './inspector-live.ts';
 import './inspector-live.ts';
 import type {
   DlInspectorSources,
@@ -168,6 +169,12 @@ export class DlInspector extends LightElement {
     this.liveRunId = runId;
     await this.updateComplete;
     await this.#focusOnCompact();
+  }
+
+  /** Release the active Live Browser driving seat for `runId`, if this dock currently holds it. */
+  releaseLiveControl(runId: string): Promise<boolean> | null {
+    if (this.kind !== 'live' || this.liveRunId !== runId) return null;
+    return this.#live()?.releaseControl() ?? null;
   }
 
   /** Hand an open Child agents dock what its Run just said, so what it draws stays live. */
@@ -340,6 +347,10 @@ export class DlInspector extends LightElement {
 
   #agentspace(): DlInspectorAgentspace | null {
     return this.querySelector<DlInspectorAgentspace>('dl-inspector-agentspace');
+  }
+
+  #live(): DlInspectorLive | null {
+    return this.querySelector<DlInspectorLive>('dl-inspector-live');
   }
 
   #traceOpenFile = (event: CustomEvent<{runId: string | null; path: string}>): void => {

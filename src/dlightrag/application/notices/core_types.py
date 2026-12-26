@@ -97,6 +97,12 @@ class ConversationTurnParams(NoticeParams):
     """A turn that did not start names the conversation it is in by the Notice's target, and carries nothing."""
 
 
+class HumanWaitParams(NoticeParams):
+    """Why a Run paused to wait for its owner: structured clarification or Live Browser takeover."""
+
+    wait_kind: Literal["ask_user", "browser_takeover"]
+
+
 class ConnectionParams(NoticeParams):
     label: Name
 
@@ -339,6 +345,26 @@ CONVERSATION_TURN_REFUSED = NoticeType(
     },
 )
 
+RUN_WAITING_FOR_HUMAN = NoticeType(
+    name="run.waiting_for_human",
+    params=HumanWaitParams,
+    severities=(Severity.ACTION,),
+    resolution=Resolution.PRODUCER,
+    audiences=_OWNER,
+    target=TargetKind.CONVERSATION,
+    words={
+        "en": Words(
+            "A run is waiting for your input",
+            "The agent paused ({wait_kind}) and needs your response before it can continue. "
+            "Open the conversation to reply or hand back control.",
+        ),
+        "zh": Words(
+            "有任务正在等待你的回复",
+            "助手已暂停（{wait_kind}），需要你的回复才能继续。打开对话回复或交回控制权。",
+        ),
+    },
+)
+
 CONNECTION_NEEDS_AUTHORIZATION = NoticeType(
     name="connection.needs_authorization",
     params=ConnectionParams,
@@ -443,6 +469,7 @@ CORE_TYPES = (
     GOAL_BLOCKED,
     GOAL_COMPLETED,
     CONVERSATION_TURN_REFUSED,
+    RUN_WAITING_FOR_HUMAN,
     CONNECTION_NEEDS_AUTHORIZATION,
     MODELS_UNAVAILABLE,
     MODELS_EMBEDDING_MISMATCH,
@@ -466,6 +493,7 @@ __all__ = [
     "MODELS_UNAVAILABLE",
     "NOTICES_OVERFLOW",
     "OPERATOR_NOTE",
+    "RUN_WAITING_FOR_HUMAN",
     "SCHEDULE_CHECK_CAPPED",
     "SCHEDULE_CHECK_PAUSED",
     "SCHEDULE_CHECK_SET",
@@ -479,6 +507,7 @@ __all__ = [
     "EmbeddingMismatchParams",
     "GoalBlockedParams",
     "GoalCompletedParams",
+    "HumanWaitParams",
     "ModelsParams",
     "OperatorNoteParams",
     "OverflowParams",

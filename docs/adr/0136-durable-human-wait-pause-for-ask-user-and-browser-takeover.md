@@ -4,7 +4,7 @@
 
 ## Status
 
-Proposed. Defines a single durable human-wait primitive shared by parent-agent `ask_user` clarification turns and interactive Live Browser takeover ([ADR 0032](0032-the-agent-browser.md)), replacing ad-hoc tool errors and long-lived in-process waits without adding per-write approval popups.
+Accepted and implemented. Defines a single durable human-wait primitive shared by parent-agent `ask_user` clarification turns and interactive Live Browser takeover ([ADR 0032](0032-the-agent-browser.md)), replacing ad-hoc tool errors and long-lived in-process waits without adding per-write approval popups.
 
 ## Context
 

@@ -115,6 +115,7 @@ afterEach(async () => {
   window.matchMedia = originalMatchMedia;
   window.setTimeout = originalSetTimeout;
   window.ResizeObserver = OriginalResizeObserver;
+  window.localStorage.clear();
   document.body.replaceChildren();
   document.body.className = '';
   // The page keeps the route and the conversation a test opened; the next app starts on a new chat.
@@ -1271,7 +1272,17 @@ async function appCountingChildReads(
     }
     if (url === `/web/api/answer/${runId}/children`) {
       reads.children += 1;
-      return response({run_id: runId, children: [childRow('a'), childRow('b')], next_cursor: null, run_status: 'running', run_started_at: null, run_finished_at: null});
+      return response({
+        run_id: runId,
+        children: [
+          {...childRow('a'), status: 'succeeded', operation_status: 'succeeded'},
+          {...childRow('b'), status: 'succeeded', operation_status: 'succeeded'},
+        ],
+        next_cursor: null,
+        run_status: 'running',
+        run_started_at: null,
+        run_finished_at: null,
+      });
     }
     if (url.startsWith(`/web/api/answer/${runId}/transcript`)) {
       reads.transcript += 1;

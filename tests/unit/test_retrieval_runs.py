@@ -633,3 +633,40 @@ async def test_executor_defers_corpus_unavailability_with_bounded_backoff() -> N
     assert isinstance(outcome, Deferred)
     assert outcome.checkpoint == {"corpus_unavailable_attempt": 5, "dependency_deferrals": 1}
     assert outcome.next_attempt_at == _NOW + datetime.timedelta(seconds=60)
+
+
+async def test_durable_retrieval_persists_and_forwards_keywords_and_skip_planning() -> None:
+    store = _Store()
+    service = _service(store=store, coordinator=_Coordinator())
+
+    await service.create(
+        request=RetrieveRequest(
+            query="Q4 margin",
+            workspaces=("finance",),
+            hl_keywords=("margin trends", "profitability"),
+            ll_keywords=("NVDA", "Q4"),
+            skip_planning=True,
+        ),
+        owner_id=_OWNER,
+        idempotency_key="kw-run",
+    )
+
+    assert store.envelope is not None
+    prepared = dict(store.envelope.payload)
+    assert prepared["hl_keywords"] == ["margin trends", "profitability"]
+    assert prepared["ll_keywords"] == ["NVDA", "Q4"]
+    assert prepared["skip_planning"] is True
+    validate_active_retrieval_input(prepared)
+
+    parsed = RetrievalRunInput.from_prepared_input(prepared)
+    assert parsed.hl_keywords == ("margin trends", "profitability")
+    assert parsed.ll_keywords == ("NVDA", "Q4")
+    assert parsed.skip_planning is True
+
+    operation = _operation()
+    outcome = await _executor_over(operation).execute(_Session(prepared))  # type: ignore[arg-type]
+    assert isinstance(outcome, Succeeded)
+    kwargs = operation.retrieve_result.await_args.kwargs
+    assert kwargs["hl_keywords"] == ("margin trends", "profitability")
+    assert kwargs["ll_keywords"] == ("NVDA", "Q4")
+    assert kwargs["skip_planning"] is True

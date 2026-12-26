@@ -8,7 +8,8 @@ consuming Run: a fresh handle, the earlier handle as an alias, and the stored
 conversion view adopted as that Resource's view. The loader records all of it
 as the consuming Run's own Resources, under its fence, before any of it can be
 reached, so an adoption is durable or absent whatever the call that asked for it
-does next.
+does next. An image the finished Answer places is recorded the same way, under the
+id the Answer names it by.
 
 Nothing here reads message text or grants authority. The loader decides what the
 lineage rule admits, and a loader that returns nothing leaves the tool's ordinary
@@ -99,7 +100,8 @@ class LineageResourceBytes:
 
     ``conversion_snapshot`` and ``assets`` are the stored conversion view. When the
     snapshot is present it is adopted verbatim: re-running parser selection would
-    build a different history than the earlier Run recorded.
+    build a different history than the earlier Run recorded. ``resource_kind`` is what
+    the earlier Run recorded the bytes as.
     """
 
     resource_id: str
@@ -107,6 +109,7 @@ class LineageResourceBytes:
     filename: str
     media_type: str
     content: bytes
+    resource_kind: str = "tool_attachment"
     conversion_snapshot: bytes | None = None
     assets: Mapping[str, bytes] = field(default_factory=dict)
     source_url: str | None = None
@@ -128,13 +131,14 @@ class LineageResourceLoader(Protocol):
     """This Run's lineage authorization: one earlier Run's Resource, read and adopted.
 
     ``record`` makes an adoption durable as this Run's own Resources, fenced by
-    this Run's lease, and raises when it could not.
+    this Run's lease, and raises when it could not. ``owner`` is the Tool effect that
+    asked, or None for an image the finished Answer places.
     """
 
     async def load(self, resource_id: str) -> LineageResourceBytes | None: ...
 
     async def record(
-        self, resources: tuple[ResourceAttachmentBytes, ...], owner: ResourceEffectOwner
+        self, resources: tuple[ResourceAttachmentBytes, ...], owner: ResourceEffectOwner | None
     ) -> None: ...
 
 
@@ -152,6 +156,21 @@ class LineageAdoptionConflict(RuntimeError):
     The store keeps one view per Resource, so the whole adoption is refused and
     nothing of it is recorded or bound.
     """
+
+
+def adopted_resource(loaded: LineageResourceBytes, resource_id: str) -> ResourceAttachmentBytes:
+    """The earlier Run's Resource as this Run records it: under ``resource_id``, and still
+    reachable by the handle it had."""
+    return ResourceAttachmentBytes(
+        resource_id=resource_id,
+        filename=loaded.filename,
+        mime_type=loaded.media_type,
+        source_locator=resource_id,
+        content=loaded.content,
+        resource_kind=LINEAGE_ADOPTION_KIND,
+        aliases=(loaded.resource_id,),
+        attributes=declared_sources_attribute(loaded.sources),
+    )
 
 
 async def adopt_lineage_resource(
@@ -184,16 +203,7 @@ async def adopt_lineage_resource(
     async def durable(canonical: str, view: ConversionSnapshot | None) -> None:
         await record(
             (
-                ResourceAttachmentBytes(
-                    resource_id=canonical,
-                    filename=loaded.filename,
-                    mime_type=loaded.media_type,
-                    source_locator=canonical,
-                    content=loaded.content,
-                    resource_kind=LINEAGE_ADOPTION_KIND,
-                    aliases=(loaded.resource_id,),
-                    attributes=declared_sources_attribute(loaded.sources),
-                ),
+                adopted_resource(loaded, canonical),
                 *(view.effects() if view is not None else ()),
             )
         )
@@ -238,4 +248,5 @@ __all__ = [
     "LineageResourceLoader",
     "LineageSnapshotError",
     "adopt_lineage_resource",
+    "adopted_resource",
 ]

@@ -69,7 +69,7 @@ def test_the_projection_stamps_the_record_its_caller_derived(
         return SimpleNamespace(turn_id=turn.turn_id)
 
     monkeypatch.setattr(projection, "project_conversation_turn", capture)
-    monkeypatch.setattr(projection, "_head_summary", lambda _: SimpleNamespace())
+    monkeypatch.setattr(projection, "_head_summary", lambda *_, **__: SimpleNamespace())
     # The transport model is built from the turns this test stands in for; recording the call is the
     # assertion, so the model itself is not the subject here.
     built: list[Any] = []
@@ -167,7 +167,7 @@ def test_the_history_states_whether_the_conversation_began_independent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(projection, "project_conversation_turn", lambda turn, **_: turn)
-    monkeypatch.setattr(projection, "_head_summary", lambda _: SimpleNamespace())
+    monkeypatch.setattr(projection, "_head_summary", lambda *_, **__: SimpleNamespace())
     built: list[Any] = []
     monkeypatch.setattr(
         projection, "ConversationHistory", lambda **kwargs: built.append(kwargs) or kwargs

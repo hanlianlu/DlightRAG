@@ -66,14 +66,21 @@ def _step_marks(
     return marks.get((step.agent, step.sequence), ())
 
 
-def _step_payload(step: RunTimelineStep, marks: Sequence[str]) -> dict[str, Any]:
+def _step_payload(
+    step: RunTimelineStep,
+    marks: Sequence[str],
+    *,
+    snippet: str | None = None,
+) -> dict[str, Any]:
     """One matching step of the page, in the shape the Run panel's search results read.
 
-    A step's whole text is not here: a result row states a bounded ``excerpt``, and the full text
-    stays where an agent's own page shows it. Where the step sits is stated by its agent, sequence,
+    A step's whole text is not here: a result row states a bounded ``excerpt`` alongside an
+    optional match-centered ``snippet`` from the transcript search, and the full text stays
+    where an agent's own page shows it. Where the step sits is stated by its agent, sequence,
     and kind, so a client can link the row with the message it came from without the retired wire's
     page index or call id.
     """
+    excerpt = _excerpt(step.content) or (_excerpt(snippet) if snippet else "")
     return {
         "agent": step.agent,
         "agent_label": step.agent_label,
@@ -84,7 +91,8 @@ def _step_payload(step: RunTimelineStep, marks: Sequence[str]) -> dict[str, Any]
         "subject": step.subject,
         "outcome": step.outcome,
         "duration_ms": step.duration_ms,
-        "excerpt": _excerpt(step.content),
+        "excerpt": excerpt,
+        "snippet": snippet,
         "marks": list(marks),
     }
 
@@ -132,16 +140,35 @@ async def answer_run_step_search(
     )
     if read is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
+    raw_snippets = getattr(read, "snippets", None)
+    snippets: Mapping[tuple[str, int], str] = (
+        raw_snippets if isinstance(raw_snippets, Mapping) else {}
+    )
+    raw_counts = getattr(read, "agent_counts", None)
+    if isinstance(raw_counts, Mapping):
+        agent_counts = {str(agent): int(count) for agent, count in raw_counts.items()}
+    else:
+        agent_counts = {}
+        for step in read.page:
+            agent_counts[step.agent] = agent_counts.get(step.agent, 0) + 1
     return JSONResponse(
         content={
             "run_id": run_id,
-            "steps": [_step_payload(step, _step_marks(step, read.marks)) for step in read.page],
+            "steps": [
+                _step_payload(
+                    step,
+                    _step_marks(step, read.marks),
+                    snippet=snippets.get((step.agent, step.sequence)),
+                )
+                for step in read.page
+            ],
             "next_before": (
                 encode_step_cursor(read.page[0]) if read.page and read.has_older else None
             ),
             "matched": read.matched,
             "terms": list(read.terms),
             "match": read.match,
+            "agent_counts": agent_counts,
         },
         headers=_CACHE_SEARCH,
     )

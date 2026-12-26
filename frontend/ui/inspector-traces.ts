@@ -108,7 +108,40 @@ function listed(children: readonly AgentChildStatus[]): ListedChild[] {
 /** An agent whose words hold none of the searched words shows nothing. */
 const EMPTY_HITS: readonly ActivityMessage[] = [];
 
-/** What the Run's transcript search found, grouped by the agent that said it: one read, every count. */
+/** Convert a `/steps/search` match into a lightweight ActivityMessage so the agent switcher counts
+ *  and narrowed timeline pane derive from the single `/steps/search` payload without firing a
+ *  redundant `/transcript/search` request. */
+function stepToSearchMessage(step: RunStep): ActivityMessage {
+  const role =
+    step.kind === 'tool'
+      ? 'tool'
+      : step.kind === 'instruction'
+        ? 'user'
+        : step.kind === 'delivery'
+          ? 'delivery'
+          : 'assistant';
+  const matchedText = (step.snippet?.trim() ? step.snippet : step.excerpt).trim();
+  const subject = (step.subject ?? '').trim();
+  const content = matchedText !== '' && subject !== '' && !matchedText.includes(subject)
+    ? `${subject} — ${matchedText}`
+    : (matchedText || subject || step.name || '');
+  return {
+    sequence: step.sequence,
+    role,
+    content,
+    agent: agentIdOf(step.agent),
+    agentLabel: step.agentLabel,
+    snippet: step.snippet ?? step.excerpt,
+    toolCalls: [],
+    toolCallId: '',
+    name: step.name ?? '',
+    isError: step.outcome === 'failed' || step.marks.includes('failed'),
+    at: step.at,
+    reasoning: '',
+  };
+}
+
+/** What the Run's step search found, grouped by the agent that said it: one read, every count. */
 function hitsByAgent(
   messages: readonly ActivityMessage[],
 ): Map<string, readonly ActivityMessage[]> {
@@ -161,6 +194,7 @@ export class DlInspectorTraces extends LightElement {
   #searchSteps: readonly RunStep[] = [];
   #searchNextBefore: string | null = null;
   #searchMatched = 0;
+  #searchAgentCounts: Readonly<Record<string, number>> | null = null;
   #searchLoading = false;
   #searchFailed = false;
   #searchAbort: AbortController | null = null;
@@ -637,45 +671,38 @@ export class DlInspectorTraces extends LightElement {
     };
   }
 
-  /** The matches one agent's words hold, by agent key, while a search narrows the Run. */
+  /** The matches one agent's words hold, by agent key, while a search narrows the Run.
+   *  Uses whole-Run `agent_counts` when stated by the server so agents whose matches fall on
+   *  page 2+ never display 0 hits in the agent switcher. */
   #hitCounts(): ReadonlyMap<string, number> | null {
     if (this.#hits === null) return null;
     const counts = new Map<string, number>();
+    if (this.#searchAgentCounts !== null) {
+      for (const [rawAgent, count] of Object.entries(this.#searchAgentCounts)) {
+        if (count <= 0) continue;
+        const key = agentKey(agentIdOf(rawAgent));
+        counts.set(key, (counts.get(key) ?? 0) + count);
+      }
+      return counts;
+    }
     for (const [key, messages] of this.#byAgent) counts.set(key, messages.length);
     return counts;
   }
 
   /** The reader settled on words: the panes narrow to them, and the Run panel becomes the Run's
-   *  matching steps. Clearing the words restores the dossier the dock holds, at once. */
+   *  matching steps — both driven by the single `/steps/search` request. Clearing the words restores
+   *  the dossier the dock holds, at once. */
   #asked = (event: CustomEvent<TraceQueryDetail>): void => {
     const terms = event.detail.terms;
     const changed = this.#query !== terms;
     this.#query = terms;
-    if (changed) this.#restartSearch();
     if (terms === '') {
       this.#hits = null;
       this.#terms = [];
       this.#byAgent = new Map();
-      this.requestUpdate();
-      return;
     }
-    const source = this.source;
-    if (!source?.search) return;
-    void source.search(terms).then((answer) => {
-      // A later search owns the panel now; this answer is about words nobody is looking at.
-      if (this.#query !== terms) return;
-      this.#hits = answer.messages;
-      this.#terms = answer.terms ?? [terms];
-      // New words: whatever source the last search narrowed to is about those words, not these.
-      this.#byAgent = hitsByAgent(this.#hits);
-      const first = this.#firstAgentWithMatches();
-      // Stay where the reader is while the words are there; otherwise go to the agent that has them.
-      const here = this.#shown();
-      if ((this.#byAgent.get(agentKey(here))?.length ?? 0) === 0 && first !== undefined) {
-        this.#setPicked(first);
-      }
-      this.requestUpdate();
-    });
+    if (changed) this.#restartSearch();
+    else if (terms === '') this.requestUpdate();
   };
 
   /** The matches of one agent's words, or null when no search is narrowing the pane. */
@@ -702,6 +729,7 @@ export class DlInspectorTraces extends LightElement {
     this.#searchSteps = [];
     this.#searchNextBefore = null;
     this.#searchMatched = 0;
+    this.#searchAgentCounts = null;
     this.#searchLoading = false;
     this.#searchFailed = false;
   }
@@ -722,7 +750,24 @@ export class DlInspectorTraces extends LightElement {
       this.#searchSteps = mode === 'older' ? [...page.steps, ...this.#searchSteps] : page.steps;
       this.#searchNextBefore = page.nextBefore;
       this.#searchMatched = page.matched;
+      if (page.agentCounts !== null) {
+        this.#searchAgentCounts = page.agentCounts;
+      } else if (mode === 'open') {
+        this.#searchAgentCounts = null;
+      }
       this.#searchFailed = false;
+      this.#hits = this.#searchSteps.map(stepToSearchMessage);
+      this.#terms = page.terms.length > 0
+        ? page.terms
+        : words.trim().split(/\s+/).filter(Boolean);
+      this.#byAgent = hitsByAgent(this.#hits);
+      if (mode === 'open') {
+        const first = this.#firstAgentWithMatches();
+        const here = this.#shown();
+        if ((this.#byAgent.get(agentKey(here))?.length ?? 0) === 0 && first !== undefined) {
+          this.#setPicked(first);
+        }
+      }
     } catch {
       if (request.signal.aborted) return;
       // The words are still what the reader asked for: the panel says the read failed and offers it again.
@@ -806,7 +851,7 @@ export class DlInspectorTraces extends LightElement {
     return html`
       <div class=${styles.root}>
         ${this.failed ? this.#failure() : nothing}
-        <dl-trace-search .source=${source.search ? source : null}
+        <dl-trace-search .source=${source}
                          @dl-trace-query=${this.#asked}></dl-trace-search>
         ${narrow ? html`
           <div class=${styles.narrowPane}>
@@ -1020,6 +1065,7 @@ export class DlInspectorTraces extends LightElement {
   #searchRow(row: RunStep): TemplateResult {
     const duration = toolTime(row.durationMs, false);
     const time = timeOfDay(row.at, getLocale(), true);
+    const preview = (row.snippet?.trim() ? row.snippet : row.excerpt).trim();
     return html`
       <li class=${styles.searchStep}>
         <button type="button" class=${styles.searchRow} data-search-step
@@ -1037,9 +1083,9 @@ export class DlInspectorTraces extends LightElement {
           <span class=${styles.searchMeta}>
             <span class=${styles.searchAgent}>${this.#searchAgentName(row)}</span>
             ${time === '' ? nothing : html`<span class=${styles.searchTime}>${time}</span>`}
-            ${row.excerpt === ''
+            ${preview === ''
               ? nothing
-              : html`<span class=${styles.searchExcerpt} title=${row.excerpt}>${row.excerpt}</span>`}
+              : html`<span class=${styles.searchExcerpt} title=${preview}>${preview}</span>`}
           </span>
         </button>
       </li>

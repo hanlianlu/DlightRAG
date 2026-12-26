@@ -48,6 +48,7 @@ from dlightrag.engine.agent.run.agent_browser.contracts import (
     PageEvents,
     PageLimits,
     PageObservation,
+    PageScreenshot,
     PageState,
     RenderedPage,
     SessionState,
@@ -415,7 +416,7 @@ class FakePage:
     A ``failure`` is what every call raises, as a browser that disconnected would.
     ``session`` is what it answers a capture with, and ``restored`` what a move
     gave it; a page that is told to fail a capture answers none, as a browser that will
-    not say what it held does.
+    not say what it held does. ``png`` is the picture a screenshot takes of it.
     """
 
     def __init__(
@@ -426,20 +427,23 @@ class FakePage:
         capture_fails: bool = False,
         events: PageEvents | None = None,
         snapshot: str | None = "",
+        png: bytes = b"",
     ) -> None:
         self.failure = failure
         self.session = session if session is not None else SessionState(url="")
         self.capture_fails = capture_fails
         self.events = events if events is not None else PageEvents()
-        self.snapshot = snapshot
+        self.snapshot_text = snapshot
+        self.png = png
         self.restored: list[SessionState] = []
         self.visited: list[str] = []
+        self.snapshots = 0
         self.verdicts: list[str | None] = []
         self.waits: list[float | None] = []
         self.closed = 0
 
     def current_url(self) -> str | None:
-        return self.visited[-1] if self.visited else None
+        return self.visited[-1] if self.visited else (self.session.url or None)
 
     async def answer_dialogs(self, verdict: str | None) -> None:
         """Record the verdict the call that follows answers its dialogs with."""
@@ -449,13 +453,26 @@ class FakePage:
         if self.failure is not None:
             raise self.failure
         self.visited.append(url)
-        return PageObservation(PageState(url, ""), self.events, self.snapshot)
+        return PageObservation(PageState(url, ""), self.events, self.snapshot_text)
+
+    async def snapshot(self) -> PageObservation:
+        if self.failure is not None:
+            raise self.failure
+        self.snapshots += 1
+        return PageObservation(
+            PageState(self.current_url() or "", ""), self.events, self.snapshot_text
+        )
 
     async def wait(
         self, *, text: str | None, text_gone: str | None, seconds: float | None
     ) -> PageObservation:
         self.waits.append(seconds)
-        return PageObservation(PageState(self.current_url() or "", ""), self.events, self.snapshot)
+        return PageObservation(
+            PageState(self.current_url() or "", ""), self.events, self.snapshot_text
+        )
+
+    async def screenshot(self, *, full_page: bool) -> PageScreenshot:
+        return PageScreenshot(PageState(self.current_url() or "", ""), self.events, self.png)
 
     async def capture_session(self) -> SessionState:
         if self.capture_fails:

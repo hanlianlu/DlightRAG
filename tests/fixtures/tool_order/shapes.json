@@ -26,18 +26,21 @@
   },
   "bare": {
     "bound": [
-      "search_knowledge_base"
+      "search_knowledge_base",
+      "read_corpus_passage"
     ],
     "control_prompt_sha256": "cf4136f567a8f740090b034ac61ef1ed7aa6548c5e1af959085a1d4d3e10fca7",
     "declared": [
-      "search_knowledge_base"
+      "search_knowledge_base",
+      "read_corpus_passage"
     ],
     "external_context_sha256": null,
-    "plan_digest": "6cb81dc1dd68e0bbb3ff1d15f9398cc9288b478a1e04264eab20ffb6a7065db9"
+    "plan_digest": "937ce5714ecaa65fb5ce3db8dea0393a7416ac282e5a1e3ee0cab467165543aa"
   },
   "browser": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "browser",
@@ -51,6 +54,7 @@
     "control_prompt_sha256": "cf4136f567a8f740090b034ac61ef1ed7aa6548c5e1af959085a1d4d3e10fca7",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "browser",
@@ -62,11 +66,12 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "d8b80ae041b142f571ce3e73c430741cda18ce716180332a331291adeed14683"
+    "plan_digest": "f51c47ece0e6419fb05e811bbcabb970e2684404e633d7e084841cc27f603687"
   },
   "browser_registering_with_mail_beside_a_workspace": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "browser",
@@ -91,6 +96,7 @@
     "control_prompt_sha256": "609cd9e2e3d8074ed9d1b2b12a22961e50a530caa59a537480bb64a4eafd9040",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "browser",
@@ -113,7 +119,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "d96a8ea5e97c6ad6fc25fb7f08982652f26bf8a322475673be96c134520febcf"
+    "plan_digest": "eaf6c5c60937a232c7833e8b37fcb5614cbe673df441033221a290619f7ef1a9"
   },
   "child_asking_for_what_it_may_not_hold": {
     "bound": [
@@ -158,11 +164,12 @@
       "ask_parent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "a317180bb62b2f07799912ca34dc25e94564abdd25a52ecd65a91b285c7b5441"
+    "plan_digest": "e832063bc61795229a75dfd52858bc7ec2335294f681dfb1b94aa167a20ad656"
   },
   "child_with_everything": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -188,6 +195,7 @@
     "control_prompt_sha256": "c50a2d611689c677b6690f56e74a1bd0a8cdbaab8fef1abb65e773277ed2ec73",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -211,11 +219,12 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "af9abd4708dc773607a4f993d236b348e93551f249d32d7b8376c18dc6daaefd"
+    "plan_digest": "545a73d8d32df8fafe00e06741768d6ff0c356c96fe66a19c1cd348cf794ff51"
   },
   "child_without_a_workspace": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -230,6 +239,7 @@
     "control_prompt_sha256": "eef308d895826a48bd45e810df23532aada93658f37bdd8e765fab0971ced220",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -242,11 +252,12 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "89ba1af5c043458eece3b8cc4660b6337010cbf0d991f4fb1475bdd75b1583c6"
+    "plan_digest": "28be14decc16f7d5c12d2b2a0bcb0a7ece4a9dcecd4004c2e349a2f7ea75fbf0"
   },
   "connections": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "mcp__notion__search",
@@ -261,6 +272,7 @@
     "control_prompt_sha256": "f5e9aab6a6e5cfef7a00c3beeefe2ea7cddd1949944e583d26ee0b4b0b50f093",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "mcp__notion__search",
@@ -273,11 +285,12 @@
       "read_subagent"
     ],
     "external_context_sha256": "ebc8f61cf3436939fcc01f4022aeb75169ac804c1e371dcfb0b5f123d8101dd8",
-    "plan_digest": "2102d6c0e737e90c9a204b4ec76eae2a5140b81285863003dcb0d9e2c0f5317f"
+    "plan_digest": "492424289c66eb73ca82e845722447a1f1c43e118a094ded298d8c18a4e0bb01"
   },
   "connections_with_resources": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "mcp__notion__search",
@@ -295,6 +308,7 @@
     "control_prompt_sha256": "9d60638c5e255e11be5091373802d8a89a3025f635b2bd700378eb31a362b928",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "mcp__notion__search",
@@ -310,11 +324,12 @@
       "read_subagent"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "bececf77d4a7bfe8c2bb80c5a0667a1d9d0f98fd4a803f02828bc9a90c4595f3"
+    "plan_digest": "6e2713079a83451a367458a456c1b626aafc140df9521f9f922480a0f1d4ff70"
   },
   "environment": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "read",
@@ -338,6 +353,7 @@
     "control_prompt_sha256": "609cd9e2e3d8074ed9d1b2b12a22961e50a530caa59a537480bb64a4eafd9040",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "read",
@@ -359,11 +375,12 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "dcca05ef2ff19ab96afc2a739d9110541c31421cce0871a99f8d75036bc29ddb"
+    "plan_digest": "e71beb9e7960bc79a2ef4123bc821a45ac7e485ecabdcd44129cab3c989330f7"
   },
   "everything": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -401,6 +418,7 @@
       "create_schedule",
       "update_schedule",
       "delete_schedule",
+      "ask_user",
       "load_skill",
       "materialize_skill",
       "publish_skill",
@@ -410,6 +428,7 @@
     "control_prompt_sha256": "eb03177e2c9b67e54ae341d09c761f09db22757900e9a7eeb5fef4678e7d4aa4",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -447,6 +466,7 @@
       "create_schedule",
       "update_schedule",
       "delete_schedule",
+      "ask_user",
       "load_skill",
       "materialize_skill",
       "publish_skill",
@@ -454,11 +474,12 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "ff5fefc5ae00a41c3aa03c791d7a6d93e09c35f2a2a79be6e14731bbfc2a743a"
+    "plan_digest": "7aa4655527c6f552848f8d9e4fc1d4469db4faa1f12d89057bc858f900872021"
   },
   "fire_started": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -500,6 +521,7 @@
     "control_prompt_sha256": "eb03177e2c9b67e54ae341d09c761f09db22757900e9a7eeb5fef4678e7d4aa4",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -539,11 +561,12 @@
       "materialize_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "444be0d4b0edac34b180c779702f1c81d67561788e57bc21fdf9ac98d51b8d14"
+    "plan_digest": "ba26da5dd00228dcab89df213e446cc658bd453d5d9e750ee9fb5dd0cc0306ba"
   },
   "goals": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -559,6 +582,7 @@
     "control_prompt_sha256": "e57cc5c661dfeb5c05bdd0ad7d0f1052a35e1f3852450050ab3fa8c5308f1527",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -572,11 +596,12 @@
       "update_goal"
     ],
     "external_context_sha256": null,
-    "plan_digest": "7a493f89d29b4b3e4b6baf30120b94d840011b4d9856669a0bf80f5e29a41e9c"
+    "plan_digest": "41a37b6804fa5d44a7f4b170307eed5a07dd85b61756d6d239b9995f6e4d5c8b"
   },
   "memory": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -593,6 +618,7 @@
     "control_prompt_sha256": "d71879ad4a8413444e6d5983d0c00192d1e37dd6d9098fbb6461bdb6ce58e7c3",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -607,11 +633,12 @@
       "memory_lookup"
     ],
     "external_context_sha256": null,
-    "plan_digest": "893165954a3ff86c7050f1924878d36dc3c827c24174a334221a96acdde8f373"
+    "plan_digest": "cd959365b7cffa99b9def1bff7ac7f28d7061aa0e59355845c7270b8365399c9"
   },
   "minimum": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -624,6 +651,7 @@
     "control_prompt_sha256": "cf4136f567a8f740090b034ac61ef1ed7aa6548c5e1af959085a1d4d3e10fca7",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -634,11 +662,12 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "184ace74da221641ba73737cc943ad9acb6f56380cba6288ef80456c10230ff0"
+    "plan_digest": "cf19def198f999adaaa5446a0b5bb35dad66cdb525565a12d3609c857fdb0bac"
   },
   "schedules": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -650,11 +679,13 @@
       "list_schedules",
       "create_schedule",
       "update_schedule",
-      "delete_schedule"
+      "delete_schedule",
+      "ask_user"
     ],
     "control_prompt_sha256": "cf4136f567a8f740090b034ac61ef1ed7aa6548c5e1af959085a1d4d3e10fca7",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -666,14 +697,16 @@
       "list_schedules",
       "create_schedule",
       "update_schedule",
-      "delete_schedule"
+      "delete_schedule",
+      "ask_user"
     ],
     "external_context_sha256": null,
-    "plan_digest": "17da135952ebf36e9a9d4ad5e2f8e451ce53504b546668e123a976709864dcb0"
+    "plan_digest": "6d316fbb19c535493c2442192d0e373ae8a169d79bc51c3a010c216681c78e61"
   },
   "skills_to_load": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -688,6 +721,7 @@
     "control_prompt_sha256": "cf4136f567a8f740090b034ac61ef1ed7aa6548c5e1af959085a1d4d3e10fca7",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -700,11 +734,12 @@
       "materialize_skill"
     ],
     "external_context_sha256": null,
-    "plan_digest": "7509e7a5f0025c1d7a5a4909245a62aeaf9cc98ff2bf2bc781f6bd7ccc6113cb"
+    "plan_digest": "a0461a48eb338ab1521eca4f4cc27ddbf4eb536e14ff373f1bd9ca9f4e802b13"
   },
   "skills_to_publish": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -717,6 +752,7 @@
       "create_schedule",
       "update_schedule",
       "delete_schedule",
+      "ask_user",
       "load_skill",
       "materialize_skill",
       "publish_skill",
@@ -726,6 +762,7 @@
     "control_prompt_sha256": "cf4136f567a8f740090b034ac61ef1ed7aa6548c5e1af959085a1d4d3e10fca7",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "read_resource",
       "view",
       "spawn_agent",
@@ -738,6 +775,7 @@
       "create_schedule",
       "update_schedule",
       "delete_schedule",
+      "ask_user",
       "load_skill",
       "materialize_skill",
       "publish_skill",
@@ -745,11 +783,12 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": null,
-    "plan_digest": "2d9ae3a8a3ce011a158599f4547678a1bf96d08c5ea3c9d6ec3515b2ceeee7ac"
+    "plan_digest": "3e33554e8565cecf718e3793e9536e5d4433cb58986f834981b6a1d2487dd0a7"
   },
   "web": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -763,6 +802,7 @@
     "control_prompt_sha256": "e4e4d38092d050512a2eb2eb1e822218816b75228e9b3f466dddcc243d8a482d",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -774,11 +814,12 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "7018bffd634d652a9481d81856d4fb61ccdccb645a5569aced09648bb5443494"
+    "plan_digest": "ecc55e6ce6d17d72a75ae25a22f6c0ef0a8a2a120c206aed6e397034738612e5"
   },
   "web_and_environment": {
     "bound": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -803,6 +844,7 @@
     "control_prompt_sha256": "3e867f91e344b15db10406111e494a6da46456900f6f8c3877f355d89c3bcbed",
     "declared": [
       "search_knowledge_base",
+      "read_corpus_passage",
       "search_web",
       "read_resource",
       "view",
@@ -825,6 +867,6 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "d6ad4a3ca000680c163212e47153f7e06059ffa813ec6098e09f08b781db6e49"
+    "plan_digest": "53495a4052832b80892834ddcd4293ee19c443845300c5d8a6944084065dd78d"
   }
 }

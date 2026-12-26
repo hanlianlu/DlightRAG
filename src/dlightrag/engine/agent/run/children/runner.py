@@ -10,6 +10,7 @@ from functools import partial
 from typing import Any, Literal, cast, overload
 
 from dlightrag.engine.agent.run.children.persistence import (
+    ChildStore,
     ClaimChild,
     ControlAcknowledger,
     ControlReader,
@@ -128,10 +129,12 @@ def bound_child_runner(
     session: RunSession,
     fetched_buffer: FetchedResourceBuffer,
     parent_session_id: SessionId,
-    persist_child_runtime: PersistChild,
-    claim_child: ClaimChild,
-    renew_child: RenewChild,
+    child_store: ChildStore | None = None,
+    persist_child_runtime: PersistChild | None = None,
+    claim_child: ClaimChild | None = None,
+    renew_child: RenewChild | None = None,
     load_child: LoadChild | None = None,
+    load_child_status: LoadChild | None = None,
     restore_child_attachments: Callable[
         [SessionId, ChildContextSnapshot], Awaitable[Mapping[str, bytes]]
     ]
@@ -160,10 +163,12 @@ def bound_child_runner(
             parent_call_id=parent_call_id,
             parent_session_id=parent_session_id,
             context_snapshot=context_snapshot,
+            child_store=child_store,
             persist_child_runtime=persist_child_runtime,
             claim_child=claim_child,
             renew_child=renew_child,
             load_child=load_child,
+            load_child_status=load_child_status,
             restore_child_attachments=restore_child_attachments,
             control_reader=control_reader,
             control_ack=control_ack,
@@ -193,10 +198,12 @@ async def run_child_session(
     parent_call_id: str,
     parent_session_id: SessionId,
     context_snapshot: ChildContextSnapshot,
-    persist_child_runtime: PersistChild,
-    claim_child: ClaimChild,
+    child_store: ChildStore | None = None,
+    persist_child_runtime: PersistChild | None = None,
+    claim_child: ClaimChild | None = None,
     renew_child: RenewChild | None = None,
     load_child: LoadChild | None = None,
+    load_child_status: LoadChild | None = None,
     restore_child_attachments: Callable[
         [SessionId, ChildContextSnapshot], Awaitable[Mapping[str, bytes]]
     ]
@@ -216,6 +223,17 @@ async def run_child_session(
     drove in the Run's Agent Browser closes when its drive ends, however it ends, so a
     Child that is continued starts without one.
     """
+    persist_fn = child_store.persist_child if child_store is not None else persist_child_runtime
+    claim_fn = child_store.claim_child if child_store is not None else claim_child
+    renew_fn = child_store.renew_child if child_store is not None else renew_child
+    load_full_fn = child_store.load_child if child_store is not None else load_child
+    load_status_fn = (
+        child_store.load_child_status
+        if child_store is not None
+        else (load_child_status or load_child)
+    )
+    if persist_fn is None or claim_fn is None:
+        raise ValueError("Child session execution requires ChildStore or persist/claim callbacks")
     if context_snapshot.parent_session_id != parent_session_id:
         raise RunExecutionError(
             "run_execution_failed",
@@ -233,37 +251,52 @@ async def run_child_session(
         child_session_id=child_id.value,
     )
     plan = _child_agent_plan(prepared, request)
-    await persist_child_runtime(
-        owner_id=session.owner_id,
-        run_id=session.run_id,
-        child_session_id=child_id.value,
-        parent_session_id=parent_session_id.value,
-        parent_call_id=parent_call_id,
-        objective=request.objective,
-        context_mode=request.context,
-        model_role=request.model_role,
-        tools=request.tools,
-        depth=context_snapshot.depth + 1,
-        context_snapshot=context_snapshot.canonical_payload(),
-        plan=plan.canonical_payload(),
-        budget={
-            "provider_attempt_limit": plan.provider_attempt_limit,
-            "compaction_attempt_limit": plan.compaction_attempt_limit,
-            "model_profile": asdict(prepared.model_profile),
-        },
-        host_state={
-            "inherits_parent_evidence": bool(context_snapshot.evidence_state),
-            **({"max_turns": request.max_turns} if request.max_turns is not None else {}),
-        },
-    )
-    accepted_operation_key = f"child-session:{child_id.value}"
-    accepted_operation_id: str | None = None
-    if load_child is not None:
-        accepted_dispatch = await load_child(
+    accepted_dispatch: dict[str, Any] | None = None
+    if load_full_fn is not None:
+        accepted_dispatch = await load_full_fn(
             owner_id=session.owner_id,
             run_id=session.run_id,
             child_session_id=child_id.value,
         )
+    already_persisted = (
+        isinstance(accepted_dispatch, Mapping)
+        and isinstance(accepted_dispatch.get("plan"), Mapping)
+        and isinstance(accepted_dispatch.get("context_snapshot"), Mapping)
+        and bool(accepted_dispatch["context_snapshot"].get("parent_entry_id"))
+    )
+    if not already_persisted:
+        await persist_fn(
+            owner_id=session.owner_id,
+            run_id=session.run_id,
+            child_session_id=child_id.value,
+            parent_session_id=parent_session_id.value,
+            parent_call_id=parent_call_id,
+            objective=request.objective,
+            context_mode=request.context,
+            model_role=request.model_role,
+            tools=request.tools,
+            depth=context_snapshot.depth + 1,
+            context_snapshot=context_snapshot.canonical_payload(),
+            plan=plan.canonical_payload(),
+            budget={
+                "provider_attempt_limit": plan.provider_attempt_limit,
+                "compaction_attempt_limit": plan.compaction_attempt_limit,
+                "model_profile": asdict(prepared.model_profile),
+            },
+            host_state={
+                "inherits_parent_evidence": bool(context_snapshot.evidence_state),
+                **({"max_turns": request.max_turns} if request.max_turns is not None else {}),
+            },
+        )
+        if load_full_fn is not None:
+            accepted_dispatch = await load_full_fn(
+                owner_id=session.owner_id,
+                run_id=session.run_id,
+                child_session_id=child_id.value,
+            )
+    accepted_operation_key = f"child-session:{child_id.value}"
+    accepted_operation_id: str | None = None
+    if load_full_fn is not None:
         persisted_plan_payload = (
             accepted_dispatch.get("plan") if accepted_dispatch is not None else None
         )
@@ -284,7 +317,7 @@ async def run_child_session(
         )
         accepted_operation_id = str(accepted_dispatch.get("operation_id") or "") or None
     while True:
-        child_epoch = await claim_child(
+        child_epoch = await claim_fn(
             owner_id=session.owner_id,
             run_id=session.run_id,
             child_session_id=child_id.value,
@@ -294,8 +327,8 @@ async def run_child_session(
         await session.check_cancelled()
         if bool(getattr(session, "lease_lost", False)):
             raise LeaseLostError
-        if load_child is not None:
-            current = await load_child(
+        if load_status_fn is not None:
+            current = await load_status_fn(
                 owner_id=session.owner_id,
                 run_id=session.run_id,
                 child_session_id=child_id.value,
@@ -348,9 +381,9 @@ async def run_child_session(
     )
 
     async def check_child_cancelled() -> None:
-        if load_child is None:
+        if load_status_fn is None:
             return
-        current = await load_child(
+        current = await load_status_fn(
             owner_id=session.owner_id,
             run_id=session.run_id,
             child_session_id=child_id.value,
@@ -398,9 +431,9 @@ async def run_child_session(
         event_sink=run_tool_event_sink(session, child_session_id=child_id.value),
         controls=controls,
         # A Child returns research to its parent; it never attaches the Skill's deliverable.
-        # Running the parent's delivery check here makes every Child wait on a verifier it
+        # Running the parent's completion gate here makes every Child wait on a verifier it
         # cannot satisfy (the observed 3-child failure), so the Child settlement is clean.
-        delivery_check=None,
+        completion_gate=None,
         max_turns=request.max_turns or CHILD_SAFETY_MAX_TURNS,
     )
     accepted = await runtime.accept(
@@ -418,8 +451,8 @@ async def run_child_session(
     accepted_operation_id = accepted.operation_id.value
     try:
         cancellation_requested = False
-        if load_child is not None:
-            current = await load_child(
+        if load_status_fn is not None:
+            current = await load_status_fn(
                 owner_id=session.owner_id,
                 run_id=session.run_id,
                 child_session_id=child_id.value,
@@ -439,7 +472,7 @@ async def run_child_session(
             session_id=child_id,
             operation_id=accepted.operation_id,
             child_fencing_epoch=child_epoch,
-            renew_child=renew_child,
+            renew_child=renew_fn,
         )
     except asyncio.CancelledError:
         if is_detaching is not None and is_detaching():

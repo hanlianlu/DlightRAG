@@ -2,19 +2,29 @@
 """Canonical Agent Session repository/store read and transaction contract."""
 
 import contextlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from dlightrag.engine.agent.session.entries import SessionEntry
 from dlightrag.engine.agent.session.graph import AgentSessionGraph
 from dlightrag.engine.agent.session.ids import LaneId, SessionId
+from dlightrag.engine.agent.session.operation import (
+    OperationCancelled,
+    OperationCompleted,
+    OperationFailed,
+)
 from dlightrag.engine.agent.session.projection import ContextProjection
 from dlightrag.engine.agent.session.registers import (
     ContextProjectionRegister,
     DeleteRegister,
     LaneHead,
     LaneState,
+    OperationMetaRegister,
+    OperationStateRegister,
     RegisterRecord,
+    RegisterRef,
+    RegisterWrite,
     SetRegister,
 )
 from dlightrag.engine.agent.session.transactions import (
@@ -66,6 +76,34 @@ class AgentSessionSnapshot:
     @property
     def cursor(self) -> AgentSessionCursor:
         return AgentSessionCursor(self.commit_sequence, self.last_entry_sequence)
+
+    def with_selected_lane(self, lane_id: LaneId) -> AgentSessionSnapshot:
+        """Select ``lane_id`` without discarding cached graph/tree structures."""
+        if self.selected_lane_id == lane_id:
+            return self
+        updated = AgentSessionSnapshot(
+            session_id=self.session_id,
+            commit_sequence=self.commit_sequence,
+            last_entry_sequence=self.last_entry_sequence,
+            entries=self.entries,
+            registers=self.registers,
+            selected_lane_id=lane_id,
+        )
+        if self._tree is not None:
+            object.__setattr__(updated, "_tree", self._tree)
+        if self._graph is not None:
+            graph = self._graph
+            for record in self.registers:
+                if (
+                    isinstance(record.value, LaneHead)
+                    and record.value.lane_id == lane_id
+                    and record.value.entry_id is not None
+                ):
+                    with contextlib.suppress(KeyError):
+                        graph = graph.select_head(record.value.entry_id)
+                    break
+            object.__setattr__(updated, "_graph", graph)
+        return updated
 
     @property
     def active_projection(self) -> ContextProjection | None:
@@ -134,12 +172,52 @@ class AgentSessionSnapshot:
             LaneSnapshot(lane_id=lane_id, head=head, state=states[lane_id])
             for lane_id, head in sorted(heads.items(), key=lambda item: item[0].value)
         )
+        if self._graph is not None:
+            return AgentSessionTree._from_validated_graph(
+                session_id=self.session_id,
+                commit_sequence=self.commit_sequence,
+                entries=self.entries,
+                lanes=lanes,
+                graph=self._graph,
+            )
         return AgentSessionTree(
             session_id=self.session_id,
             commit_sequence=self.commit_sequence,
             entries=self.entries,
             lanes=lanes,
         )
+
+
+def slim_terminal_operation_meta(
+    registers: dict[RegisterRef, RegisterRecord],
+    writes: Sequence[RegisterWrite],
+) -> None:
+    """Slim ``plan_json`` on ``operation_meta`` once its Operation reaches a terminal state.
+
+    Preserves the register row, its exact sequence, ``idempotency_key``, ``acceptance_digest``,
+    and ``plan_digest`` for idempotent replay and inspection while avoiding retaining 50-100KB
+    tool schemas for historical completed operations.
+    """
+    for write in writes:
+        if (
+            isinstance(write, SetRegister)
+            and isinstance(write.value, OperationStateRegister)
+            and isinstance(
+                write.value.state,
+                (OperationCompleted, OperationCancelled, OperationFailed),
+            )
+        ):
+            meta_ref = RegisterRef("operation_meta", write.value.state.operation_id.value)
+            meta_record = registers.get(meta_ref)
+            if (
+                meta_record is not None
+                and isinstance(meta_record.value, OperationMetaRegister)
+                and meta_record.value.meta.plan_json != "{}"
+            ):
+                registers[meta_ref] = RegisterRecord(
+                    value=OperationMetaRegister(replace(meta_record.value.meta, plan_json="{}")),
+                    sequence=meta_record.sequence,
+                )
 
 
 def project_transaction_commit(
@@ -180,9 +258,10 @@ def project_transaction_commit(
             )
         elif isinstance(write, DeleteRegister):
             registers.pop(write.ref, None)
+    slim_terminal_operation_meta(registers, transaction.register_writes)
     try:
         # Tuple concatenation preserves the identity of every decoded historical Entry.
-        return AgentSessionSnapshot(
+        projected = AgentSessionSnapshot(
             session_id=snapshot.session_id,
             commit_sequence=commit.commit_sequence,
             last_entry_sequence=snapshot.last_entry_sequence + len(stamped_entries),
@@ -198,6 +277,31 @@ def project_transaction_commit(
         )
     except TypeError, ValueError:
         return None
+    # Incrementally advance cached graph/tree views in O(delta) instead of O(N) rebuilds.
+    base_graph = snapshot._tree.graph if snapshot._tree is not None else snapshot._graph
+    if base_graph is not None:
+        try:
+            next_graph = base_graph.append_entries(stamped_entries)
+        except KeyError, ValueError:
+            return None
+        selected_head_record = registers.get(
+            RegisterRef("lane_head", projected.selected_lane_id.value)
+        )
+        selected_graph = next_graph
+        if (
+            selected_head_record is not None
+            and isinstance(selected_head_record.value, LaneHead)
+            and selected_head_record.value.entry_id is not None
+        ):
+            try:
+                selected_graph = next_graph.select_head(selected_head_record.value.entry_id)
+            except KeyError:
+                return None
+        object.__setattr__(projected, "_graph", selected_graph)
+        if snapshot._tree is not None:
+            with contextlib.suppress(ValueError):
+                object.__setattr__(projected, "_tree", projected._lane_tree())
+    return projected
 
 
 def validate_snapshot_refresh(
@@ -270,5 +374,6 @@ __all__ = [
     "AgentSessionSnapshot",
     "UnrepresentablePayloadError",
     "project_transaction_commit",
+    "slim_terminal_operation_meta",
     "validate_snapshot_refresh",
 ]

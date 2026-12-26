@@ -76,6 +76,8 @@ class ConversationHead:
     #: Its newest turn's Run was accepted asked to be independent of the owner's other conversations,
     #: and so is every turn that follows it; a conversation with no turn yet has not chosen.
     independent: bool = False
+    goal_phase: str | None = None
+    goal_objective: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +216,9 @@ class ConversationSummary:
     forked_from_title: str | None = None
     #: Set when a Fire of one of the owner's Schedules wrote this conversation; null otherwise.
     schedule: ConversationSchedule | None = None
+    #: Current Goal phase and objective on this conversation's Session, when a Goal exists.
+    goal_phase: str | None = None
+    goal_objective: str | None = None
 
 
 CONVERSATION_PAGE_DEFAULT_LIMIT = 50

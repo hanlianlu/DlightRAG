@@ -448,10 +448,11 @@ class DlSettingsConnections extends LightElement {
   }
 
   /**
-   * What the published catalogue's definitions cost one request: one quiet line, drawn
+   * What the published catalogue's definitions weigh: one quiet line, drawn
    * only when the projection holds an estimate. The token figure is the runtime's own estimate,
    * so the card and the Run cannot disagree; a disabled Connection's figure is hypothetical, and
-   * the line states what switching it on would add rather than hiding it. Nothing is drawn until
+   * the line states what switching it on would add rather than hiding it. It is not what a request
+   * costs, since a Run may declare a tool only once it is wanted. Nothing is drawn until
    * a catalogue is published, because there is nothing to estimate.
    */
   #declarationCost(connection: Connection): TemplateResult | typeof nothing {
@@ -461,19 +462,19 @@ class DlSettingsConnections extends LightElement {
     const tools = connection.toolCount;
     if (tools === null || tools === undefined) {
       return html`<span class="dl-note" data-declaration-cost>${msg(
-        str`≈ ${tokensLabel} per request`,
+        str`Tool definitions ≈ ${tokensLabel}`,
         {id: 'connections.declarationCostTokens'},
       )}</span>`;
     }
     if (tools === 1) {
       return html`<span class="dl-note" data-declaration-cost>${msg(
-        str`≈ ${tokensLabel} per request · 1 tool`,
+        str`Tool definitions ≈ ${tokensLabel} · 1 tool`,
         {id: 'connections.declarationCostOne'},
       )}</span>`;
     }
     const toolCount = formatCompactCount(tools, getLocale());
     return html`<span class="dl-note" data-declaration-cost>${msg(
-      str`≈ ${tokensLabel} per request · ${toolCount} tools`,
+      str`Tool definitions ≈ ${tokensLabel} · ${toolCount} tools`,
       {id: 'connections.declarationCostMany'},
     )}</span>`;
   }

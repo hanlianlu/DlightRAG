@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -40,7 +41,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from opentelemetry import trace
-from opentelemetry.context import get_current
+from opentelemetry.context import Context, get_current
 from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.logs import SeverityNumber
@@ -60,7 +61,16 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
-from opentelemetry.trace import Span, SpanKind, Status, StatusCode
+from opentelemetry.trace import (
+    Link,
+    NonRecordingSpan,
+    Span,
+    SpanContext,
+    SpanKind,
+    Status,
+    StatusCode,
+    TraceFlags,
+)
 
 from dlightrag_observability.privacy import (
     classify,
@@ -687,10 +697,11 @@ class _LogHandler(logging.Handler):
             severity_number, severity_text = _severity(record.levelno)
             self._provider.get_logger(record.name).emit(
                 timestamp=int(record.created * 1e9),
-                # The active span, whatever opened it: the exporter's provider is
-                # the process's own, so an observation in scope is the parent a
-                # reader expects and an open trace id is what ClickStack joins on.
-                context=get_current(),
+                # Prefer the active local span; outside any observation (for instance, a
+                # web API route logging an error before or without opening a Run root),
+                # fall back to the strictly validated W3C traceparent so ClickStack joins
+                # backend request logs to the browser RUM trace that triggered them.
+                context=_log_context(),
                 severity_number=severity_number,
                 severity_text=severity_text,
                 # A message is text: `getMessage` renders its arguments, and the
@@ -743,6 +754,85 @@ _installed: _Installed | None = None
 _log_export: _LogExport | None = None
 _session: ContextVar[str | None] = ContextVar("dlightrag_session_id", default=None)
 _user: ContextVar[str | None] = ContextVar("dlightrag_user_id", default=None)
+_incoming_trace_context: ContextVar[SpanContext | None] = ContextVar(
+    "dlightrag_incoming_trace_context", default=None
+)
+
+# Strict W3C Trace Context Level 1 (version 00): exactly 55 ASCII chars, lowercase hex.
+_W3C_TRACEPARENT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$"
+)
+_TRACEPARENT_MAX_LEN: Final[int] = 55
+
+
+def parse_traceparent(header: str | None) -> SpanContext | None:
+    """Parse and strictly validate a W3C ``traceparent`` header, or return ``None``.
+
+    Only version ``00`` with lowercase hex non-zero 128-bit trace-id and 64-bit
+    parent-id is accepted; oversized, malformed, or all-zero headers are ignored so
+    untrusted input never injects arbitrary trace identifiers.
+    """
+    if not isinstance(header, str):
+        return None
+    candidate = header.strip()
+    if len(candidate) != _TRACEPARENT_MAX_LEN or not candidate.isascii():
+        return None
+    match = _W3C_TRACEPARENT_RE.fullmatch(candidate)
+    if match is None:
+        return None
+    trace_id = int(match.group(1), 16)
+    span_id = int(match.group(2), 16)
+    trace_flags = int(match.group(3), 16)
+    if trace_id == 0 or span_id == 0:
+        return None
+    context = SpanContext(
+        trace_id=trace_id,
+        span_id=span_id,
+        is_remote=True,
+        trace_flags=TraceFlags(trace_flags),
+    )
+    return context if context.is_valid else None
+
+
+@contextmanager
+def incoming_traceparent(header: str | None) -> Iterator[SpanContext | None]:
+    """Bind a validated remote W3C ``traceparent`` for the duration of an HTTP request.
+
+    Never sets a parent span (so root observations remain roots and no client header
+    can hijack trace hierarchy). Instead, root observations opened in scope carry an
+    OpenTelemetry Span Link to the remote context, and request-scoped logs emitted
+    outside an active local span join on its trace and span id.
+    """
+    parsed = parse_traceparent(header)
+    if parsed is None:
+        yield None
+        return
+    token = _incoming_trace_context.set(parsed)
+    try:
+        yield parsed
+    finally:
+        _incoming_trace_context.reset(token)
+
+
+def _log_context() -> Context:
+    """The trace context a log record joins on: active local span first, else incoming link."""
+    current = get_current()
+    if trace.get_current_span(current).get_span_context().is_valid:
+        return current
+    remote = _incoming_trace_context.get()
+    if remote is not None and remote.is_valid:
+        return trace.set_span_in_context(NonRecordingSpan(remote), current)
+    return current
+
+
+def _root_span_links() -> tuple[Link, ...] | None:
+    """Attach the validated incoming browser context as an OTel Span Link on root observations."""
+    if trace.get_current_span().get_span_context().is_valid:
+        return None
+    remote = _incoming_trace_context.get()
+    if remote is not None and remote.is_valid:
+        return (Link(remote),)
+    return None
 
 
 class OtlpTelemetry:
@@ -837,6 +927,7 @@ class OtlpTelemetry:
             name,
             kind=_SPAN_KINDS.get(kind, _DEFAULT_SPAN_KIND),
             attributes=attributes,
+            links=_root_span_links(),
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
@@ -1145,6 +1236,8 @@ __all__ = [
     "USER_ID",
     "OtlpTelemetry",
     "UsageBuckets",
+    "incoming_traceparent",
+    "parse_traceparent",
     "shutdown_log_export",
     "shutdown_telemetry",
     "start_log_export",

@@ -31,11 +31,31 @@
     justify-content: center;
     min-height: 12rem;
     overflow: auto;
+    position: relative;
 }
 
-.stage:focus-visible {
+.stage:focus-visible,
+.stage:focus-within {
     outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;
+}
+
+.inputProxy {
+    border: 0;
+    height: 1px;
+    inset-block-start: 0;
+    inset-inline-start: 0;
+    margin: 0;
+    min-height: 0;
+    min-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    padding: 0;
+    pointer-events: none;
+    position: absolute;
+    resize: none;
+    white-space: nowrap;
+    width: 1px;
 }
 
 .frame {

@@ -4,10 +4,14 @@
 import asyncio
 import logging
 from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
 from dlightrag.engine.ai.bindings import MODEL_CALL_REFUSALS
-from dlightrag.engine.rag.retrieval.filtering import metadata_filter_scope
+from dlightrag.engine.rag.retrieval.filtering import (
+    metadata_filter_scope,
+    query_embedding_scope,
+)
 from dlightrag.engine.rag.retrieval.fusion import (
     format_bm25_top,
     rrf_fuse,
@@ -107,6 +111,8 @@ class UnifiedRetriever:
         metadata_filter: MetadataFilter | None = None,
         metadata_filter_source: str | None = None,
         bm25_query: str | None = None,
+        hl_keywords: Sequence[str] = (),
+        ll_keywords: Sequence[str] = (),
         top_k: int | None = None,
         chunk_top_k: int | None = None,
         prepared_visual_query: PreparedVisualQuery | None = None,
@@ -129,16 +135,33 @@ class UnifiedRetriever:
 
         chunk_candidate_limit = chunk_top_k or top_k
         lexical_query = bm25_query or query
-        async with metadata_filter_scope(scope) as filter_stats:
-            lightrag_task = asyncio.create_task(
-                self._backend.aretrieve(
-                    query,
-                    mode="mix",
-                    top_k=top_k,
-                    chunk_top_k=chunk_top_k,
-                    **kwargs,
+        backend_kwargs = dict(kwargs)
+        if hl_keywords:
+            backend_kwargs["hl_keywords"] = tuple(hl_keywords)
+        if ll_keywords:
+            backend_kwargs["ll_keywords"] = tuple(ll_keywords)
+        use_separated_legs = callable(getattr(type(self._backend), "aretrieve_legs", None))
+        async with metadata_filter_scope(scope) as filter_stats, query_embedding_scope():
+            if use_separated_legs:
+                lightrag_task: asyncio.Task[Any] = asyncio.create_task(
+                    self._backend.aretrieve_legs(  # type: ignore[attr-defined]
+                        query,
+                        mode="mix",
+                        top_k=top_k,
+                        chunk_top_k=chunk_top_k,
+                        **backend_kwargs,
+                    )
                 )
-            )
+            else:
+                lightrag_task = asyncio.create_task(
+                    self._backend.aretrieve(
+                        query,
+                        mode="mix",
+                        top_k=top_k,
+                        chunk_top_k=chunk_top_k,
+                        **backend_kwargs,
+                    )
+                )
             bm25_task = (
                 asyncio.create_task(
                     self._bm25.search(
@@ -162,8 +185,17 @@ class UnifiedRetriever:
                     visual_task = asyncio.create_task(self._visual.search(query_image_blocks))
 
             lightrag_error: Exception | None = None
+            separated_legs: tuple[list[ContextRow], list[ContextRow]] | None = None
             try:
-                lightrag_result = await lightrag_task
+                raw_backend_output = await lightrag_task
+                if use_separated_legs:
+                    lightrag_result = raw_backend_output.result
+                    separated_legs = (
+                        raw_backend_output.vector_chunks,
+                        raw_backend_output.kg_chunks,
+                    )
+                else:
+                    lightrag_result = raw_backend_output
             except MODEL_CALL_REFUSALS:
                 # No degradation answers a model call that was refused: the Run ends or defers.
                 pending = [task for task in (bm25_task, visual_task) if task is not None]
@@ -230,9 +262,19 @@ class UnifiedRetriever:
         trace["direct_visual_chunk_count"] = len(visual_chunks)
         lightrag_mix_chunks = lightrag_result.contexts.get("chunks", [])
         trace["lightrag_mix_chunk_count"] = len(lightrag_mix_chunks)
-        rankings = [
-            ranking for ranking in (lightrag_mix_chunks, visual_chunks, bm25_chunks) if ranking
-        ]
+        if separated_legs is not None:
+            vector_chunks, kg_chunks = separated_legs
+            trace["lightrag_vector_chunk_count"] = len(vector_chunks)
+            trace["lightrag_kg_chunk_count"] = len(kg_chunks)
+            candidate_legs: tuple[list[ContextRow], ...] = (
+                vector_chunks,
+                kg_chunks,
+                visual_chunks,
+                bm25_chunks,
+            )
+        else:
+            candidate_legs = (lightrag_mix_chunks, visual_chunks, bm25_chunks)
+        rankings = [ranking for ranking in candidate_legs if ranking]
         fused = rrf_fuse(rankings, k=self._rrf_k)
         lightrag_result.contexts["chunks"] = fused
         trace["fused_chunk_count"] = len(fused)
@@ -242,6 +284,8 @@ class UnifiedRetriever:
                 metadata_filter=None,
                 metadata_filter_source=None,
                 bm25_query=bm25_query,
+                hl_keywords=hl_keywords,
+                ll_keywords=ll_keywords,
                 top_k=top_k,
                 chunk_top_k=chunk_top_k,
                 prepared_visual_query=prepared_visual_query,

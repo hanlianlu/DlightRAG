@@ -34,6 +34,7 @@ from dlightrag_memory.ports import SearchCandidate
 from pydantic import BaseModel
 
 from dlightrag.agent_modules.connections.module import ConnectionsModule
+from dlightrag.agent_modules.skills.module import SkillsModule
 from dlightrag.application.answer.capabilities import RequestModelContext
 from dlightrag.application.answer.execution.contracts import AnswerExecutorSettings
 from dlightrag.application.answer.execution.executor import AnswerExecutor
@@ -72,6 +73,7 @@ from dlightrag.engine.agent.session.transactions import (
     TransactionCommit,
     TransactionOutcome,
 )
+from dlightrag.engine.agent.skills import SkillsBundleFactory
 from dlightrag.engine.agent.tools.contracts import ToolDeclaration
 from dlightrag.engine.ai.bindings import Bindings
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY_REVISION, ModelProfile
@@ -184,10 +186,14 @@ class ScriptedRetrieval:
         retrieval: RetrievalOptions = RetrievalOptions(),
         bm25_query: str | None = None,
         filters: MetadataFilter | None = None,
+        hl_keywords: Sequence[str] = (),
+        ll_keywords: Sequence[str] = (),
+        skip_planning: bool = False,
         query_images: Sequence[Mapping[str, Any]] = (),
         image_descriptions: Sequence[str] = (),
         model_profile: ModelProfile | None = None,
     ) -> RetrievalResult:
+        del hl_keywords, ll_keywords, skip_planning
         self.calls.append(
             {
                 "query": query,
@@ -315,7 +321,8 @@ class _Capabilities:
 
 
 class RunStore(InMemoryChildStore):
-    """The Answer run store as the executor reads it: one routing row, Children, no uploads."""
+    """The Answer run store as the executor reads it: one routing row, Children, no uploads, and
+    each Run's Tool events and attachment rows, which outlive the attempt that wrote them."""
 
     def __init__(self) -> None:
         self.fencing_epoch = 1
@@ -324,6 +331,9 @@ class RunStore(InMemoryChildStore):
         self.loaded_skills: tuple[str, ...] = ()
         #: The durable Skill events of the Session's earlier Runs, one tuple per Run, oldest first.
         self.session_skill_runs: tuple[Any, ...] = ()
+        self.events: dict[str, list[SimpleNamespace]] = {}
+        #: ``(run_id, relative_path)`` to its row, written by ``AnswerRepository`` as it settles.
+        self.attachments: dict[tuple[str, str], Any] = {}
 
     async def load_routing(self, *, owner_id: str, run_id: str) -> RoutingRecord:
         return RoutingRecord(
@@ -338,14 +348,16 @@ class RunStore(InMemoryChildStore):
     async def record_fork_point(self, **_kwargs: Any) -> bool:
         return True
 
-    async def list_artifact_attachments(self, **_kwargs: Any) -> tuple[()]:
-        return ()
+    async def list_artifact_attachments(self, *, run_id: str, **_kwargs: Any) -> tuple[Any, ...]:
+        return tuple(row for (run, _), row in self.attachments.items() if run == run_id)
 
     async def list_fetched_resources(self, **_kwargs: Any) -> tuple[()]:
         return ()
 
-    async def read_event_page(self, **_kwargs: Any) -> list[Any]:
-        return []
+    async def read_event_page(
+        self, *, run_id: str, after_sequence: int = 0, **_kwargs: Any
+    ) -> list[Any]:
+        return self.events.get(run_id, [])[after_sequence:]
 
     async def branch_loaded_skills(self, **_kwargs: Any) -> tuple[str, ...]:
         return self.loaded_skills
@@ -358,11 +370,13 @@ class AnswerRepository(RecordingAgentSessionRepository[Any]):
     """The in-memory Session store, reading back the evidence a Run's request was committed with, as
     the PostgreSQL adapter does: the adapter is bound to one Run, and the latest evidence it reads
     is the one that Run itself wrote, never a Run's before it. ``run_id`` is the Run the next
-    reads and writes belong to; ``AnswerWorld.run`` sets it."""
+    reads and writes belong to; ``AnswerWorld.run`` sets it. An attach's row is written into
+    ``attachments`` by the commit that settles it."""
 
-    def __init__(self) -> None:
+    def __init__(self, attachments: dict[tuple[str, str], Any]) -> None:
         super().__init__(fencing_epoch=1)
         self.run_id = ""
+        self._attachments = attachments
         self._evidence: dict[tuple[SessionId, str], list[Any]] = {}
 
     async def transact(
@@ -380,6 +394,8 @@ class AnswerRepository(RecordingAgentSessionRepository[Any]):
                 self._evidence.setdefault((session_id, self.run_id), []).extend(
                     settlement.value.evidence
                 )
+                if row := settlement.value.artifact_attachment:
+                    self._attachments[self.run_id, row.relative_path] = row
         return outcome
 
     async def load_latest_evidence(self, session_id: Any) -> Any:
@@ -661,6 +677,10 @@ class AnswerWorld:
             # the attempt; grouped by call, since two agents' calls interleave as they please.
             shown = {k: v for k, v in payload.items() if k not in {"duration_ms", "attempt_id"}}
             tool_events.setdefault(str(payload.get("call_id")), []).append({kind: shown})
+            kept = self.store.events.setdefault(run_id, [])
+            kept.append(
+                SimpleNamespace(sequence=len(kept) + 1, event_type=kind, payload=dict(payload))
+            )
 
         async def nothing(*_args: Any, **_kwargs: Any) -> None:
             return None
@@ -775,12 +795,14 @@ def answer_world(
     web_search: Mapping[str, Callable[[str], KeyedWebSourceAdapter]] | None = None,
     recalled: Sequence[MemoryRecord] | None = None,
     connections: bool = False,
+    skills: SkillsBundleFactory | None = None,
 ) -> AnswerWorld:
     """A frozen executor over a provider that answers from ``script``.
 
     ``web_search`` names the Web Search chain of the Model Bindings the Run is accepted on, in order,
     each position by its adapter and the source its key opens. ``recalled`` turns the owner's memory
-    on, holding those records; ``connections`` enables one Connection for the owner.
+    on, holding those records; ``connections`` enables one Connection for the owner; ``skills``
+    serves the Skills a Run may load.
     """
     freeze_answer_inputs(monkeypatch)
     scripted = script if isinstance(script, Script) else Script(script)
@@ -831,6 +853,8 @@ def answer_world(
         if connections
         else _MODULES
     )
+    if skills is not None:
+        modules = replacing(modules, SkillsModule(skills))
     executor = AnswerExecutor(
         store=cast(Any, store),
         blob_store=cast(Any, SimpleNamespace(stream=stream)),
@@ -859,6 +883,7 @@ def answer_world(
         workspace_root=str(tmp_path / "workspaces"),
         working_dir=str(tmp_path / "corpus"),
         modules=modules,
+        skills_bundle_factory=skills,
         memory_store=cast(Any, RecallStore(recalled)) if recalled is not None else None,
         now=lambda: FROZEN_NOW,
     )
@@ -867,7 +892,7 @@ def answer_world(
         provider=provider,
         script=scripted,
         retrieval=retrieval,
-        repository=AnswerRepository(),
+        repository=AnswerRepository(store.attachments),
         store=store,
         profile=profile,
         bindings=bindings,

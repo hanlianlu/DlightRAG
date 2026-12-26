@@ -16,6 +16,7 @@ from dlightrag.engine.agent.run.children.subagents import (
     subagent_tools,
 )
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     Accepted,
     Admission,
     Bound,
@@ -56,7 +57,7 @@ class ChildSessionsModule:
                 forbidden=shape.child_sentence, model_guidance=pin.model_guidance
             )
         )
-        return Declared(tuple(DeclaredTool(tool) for tool in declarations))
+        return Declared(tuple(DeclaredTool(tool, EVERY_REQUEST) for tool in declarations))
 
     def bind(self, pin: ChildSessionsPin, shape: Shape, run: RunServices) -> Bound:
         host = run.subagent_host

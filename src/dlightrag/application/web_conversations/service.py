@@ -2798,6 +2798,10 @@ def _conversation_summary(row: Mapping[str, Any]) -> ConversationSummary:
             str(row["forked_from_title"]) if row.get("forked_from_title") is not None else None
         ),
         schedule=_conversation_schedule(row.get("schedule")),
+        goal_phase=(str(row["goal_phase"]) if row.get("goal_phase") is not None else None),
+        goal_objective=(
+            str(row["goal_objective"]) if row.get("goal_objective") is not None else None
+        ),
     )
 
 

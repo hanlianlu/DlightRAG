@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, Literal, NoReturn, Protocol
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from dlightrag.engine.agent.session.effects import (
     ReplayPolicy,
@@ -58,6 +58,7 @@ from dlightrag.engine.agent.session.interpreter import (
     NoAction,
     RecoverToolEffect,
     RunCompaction,
+    SuspendForHuman,
     next_action,
 )
 from dlightrag.engine.agent.session.loop_guard import Refusal, judge_turn
@@ -66,6 +67,7 @@ from dlightrag.engine.agent.session.operation import (
     Cancelling,
     CompactionPending,
     CompletionReady,
+    HumanWaitKind,
     OperationCancelled,
     OperationCompleted,
     OperationFailed,
@@ -79,7 +81,9 @@ from dlightrag.engine.agent.session.operation import (
     ToolBatchReady,
     ToolCallDisposition,
     ToolEffectPending,
+    WaitingForHuman,
     WrapUp,
+    human_wait_timeout_text,
 )
 from dlightrag.engine.agent.session.plan import AgentRunPlan
 from dlightrag.engine.agent.session.projection import ContextProjection
@@ -117,15 +121,13 @@ from dlightrag.engine.agent.session.transactions import (
     TransactionCommit,
     TransactionLeaseLost,
 )
-from dlightrag.engine.agent.skill_delivery import DeliveryFindings
 from dlightrag.engine.agent.tools.contracts import (
     OBSERVED_TRUNCATED_DETAIL,
     AgentTool,
-    RepeatGuard,
     SourceOrder,
     already_in_source_order,
 )
-from dlightrag.engine.ai.messages import AssistantTurn
+from dlightrag.engine.ai.messages import LOAD_TOOLS, AssistantTurn, ToolCall
 from dlightrag.engine.ai.replay import drop_replay_payload, strip_thinking_blocks
 from dlightrag.engine.ai.telemetry import safe_log_text
 from dlightrag.engine.dependencies import ProviderUnavailableError, TransientDependencyError
@@ -238,6 +240,16 @@ class ToolEffectResult[HostDeltaT]:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolWaitRequested:
+    """Returned by ``execute_tool`` when the call transitions durably into ``WaitingForHuman``."""
+
+    wait_id: str
+    wait_kind: HumanWaitKind
+    prompt_payload: Mapping[str, Any]
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeContext:
     session_id: SessionId
     lane_id: LaneId
@@ -258,6 +270,8 @@ type AgentSessionEventKind = Literal[
     "tool_replay_started",
     "tool_result_committed",
     "tool_batch_completed",
+    "human_wait_started",
+    "human_wait_resolved",
     "steer_accepted",
     "steer_consumed",
     "follow_up_queued",
@@ -291,7 +305,30 @@ class AgentSessionEvent:
 
 
 EventSink = Callable[[AgentSessionEvent], Awaitable[None]]
-DeliveryCheck = Callable[[RuntimeContext], Awaitable[DeliveryFindings]]
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionGateDecision:
+    """Host decision returned before the Runtime completes an Operation.
+
+    ``warning_findings`` asks the Runtime to append a durable ``DeliveryWarningEntry`` and give
+    the model a revision turn (bounded by the operation's durable warning count).
+    ``rewritten_content`` replaces the assistant message content when non-None, dropping any
+    provider replay payload so stateless replay stays consistent.
+    """
+
+    warning_findings: tuple[str, ...] = ()
+    rewritten_content: str | None = None
+
+
+class CompletionGate(Protocol):
+    """Domain-neutral hook evaluated before an Operation transitions to CompletionReady."""
+
+    async def evaluate(
+        self,
+        context: RuntimeContext,
+        entry: AssistantMessageEntry,
+    ) -> CompletionGateDecision: ...
 
 
 class AgentRuntimeEffects[HostDeltaT](Protocol):
@@ -317,7 +354,7 @@ class AgentRuntimeEffects[HostDeltaT](Protocol):
         attempt_id: AttemptId,
         emit_ephemeral: EventSink,
         in_source_order: SourceOrder,
-    ) -> ToolEffectResult[HostDeltaT]:
+    ) -> ToolEffectResult[HostDeltaT] | ToolWaitRequested:
         """Execute one call, awaiting ``in_source_order`` before touching shared Run state.
 
         Read-only calls of one batch may execute at once, and ``in_source_order``
@@ -382,6 +419,10 @@ class OperationView:
             (OperationCompleted, OperationCancelled, OperationFailed),
         )
 
+    @property
+    def suspended(self) -> bool:
+        return isinstance(self.state, WaitingForHuman)
+
 
 @dataclass(frozen=True, slots=True)
 class AgentSessionSnapshotSeed[HostDeltaT]:
@@ -414,10 +455,11 @@ class AgentSessionRuntime[HostDeltaT]:
         provider_attempt_limit: int = 2,
         event_sink: EventSink | None = None,
         controls: RuntimeControlPort | None = None,
-        delivery_check: DeliveryCheck | None = None,
+        completion_gate: CompletionGate | None = None,
         initial_snapshot: AgentSessionSnapshotSeed[HostDeltaT] | None = None,
         max_turns: int | None = None,
         provider_retry_backoff_seconds: float = 0.5,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if fencing_epoch < 1:
             raise ValueError("Agent Session Runtime fencing epoch must be positive")
@@ -441,7 +483,8 @@ class AgentSessionRuntime[HostDeltaT]:
         self._provider_attempt_limit = provider_attempt_limit
         self._event_sink = event_sink
         self._controls = controls
-        self._delivery_check = delivery_check
+        self._completion_gate = completion_gate
+        self._clock = clock or _now
         if initial_snapshot is not None and initial_snapshot.repository is not repository:
             raise ValueError("Agent Session seed belongs to another repository")
         self._snapshots: dict[SessionId, AgentSessionSnapshot] = (
@@ -506,6 +549,7 @@ class AgentSessionRuntime[HostDeltaT]:
             plan_json=plan.canonical_json(),
             plan_digest=plan.digest,
         )
+        object.__setattr__(meta, "_plan_cache", plan)
         state = ReadyForProvider(operation_id)
         message = UserMessageEntry(
             entry_id=EntryId.new(),
@@ -606,13 +650,13 @@ class AgentSessionRuntime[HostDeltaT]:
             ),
         )
 
-    async def restore(
+    def _view_from_snapshot(
         self,
         *,
         session_id: SessionId,
         operation_id: OperationId,
+        snapshot: AgentSessionSnapshot,
     ) -> OperationView:
-        snapshot = await self._refresh_snapshot(session_id)
         meta_record = _require_register(snapshot, RegisterRef("operation_meta", operation_id.value))
         state_record = _require_register(
             snapshot, RegisterRef("operation_state", operation_id.value)
@@ -623,7 +667,7 @@ class AgentSessionRuntime[HostDeltaT]:
             raise TypeError("Operation State register has the wrong value type")
         meta = meta_record.value.meta
         state = state_record.value.state
-        snapshot = replace(snapshot, selected_lane_id=meta.lane_id)
+        snapshot = snapshot.with_selected_lane(meta.lane_id)
         if state.operation_id != operation_id or meta.operation_id != operation_id:
             raise ValueError("Operation register identity is corrupt")
         return OperationView(
@@ -637,6 +681,35 @@ class AgentSessionRuntime[HostDeltaT]:
             )
         )
 
+    async def _cached_or_restore(
+        self,
+        *,
+        session_id: SessionId,
+        operation_id: OperationId,
+    ) -> OperationView:
+        """Build an OperationView from our locally projected snapshot, falling back to refresh."""
+        snapshot = self._snapshots.get(session_id)
+        if snapshot is None:
+            snapshot = await self._refresh_snapshot(session_id)
+        return self._view_from_snapshot(
+            session_id=session_id,
+            operation_id=operation_id,
+            snapshot=snapshot,
+        )
+
+    async def restore(
+        self,
+        *,
+        session_id: SessionId,
+        operation_id: OperationId,
+    ) -> OperationView:
+        snapshot = await self._refresh_snapshot(session_id)
+        return self._view_from_snapshot(
+            session_id=session_id,
+            operation_id=operation_id,
+            snapshot=snapshot,
+        )
+
     async def drive(
         self,
         *,
@@ -644,8 +717,15 @@ class AgentSessionRuntime[HostDeltaT]:
         operation_id: OperationId,
     ) -> OperationView:
         """Drive the pure interpreter until terminal or external cancellation."""
+        first = True
         while True:
-            view = await self.restore(session_id=session_id, operation_id=operation_id)
+            if first:
+                view = await self.restore(session_id=session_id, operation_id=operation_id)
+                first = False
+            else:
+                view = await self._cached_or_restore(
+                    session_id=session_id, operation_id=operation_id
+                )
             if (
                 _register(view.context.snapshot, RegisterRef("session_fault", "session"))
                 is not None
@@ -658,6 +738,11 @@ class AgentSessionRuntime[HostDeltaT]:
                     continue
                 action = next_action(view.state)
                 if isinstance(action, NoAction):
+                    return view
+                if isinstance(action, SuspendForHuman):
+                    if action.expires_at <= self._clock():
+                        await self._expire_human_wait(view)
+                        continue
                     return view
                 await self._execute_action(view, action)
             except (
@@ -766,7 +851,7 @@ class AgentSessionRuntime[HostDeltaT]:
                     content=command.content,
                 )
             acknowledged.append(command.command_id)
-            view = await self.restore(
+            view = await self._cached_or_restore(
                 session_id=view.context.session_id,
                 operation_id=view.context.operation_id,
             )
@@ -794,7 +879,7 @@ class AgentSessionRuntime[HostDeltaT]:
         steers = getattr(state, "steers", ())
         if any(item.control_id == control_id for item in steers):
             return
-        plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
+        plan = view.context.meta.plan
         if len(steers) >= plan.max_pending_steers:
             raise OperationConflictError("operation Steer inbox is full")
         updated = replace(state, steers=(*steers, AcceptedSteer.from_content(control_id, content)))
@@ -834,7 +919,7 @@ class AgentSessionRuntime[HostDeltaT]:
         )
         if not isinstance(meta_record.value, OperationMetaRegister):
             raise TypeError("Operation Meta register has the wrong value type")
-        plan = AgentRunPlan.from_payload(_json_object(meta_record.value.meta.plan_json))
+        plan = meta_record.value.meta.plan
         if len(current) >= plan.max_pending_follow_ups:
             raise OperationConflictError("Lane follow-up FIFO is full")
         value = PendingInput(
@@ -889,6 +974,9 @@ class AgentSessionRuntime[HostDeltaT]:
             uncertain = state.source_index
             uncertain_attempt = state.attempt_id
             concurrent = state.concurrent_attempt_ids
+        elif isinstance(state, WaitingForHuman):
+            batch = state.batch
+            next_index = state.source_index
         cancelling = Cancelling(
             operation_id,
             turn_count=_turn_count(state),
@@ -924,7 +1012,7 @@ class AgentSessionRuntime[HostDeltaT]:
         )
         wrap_up = getattr(view.state, "wrap_up", None)
         if isinstance(assembled, CompactionRequired):
-            plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
+            plan = view.context.meta.plan
             state = CompactionPending(
                 view.context.operation_id,
                 turn_count=_turn_count(view.state),
@@ -942,14 +1030,21 @@ class AgentSessionRuntime[HostDeltaT]:
             or request.plan_digest != view.context.meta.plan_digest
         ):
             raise ValueError("Context Assembler returned a mismatched Request Snapshot")
-        state = ProviderRequestPending(
+        attempt_id = AttemptId.new()
+        started = ProviderRequestPending(
             view.context.operation_id,
             turn_number=turn_number,
-            provider_attempts=0,
+            provider_attempts=1,
+            attempt_ids=(attempt_id,),
             steers=getattr(view.state, "steers", ()),
             wrap_up=wrap_up,
         )
-        await self._write_state_and_request(view, state, request)
+        await self._write_state_and_request(view, started, request, attempt_id=attempt_id)
+        refreshed = await self._cached_or_restore(
+            session_id=view.context.session_id,
+            operation_id=view.context.operation_id,
+        )
+        await self._invoke_provider(refreshed, request, started, attempt_id)
 
     async def _call_provider(self, view: OperationView) -> None:
         state = view.state
@@ -968,14 +1063,23 @@ class AgentSessionRuntime[HostDeltaT]:
             attempt_ids=(*state.attempt_ids, attempt_id),
         )
         await self._replace_state(view, started, event="provider_attempt_started")
-        refreshed = await self.restore(
+        refreshed = await self._cached_or_restore(
             session_id=view.context.session_id,
             operation_id=view.context.operation_id,
         )
+        await self._invoke_provider(refreshed, request_record.value, started, attempt_id)
+
+    async def _invoke_provider(
+        self,
+        refreshed: OperationView,
+        request: RequestSnapshot,
+        started: ProviderRequestPending,
+        attempt_id: AttemptId,
+    ) -> None:
         try:
             assistant = await self._effects.call_provider(
                 refreshed.context,
-                request_record.value,
+                request,
                 attempt_id,
                 self._ephemeral_sink(refreshed),
             )
@@ -986,10 +1090,10 @@ class AgentSessionRuntime[HostDeltaT]:
             # provider that did not answer, and unreadable keys are an outage to defer on.
             raise
         except ProviderContextOverflow:
-            plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
+            plan = refreshed.context.meta.plan
             compacting = CompactionPending(
-                view.context.operation_id,
-                turn_count=state.turn_number - 1,
+                refreshed.context.operation_id,
+                turn_count=started.turn_number - 1,
                 attempt=1,
                 max_attempts=plan.compaction_attempt_limit,
                 steers=started.steers,
@@ -1012,9 +1116,9 @@ class AgentSessionRuntime[HostDeltaT]:
                 await self._emit_observe_only(
                     AgentSessionEvent(
                         kind="provider_attempt_unknown",
-                        session_id=view.context.session_id,
-                        lane_id=view.context.lane_id,
-                        operation_id=view.context.operation_id,
+                        session_id=refreshed.context.session_id,
+                        lane_id=refreshed.context.lane_id,
+                        operation_id=refreshed.context.operation_id,
                         commit_sequence=None,
                         data={"attempt_id": attempt_id.value, "retry_delay_seconds": delay},
                         ephemeral=True,
@@ -1094,11 +1198,9 @@ class AgentSessionRuntime[HostDeltaT]:
             else None,
             parent_entry_id=_lane_head(view.context.snapshot, view.context.lane_id).entry_id,
         )
-        plan = AgentRunPlan.from_payload(_json_object(view.context.meta.plan_json))
-        read_only_tools = frozenset(tool.name for tool in plan.tools if tool.read_only)
-        repeat_guards: dict[str, RepeatGuard] = {
-            tool.name: tool.repeat_guard for tool in plan.tools
-        }
+        plan = view.context.meta.plan
+        read_only_tools = plan.read_only_tools
+        repeat_guards = plan.repeat_guards
         entering_wrap_up: WrapUp | None = None
         if state.wrap_up is not None:
             if assistant.tool_calls:
@@ -1152,7 +1254,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 arguments = ()
             else:
                 batch, arguments = self._tool_batch_for_meta(
-                    view.context.meta, entry, assistant, verdict.refusals
+                    view.context.meta, entry, assistant, request, verdict.refusals
                 )
         warning: DeliveryWarningEntry | None = None
         if batch.items:
@@ -1189,18 +1291,18 @@ class AgentSessionRuntime[HostDeltaT]:
             )
             return
         else:
-            next_state, warning, labels = await self._delivery_state(view, entry, state)
-            text = _label_unsealed(entry.content, labels)
-            if text != entry.content:
+            next_state, warning, rewritten = await self._evaluate_completion_gate(
+                view, entry, state
+            )
+            if rewritten is not None and rewritten != entry.content:
                 # The provider replays the answer only while its own native output text is
                 # the canonical content (the Responses transport checks exactly that). The
-                # delivery label rewrites the answer, so the replay state becomes a record of
-                # text this entry no longer holds, and a stateless request carrying it is
-                # rejected before it is sent. Dropping it here falls back to the canonical
-                # message every provider without replay carries.
+                # rewritten answer no longer matches the provider output text, so the replay
+                # state would fail stateless verification if kept. Dropping it falls back to
+                # the canonical message every provider without replay carries.
                 entry = replace(
                     entry,
-                    content=text,
+                    content=rewritten,
                     provider_state=drop_replay_payload(entry.provider_state),
                 )
         snapshot = view.context.snapshot
@@ -1241,18 +1343,18 @@ class AgentSessionRuntime[HostDeltaT]:
             },
         )
 
-    async def _delivery_state(
+    async def _evaluate_completion_gate(
         self,
         view: OperationView,
         entry: AssistantMessageEntry,
         state: ProviderRequestPending,
-    ) -> tuple[RunOperationState, DeliveryWarningEntry | None, tuple[str, ...]]:
-        """The state after a proposed final response, and the labels the answer must open with.
+    ) -> tuple[RunOperationState, DeliveryWarningEntry | None, str | None]:
+        """Evaluate the optional CompletionGate before completing an Operation.
 
         Complete, or warn and let the model revise. The retry count is read from the operation's
-        durable DeliveryWarningEntry rows, never a local counter. The check is advice, not a gate:
-        a failure in it never blocks completion. The labels come from the check on every proposal,
-        warned about or not: they state what the delivery record holds.
+        durable DeliveryWarningEntry rows, never a local counter. The gate is advisory: a failure
+        in it never blocks completion. Any rewritten content returned by the gate applies on every
+        proposal, warned about or not.
         """
         completion = CompletionReady(
             view.context.operation_id,
@@ -1261,34 +1363,34 @@ class AgentSessionRuntime[HostDeltaT]:
             steers=state.steers,
             wrap_up=state.wrap_up,
         )
-        check = self._delivery_check
-        if check is None:
-            return completion, None, ()
+        gate = self._completion_gate
+        if gate is None:
+            return completion, None, None
         operation_id = view.context.operation_id.value
         try:
-            findings = await check(view.context)
+            decision = await gate.evaluate(view.context, entry)
         except Exception:
-            logger.warning("Delivery check failed for operation %s", operation_id, exc_info=True)
-            return completion, None, ()
+            logger.warning("Completion gate failed for operation %s", operation_id, exc_info=True)
+            return completion, None, None
         attempts = sum(
             1
             for item in view.context.snapshot.graph.ancestry()
             if isinstance(item, DeliveryWarningEntry) and item.operation_id == operation_id
         )
         if (
-            not findings.lines
+            not decision.warning_findings
             or attempts >= 2
             or _latest_input_is_child_notification(view)
             or state.wrap_up is not None
         ):
-            return completion, None, findings.unsealed_labels
+            return completion, None, decision.rewritten_content
         warning = DeliveryWarningEntry(
             entry_id=EntryId.new(),
             session_id=view.context.session_id,
             timestamp=_now(),
             operation_id=operation_id,
             attempt=attempts + 1,
-            findings=findings.lines,
+            findings=decision.warning_findings,
             parent_entry_id=entry.entry_id,
         )
         return (
@@ -1298,7 +1400,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 steers=state.steers,
             ),
             warning,
-            findings.unsealed_labels,
+            decision.rewritten_content,
         )
 
     def _tool_batch_for_meta(
@@ -1306,12 +1408,13 @@ class AgentSessionRuntime[HostDeltaT]:
         meta: OperationMeta,
         assistant_entry: AssistantMessageEntry,
         assistant: AssistantTurn,
+        request: RequestSnapshot,
         refusals: Mapping[str, Refusal] | None = None,
     ) -> tuple[ToolBatchPlan, tuple[ToolArguments, ...]]:
-        import json
-
-        plan = AgentRunPlan.from_payload(json.loads(meta.plan_json))
-        pinned = {tool.name: tool for tool in plan.tools}
+        plan = meta.plan
+        pinned = plan.tools_by_name
+        # Only a Run that loads tools answers requests that held less than its Plan.
+        defined = request.defined_tools if LOAD_TOOLS in pinned else None
         items: list[ToolBatchItem] = []
         arguments: list[ToolArguments] = []
         for index, call in enumerate(assistant.tool_calls):
@@ -1334,7 +1437,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 )
             elif pinned_tool is None:
                 disposition = "unknown_tool" if resolved is None else "plan_denied"
-                synthetic = f'Tool "{call.name}" is not allowed by the accepted Plan.'
+                synthetic = unpinned_call_message(call.name)
             elif resolved is None:
                 disposition = "contract_changed"
                 synthetic = f'Tool "{call.name}" contract is unavailable.'
@@ -1346,15 +1449,11 @@ class AgentSessionRuntime[HostDeltaT]:
             ):
                 disposition = "contract_changed"
                 synthetic = _CONTRACT_CHANGED.format(name=call.name)
-            elif call.argument_error:
-                disposition = "invalid_arguments"
-                synthetic = f'Arguments for Tool "{call.name}" are invalid: {call.argument_error}'
             else:
-                try:
-                    validated = resolved.input_model.model_validate(call.arguments)
-                except ValidationError as exc:
+                validated = admitted_arguments(call, resolved.input_model, defined=defined)
+                if isinstance(validated, str):
                     disposition = "invalid_arguments"
-                    synthetic = f'Arguments for Tool "{call.name}" are invalid: {exc}'
+                    synthetic = validated
                 else:
                     canonical_input = canonical_json(validated.model_dump(mode="json"))
                     intent_id = IntentId.new()
@@ -1411,6 +1510,21 @@ class AgentSessionRuntime[HostDeltaT]:
         state = view.state
         if not isinstance(state, ToolBatchReady) or item.intent_id is None:
             raise TypeError("Tool start requires an executable ToolBatchReady item")
+        group = (item, *concurrent)
+        if all(call.read_only and call.replay_policy == "replayable" for call in group):
+            # Purely read-only replayable calls recover identically from ToolBatchReady, so we
+            # skip the pre-call ToolEffectPending write barrier while keeping strict commit-before-
+            # call semantics for every mutating or ``replay_policy="never"`` call.
+            if concurrent:
+                attempts = tuple(AttemptId.new() for _ in group)
+                await self._execute_concurrent_tools(
+                    view, items=group, attempts=attempts, from_pending=False
+                )
+            else:
+                await self._execute_pending_tool(
+                    view, item, recovery=False, attempt_id=AttemptId.new()
+                )
+            return
         pending = ToolEffectPending(
             view.context.operation_id,
             turn_number=state.turn_number,
@@ -1421,14 +1535,21 @@ class AgentSessionRuntime[HostDeltaT]:
             concurrent_attempt_ids=tuple(AttemptId.new() for _ in concurrent),
         )
         await self._replace_state(view, pending, event="tool_intent_committed")
-        refreshed = await self.restore(
+        refreshed = await self._cached_or_restore(
             session_id=view.context.session_id,
             operation_id=view.context.operation_id,
         )
         if concurrent:
-            await self._execute_concurrent_tools(refreshed)
+            await self._execute_concurrent_tools(
+                refreshed,
+                items=group,
+                attempts=(pending.attempt_id, *pending.concurrent_attempt_ids),
+                from_pending=True,
+            )
         else:
-            await self._execute_pending_tool(refreshed, item, recovery=False)
+            await self._execute_pending_tool(
+                refreshed, item, recovery=False, attempt_id=pending.attempt_id
+            )
 
     async def _replay_tool(self, view: OperationView, item: ToolBatchItem) -> None:
         state = view.state
@@ -1436,11 +1557,142 @@ class AgentSessionRuntime[HostDeltaT]:
             raise TypeError("Tool recovery requires ToolEffectPending")
         rotated = replace(state, attempt_id=AttemptId.new())
         await self._replace_state(view, rotated, event="tool_replay_started")
-        refreshed = await self.restore(
+        refreshed = await self._cached_or_restore(
             session_id=view.context.session_id,
             operation_id=view.context.operation_id,
         )
-        await self._execute_pending_tool(refreshed, item, recovery=True)
+        await self._execute_pending_tool(
+            refreshed, item, recovery=True, attempt_id=rotated.attempt_id
+        )
+
+    async def resolve_human_wait(
+        self,
+        *,
+        session_id: SessionId,
+        operation_id: OperationId,
+        wait_id: str,
+        result: ToolResultEntry,
+        action: str = "reply",
+    ) -> Literal["resumed", "conflict"]:
+        """Atomically settle an active ``WaitingForHuman`` position and advance the Operation."""
+        view = await self.restore(session_id=session_id, operation_id=operation_id)
+        state = view.state
+        if not isinstance(state, WaitingForHuman) or state.wait_id != wait_id:
+            return "conflict"
+        item = state.batch.items[state.source_index]
+        await self._append_tool_result(
+            view,
+            item,
+            result,
+            attempt_id=state.attempt_id,
+            host_delta=None,
+        )
+        await self._emit_observe_only(
+            AgentSessionEvent(
+                kind="human_wait_resolved",
+                session_id=session_id,
+                lane_id=view.context.lane_id,
+                operation_id=operation_id,
+                commit_sequence=None,
+                data={
+                    "wait_id": wait_id,
+                    "wait_kind": state.wait_kind,
+                    "action": action,
+                    "reason": "responded",
+                    "call_id": item.call_id,
+                    "tool_name": item.tool_name,
+                },
+            )
+        )
+        return "resumed"
+
+    async def _suspend_for_human(
+        self,
+        view: OperationView,
+        item: ToolBatchItem,
+        wait: ToolWaitRequested,
+        *,
+        attempt_id: AttemptId,
+    ) -> None:
+        state = view.state
+        if not isinstance(state, (ToolEffectPending, ToolBatchReady)):
+            raise TypeError("human wait suspension requires ToolEffectPending or ToolBatchReady")
+        waiting = WaitingForHuman(
+            operation_id=view.context.operation_id,
+            turn_number=state.turn_number,
+            batch=state.batch,
+            source_index=item.source_index,
+            wait_id=wait.wait_id,
+            wait_kind=wait.wait_kind,
+            prompt_payload=dict(wait.prompt_payload),
+            expires_at=wait.expires_at,
+            attempt_id=attempt_id,
+            steers=state.steers,
+        )
+        record = _state_record(view.context.snapshot, view.context.operation_id)
+        commit = await self._transact(
+            view.context.session_id,
+            SessionTransaction.from_parts(
+                register_writes=[SetRegister(OperationStateRegister(waiting))],
+                expectations=[RegisterExpectation(record.ref, record.sequence)],
+            ),
+        )
+        await self._emit_commit(
+            "human_wait_started",
+            session_id=view.context.session_id,
+            lane_id=view.context.lane_id,
+            operation_id=view.context.operation_id,
+            commit=commit,
+            data={
+                "wait_id": waiting.wait_id,
+                "wait_kind": waiting.wait_kind,
+                "prompt": dict(waiting.prompt_payload),
+                "expires_at": waiting.expires_at.astimezone(UTC).isoformat(),
+                "call_id": item.call_id,
+                "tool_name": item.tool_name,
+                "source_index": item.source_index,
+            },
+        )
+
+    async def _expire_human_wait(self, view: OperationView) -> None:
+        state = view.state
+        if not isinstance(state, WaitingForHuman):
+            raise TypeError("human wait expiration requires WaitingForHuman")
+        item = state.batch.items[state.source_index]
+        result = ToolResultEntry.text(
+            tool_name=item.tool_name,
+            call_id=item.call_id,
+            outcome="failed",
+            text=human_wait_timeout_text(state),
+            facts={
+                "wait_id": state.wait_id,
+                "wait_kind": state.wait_kind,
+                "expired": True,
+            },
+        )
+        await self._append_tool_result(
+            view,
+            item,
+            result,
+            attempt_id=state.attempt_id,
+            host_delta=None,
+        )
+        await self._emit_observe_only(
+            AgentSessionEvent(
+                kind="human_wait_resolved",
+                session_id=view.context.session_id,
+                lane_id=view.context.lane_id,
+                operation_id=view.context.operation_id,
+                commit_sequence=None,
+                data={
+                    "wait_id": state.wait_id,
+                    "wait_kind": state.wait_kind,
+                    "reason": "expired",
+                    "call_id": item.call_id,
+                    "tool_name": item.tool_name,
+                },
+            )
+        )
 
     async def _execute_pending_tool(
         self,
@@ -1448,31 +1700,42 @@ class AgentSessionRuntime[HostDeltaT]:
         item: ToolBatchItem,
         *,
         recovery: bool,
+        attempt_id: AttemptId,
     ) -> None:
         state = view.state
-        if not isinstance(state, ToolEffectPending) or item.intent_id is None:
-            raise TypeError("Tool execution requires ToolEffectPending")
+        if not isinstance(state, (ToolEffectPending, ToolBatchReady)) or item.intent_id is None:
+            raise TypeError("Tool execution requires ToolEffectPending or ToolBatchReady")
         if self._contract_changed(item):
             await self._append_tool_result(
                 view,
                 item,
                 _contract_changed_result(item),
-                attempt_id=state.attempt_id,
+                attempt_id=attempt_id,
                 host_delta=None,
                 advances_durable_progress=not recovery,
             )
             return
-        effect = await self._run_effect(view, item, state.attempt_id, already_in_source_order)
+        effect = await self._run_effect(view, item, attempt_id, already_in_source_order)
+        if isinstance(effect, ToolWaitRequested):
+            await self._suspend_for_human(view, item, effect, attempt_id=attempt_id)
+            return
         await self._append_tool_result(
             view,
             item,
             effect.result,
-            attempt_id=state.attempt_id,
+            attempt_id=attempt_id,
             host_delta=effect.host_delta,
             duration_ms=effect.duration_ms,
         )
 
-    async def _execute_concurrent_tools(self, view: OperationView) -> None:
+    async def _execute_concurrent_tools(
+        self,
+        view: OperationView,
+        *,
+        items: tuple[ToolBatchItem, ...],
+        attempts: tuple[AttemptId, ...],
+        from_pending: bool,
+    ) -> None:
         """Run the pending read-only calls at once and settle them in source order.
 
         A call reaches source order once every call before it has returned, and it
@@ -1482,11 +1745,6 @@ class AgentSessionRuntime[HostDeltaT]:
         the calls after it are cancelled and stay pending for recovery or
         cancellation to close.
         """
-        state = view.state
-        if not isinstance(state, ToolEffectPending):
-            raise TypeError("concurrent Tool execution requires ToolEffectPending")
-        attempts = (state.attempt_id, *state.concurrent_attempt_ids)
-        items = state.batch.items[state.source_index : state.source_index + len(attempts)]
         returned = [asyncio.Event() for _ in items]
 
         async def execute(
@@ -1501,6 +1759,8 @@ class AgentSessionRuntime[HostDeltaT]:
                 if self._contract_changed(item)
                 else await self._run_effect(view, item, attempt_id, in_source_order)
             )
+            if isinstance(effect, ToolWaitRequested):
+                raise RuntimeError("concurrent read-only Tool cannot enter WaitingForHuman")
             await in_source_order()
             returned[position].set()
             return effect
@@ -1529,7 +1789,7 @@ class AgentSessionRuntime[HostDeltaT]:
                         break
                     chunk.append((items[index], attempts[index], tasks[index].result()))
                     index += 1
-                await self._settle_concurrent_group(view, chunk)
+                await self._settle_concurrent_group(view, chunk, from_pending=from_pending)
         finally:
             for task in tasks:
                 task.cancel()
@@ -1542,30 +1802,56 @@ class AgentSessionRuntime[HostDeltaT]:
                         type(outcome).__name__,
                     )
 
+    def _matches_concurrent_state(
+        self,
+        state: RunOperationState,
+        item: ToolBatchItem,
+        attempt_id: AttemptId,
+        *,
+        from_pending: bool,
+    ) -> bool:
+        if from_pending:
+            return (
+                isinstance(state, ToolEffectPending)
+                and state.source_index == item.source_index
+                and state.attempt_id == attempt_id
+            )
+        return isinstance(state, ToolBatchReady) and state.next_source_index == item.source_index
+
     async def _settle_concurrent_group(
         self,
         view: OperationView,
         completed: Sequence[tuple[ToolBatchItem, AttemptId, ToolEffectResult[HostDeltaT] | None]],
+        *,
+        from_pending: bool,
     ) -> None:
         """Atomically commit a contiguous completed prefix of concurrent read-only Tool results."""
         if not completed:
             return
-        current = await self.restore(
+        current = await self._cached_or_restore(
             session_id=view.context.session_id,
             operation_id=view.context.operation_id,
         )
         pending = current.state
         first_item, first_attempt, _ = completed[0]
-        if not (
-            isinstance(pending, ToolEffectPending)
-            and pending.source_index == first_item.source_index
-            and pending.attempt_id == first_attempt
-        ):
+        if not self._matches_concurrent_state(
+            pending, first_item, first_attempt, from_pending=from_pending
+        ) or not isinstance(pending, (ToolEffectPending, ToolBatchReady)):
             # Only a worker that took the Operation over moves it while this
             # group runs, so this one must stop without writing anything.
             raise SessionLeaseLostError(view.context.session_id.value)
         try:
             await self._commit_concurrent_results(current, pending, completed)
+        except OperationConflictError:
+            refreshed = await self.restore(
+                session_id=view.context.session_id,
+                operation_id=view.context.operation_id,
+            )
+            if not self._matches_concurrent_state(
+                refreshed.state, first_item, first_attempt, from_pending=from_pending
+            ):
+                raise SessionLeaseLostError(view.context.session_id.value) from None
+            raise
         except UnrepresentablePayloadError:
             logger.warning(
                 "Concurrent Tool batch carried an unrepresentable payload; "
@@ -1573,15 +1859,12 @@ class AgentSessionRuntime[HostDeltaT]:
                 exc_info=True,
             )
             for item, attempt_id, effect in completed:
-                step_view = await self.restore(
+                step_view = await self._cached_or_restore(
                     session_id=view.context.session_id,
                     operation_id=view.context.operation_id,
                 )
-                step_state = step_view.state
-                if not (
-                    isinstance(step_state, ToolEffectPending)
-                    and step_state.source_index == item.source_index
-                    and step_state.attempt_id == attempt_id
+                if not self._matches_concurrent_state(
+                    step_view.state, item, attempt_id, from_pending=from_pending
                 ):
                     raise SessionLeaseLostError(view.context.session_id.value) from None
                 await self._append_tool_result(
@@ -1596,7 +1879,7 @@ class AgentSessionRuntime[HostDeltaT]:
     async def _commit_concurrent_results(
         self,
         view: OperationView,
-        state: ToolEffectPending,
+        state: ToolEffectPending | ToolBatchReady,
         completed: Sequence[tuple[ToolBatchItem, AttemptId, ToolEffectResult[HostDeltaT] | None]],
     ) -> None:
         snapshot = view.context.snapshot
@@ -1641,29 +1924,48 @@ class AgentSessionRuntime[HostDeltaT]:
                 if effect is not None and effect.host_delta is not None:
                     deltas.append(HostDeltaSettlement(item.intent_id, effect.host_delta))
         settled_count = len(completed)
-        next_index = state.source_index + settled_count
-        remaining_concurrent = state.concurrent_attempt_ids[settled_count - 1 :]
-        if remaining_concurrent:
-            next_state: RunOperationState = replace(
-                state,
-                source_index=next_index,
-                attempt_id=remaining_concurrent[0],
-                concurrent_attempt_ids=remaining_concurrent[1:],
-            )
-        elif next_index == len(state.batch.items):
-            next_state = ReadyForProvider(
-                view.context.operation_id,
-                turn_count=state.turn_number,
-                steers=state.steers,
-            )
+        if isinstance(state, ToolEffectPending):
+            next_index = state.source_index + settled_count
+            remaining_concurrent = state.concurrent_attempt_ids[settled_count - 1 :]
+            if remaining_concurrent:
+                next_state: RunOperationState = replace(
+                    state,
+                    source_index=next_index,
+                    attempt_id=remaining_concurrent[0],
+                    concurrent_attempt_ids=remaining_concurrent[1:],
+                )
+            elif next_index == len(state.batch.items):
+                next_state = ReadyForProvider(
+                    view.context.operation_id,
+                    turn_count=state.turn_number,
+                    steers=state.steers,
+                )
+            else:
+                next_state = ToolBatchReady(
+                    view.context.operation_id,
+                    turn_number=state.turn_number,
+                    batch=state.batch,
+                    next_source_index=next_index,
+                    steers=state.steers,
+                )
         else:
-            next_state = ToolBatchReady(
-                view.context.operation_id,
-                turn_number=state.turn_number,
-                batch=state.batch,
-                next_source_index=next_index,
-                steers=state.steers,
-            )
+            next_index = state.next_source_index + settled_count
+            if next_index == len(state.batch.items):
+                next_state = ReadyForProvider(
+                    view.context.operation_id,
+                    turn_count=state.turn_number,
+                    steers=state.steers,
+                    wrap_up=state.wrap_up,
+                )
+            else:
+                next_state = ToolBatchReady(
+                    view.context.operation_id,
+                    turn_number=state.turn_number,
+                    batch=state.batch,
+                    next_source_index=next_index,
+                    steers=state.steers,
+                    wrap_up=state.wrap_up,
+                )
         writes = [
             SetRegister(LaneHead(view.context.lane_id, entries[-1].entry_id)),
             SetRegister(OperationStateRegister(next_state)),
@@ -1710,7 +2012,7 @@ class AgentSessionRuntime[HostDeltaT]:
         item: ToolBatchItem,
         attempt_id: AttemptId,
         in_source_order: SourceOrder,
-    ) -> ToolEffectResult[HostDeltaT]:
+    ) -> ToolEffectResult[HostDeltaT] | ToolWaitRequested:
         """Execute one pending call; an ordinary effect failure becomes its failed result."""
         if item.intent_id is None:
             raise TypeError("Tool execution requires an executable item")
@@ -1838,6 +2140,11 @@ class AgentSessionRuntime[HostDeltaT]:
             steers = state.steers
             position = state.next_source_index
         elif isinstance(state, ToolEffectPending):
+            batch = state.batch
+            turn_number = state.turn_number
+            steers = state.steers
+            position = state.source_index
+        elif isinstance(state, WaitingForHuman):
             batch = state.batch
             turn_number = state.turn_number
             steers = state.steers
@@ -2155,6 +2462,9 @@ class AgentSessionRuntime[HostDeltaT]:
             pending_attempts[state.source_index] = state.attempt_id
             for offset, attempt_id in enumerate(state.concurrent_attempt_ids, start=1):
                 pending_attempts[state.source_index + offset] = attempt_id
+        elif isinstance(state, WaitingForHuman):
+            batch = state.batch
+            next_index = state.source_index
         elif isinstance(state, Cancelling) and state.batch is not None:
             batch = state.batch
             next_index = state.next_source_index
@@ -2364,6 +2674,8 @@ class AgentSessionRuntime[HostDeltaT]:
         view: OperationView,
         state: RunOperationState,
         request: RequestSnapshot,
+        *,
+        attempt_id: AttemptId | None = None,
     ) -> None:
         state_record = _state_record(view.context.snapshot, view.context.operation_id)
         existing_request = _register(view.context.snapshot, request.ref)
@@ -2391,6 +2703,15 @@ class AgentSessionRuntime[HostDeltaT]:
             commit=commit,
             data={"turn_number": request.turn_number},
         )
+        if attempt_id is not None:
+            await self._emit_commit(
+                "provider_attempt_started",
+                session_id=view.context.session_id,
+                lane_id=view.context.lane_id,
+                operation_id=view.context.operation_id,
+                commit=commit,
+                data={"state_type": state.state_type},
+            )
 
     async def _append_entry_and_state(
         self,
@@ -2694,6 +3015,38 @@ _CONTRACT_CHANGED = (
 _MAX_RETRY_BACKOFF_SECONDS = 30.0
 
 
+def unpinned_call_message(name: str) -> str:
+    """What a call is told when the Run's Plan does not hold the Tool."""
+    return f'Tool "{name}" is not allowed by the accepted Plan.'
+
+
+def admitted_arguments(
+    call: ToolCall, input_model: type[BaseModel], *, defined: frozenset[str] | None
+) -> BaseModel | str:
+    """The arguments a call to a pinned Tool is made with, or what it is told of why it is not made.
+
+    ``defined`` names the Tools whose definitions the request the model answered held, in a Run
+    that loads tools, and is ``None`` in any other. It is judged ahead of the arguments: ones
+    guessed from a name can be valid and still wrong.
+    """
+    if defined is not None and call.name not in defined:
+        return undefined_call_message(call.name)
+    if call.argument_error:
+        return f'Arguments for Tool "{call.name}" are invalid: {call.argument_error}'
+    try:
+        return input_model.model_validate(call.arguments)
+    except ValidationError as exc:
+        return f'Arguments for Tool "{call.name}" are invalid: {exc}'
+
+
+def undefined_call_message(name: str) -> str:
+    """What a call is told when the request the model answered did not hold the Tool's definition."""
+    return (
+        f'Tool "{name}" was not called: its definition was not in front of you. Load it with '
+        f"{LOAD_TOOLS} if you have not, read what it takes, then call it."
+    )
+
+
 def _retry_backoff_seconds(
     *,
     attempt: int,
@@ -2741,7 +3094,7 @@ def _wrap_up_batch(
     return ToolBatchPlan(assistant_entry.entry_id, items)
 
 
-def _label_unsealed(text: str, labels: Sequence[str]) -> str:
+def label_unsealed(text: str, labels: Sequence[str]) -> str:
     """Prefix the answer with each label it does not already open with; the body is never rewritten.
 
     The label is the declaring Skill's own text, so a model that already opened the answer with it
@@ -2802,18 +3155,9 @@ def _lane_head(snapshot: AgentSessionSnapshot, lane_id: LaneId) -> LaneHead:
 def _turn_count(state: RunOperationState) -> int:
     if isinstance(state, ProviderRequestPending):
         return state.turn_number - 1
-    if isinstance(state, (ToolBatchReady, ToolEffectPending)):
+    if isinstance(state, (ToolBatchReady, ToolEffectPending, WaitingForHuman)):
         return state.turn_number
     return int(getattr(state, "turn_count", 0))
-
-
-def _json_object(value: str) -> dict[str, Any]:
-    import json
-
-    payload = json.loads(value)
-    if not isinstance(payload, dict):
-        raise ValueError("canonical Plan is not an object")
-    return payload
 
 
 __all__ = [
@@ -2828,6 +3172,8 @@ __all__ = [
     "AssembledRequest",
     "CompactionRequired",
     "CompactionResult",
+    "CompletionGate",
+    "CompletionGateDecision",
     "EventSink",
     "FollowUpCommand",
     "OperationConflictError",
@@ -2843,5 +3189,9 @@ __all__ = [
     "SessionLeaseLostError",
     "SteerCommand",
     "ToolEffectResult",
+    "ToolWaitRequested",
+    "admitted_arguments",
     "close_operation",
+    "undefined_call_message",
+    "unpinned_call_message",
 ]

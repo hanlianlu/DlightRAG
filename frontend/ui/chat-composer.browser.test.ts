@@ -340,7 +340,7 @@ it('sends on Enter, breaks the line on Shift+Enter, and never sends on the Enter
   expect(input.value).to.equal('');
 });
 
-it('stops a Run on Escape, but not on the Escape that cancels an IME composition', async () => {
+it('requires double-Escape within 1.5s to stop a Run, and ignores IME Escape', async () => {
   const composer = mount();
   composer.running = true;
   const input = await focused(composer);
@@ -350,11 +350,20 @@ it('stops a Run on Escape, but not on the Escape that cancels an IME composition
   for (const init of COMPOSING) press(input, 'Escape', init);
   expect(stops, 'the Escape that closes a candidate window leaves the Run running').to.equal(0);
 
-  press(input, 'Escape');
+  // First Escape arms confirmation with a visible hint without cancelling the Run.
+  expect(press(input, 'Escape').defaultPrevented).to.equal(true);
+  await composer.updateComplete;
+  expect(stops).to.equal(0);
+  expect(composer.querySelector('[data-escape-stop-hint]')?.textContent).to.contain('Press Esc again to stop');
+
+  // Second Escape within 1.5s confirms cancellation and clears the hint.
+  expect(press(input, 'Escape').defaultPrevented).to.equal(true);
+  await composer.updateComplete;
   expect(stops).to.equal(1);
+  expect(composer.querySelector('[data-escape-stop-hint]') === null).to.equal(true);
 });
 
-it('closes the open skill menu on Escape before it stops the Run', async () => {
+it('closes the open skill menu on Escape before arming Run stop confirmation', async () => {
   serveSkills();
   const composer = mount();
   composer.running = true;
@@ -367,8 +376,47 @@ it('closes the open skill menu on Escape before it stops the Run', async () => {
   await composer.updateComplete;
   expect(menu.hidden).to.equal(true);
   expect(stops, 'the Run is left running').to.equal(0);
+  expect(composer.querySelector('[data-escape-stop-hint]') === null).to.equal(true);
 
   expect(press(input, 'Escape').defaultPrevented).to.equal(true);
+  await composer.updateComplete;
+  expect(stops).to.equal(0);
+  expect(composer.querySelector('[data-escape-stop-hint]') !== null).to.equal(true);
+
+  expect(press(input, 'Escape').defaultPrevented).to.equal(true);
+  expect(stops).to.equal(1);
+});
+
+it('keeps an explicit inline Stop button visible while typing during a live Run and guards live attachments', async () => {
+  const composer = mount();
+  composer.attachmentPolicy = policy;
+  composer.running = true;
+  composer.live = true;
+  let stops = 0;
+  composer.addEventListener('dl-composer-cancel', () => { stops += 1; });
+  await composer.updateComplete;
+
+  // Attachments are disabled with a helpful tooltip while a Run is live.
+  const plus = composer.querySelector<HTMLButtonElement>('#composer-plus')!;
+  expect(plus.disabled).to.equal(true);
+  expect(plus.title).to.contain('Wait for the current answer to finish');
+
+  // Pasting an image while live does not stage an attachment.
+  const paste = new Event('paste', {bubbles: true});
+  const clipboard = new DataTransfer();
+  clipboard.items.add(new File(['png'], 'shot.png', {type: 'image/png'}));
+  Object.defineProperty(paste, 'clipboardData', {value: clipboard});
+  document.dispatchEvent(paste);
+  await composer.updateComplete;
+  expect(composer.handles.attachments.size).to.equal(0);
+
+  // Typing text switches primary button to Queue while keeping an explicit inline Stop button visible.
+  await type(composer, 'follow up while running');
+  const stopInline = composer.querySelector<HTMLButtonElement>('[data-composer-stop]')!;
+  expect(stopInline !== null).to.equal(true);
+  expect(composer.querySelector<HTMLButtonElement>('[aria-label="Queue"]') !== null).to.equal(true);
+
+  stopInline.click();
   expect(stops).to.equal(1);
 });
 
@@ -1059,4 +1107,65 @@ it('Composer lists a skill published since the slash menu last opened', async ()
 
   composer.remove();
   globalThis.fetch = originalFetch;
+});
+
+it('disables empty submit when live but not running, ignores pastes inside dl-inspector-live, and stops propagation on consumed Escape', async () => {
+  const composer = mount();
+  composer.attachmentPolicy = policy;
+  composer.live = true;
+  composer.running = false;
+  await composer.updateComplete;
+
+  // Empty submit stays disabled when another tab/goal run is live (`live === true && running === false`).
+  const submit = composer.querySelector<HTMLButtonElement>('.composer-send')!;
+  expect(submit.disabled).to.equal(true);
+  composer.running = true;
+  await composer.updateComplete;
+  expect(submit.disabled, 'becomes enabled as Stop when this tab is running').to.equal(false);
+
+  // Image paste inside dl-inspector-live must be ignored (no attachment staged, no toast emitted).
+  const toasts: string[] = [];
+  const onToast = (event: Event) => {
+    toasts.push((event as CustomEvent<{message: string}>).detail.message);
+  };
+  document.addEventListener('dl-toast-request', onToast);
+  const liveDock = document.createElement('dl-inspector-live');
+  const proxy = document.createElement('textarea');
+  liveDock.appendChild(proxy);
+  document.body.appendChild(liveDock);
+  try {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['png'], 'clip.png', {type: 'image/png'}));
+    const paste = new Event('paste', {bubbles: true, composed: true});
+    Object.defineProperty(paste, 'clipboardData', {value: dt});
+    proxy.dispatchEvent(paste);
+    await composer.updateComplete;
+    expect(composer.handles.attachments.size).to.equal(0);
+    expect(toasts).to.deep.equal([]);
+  } finally {
+    document.removeEventListener('dl-toast-request', onToast);
+    liveDock.remove();
+  }
+
+  // Consuming Escape in #inputKeydown calls stopPropagation() so parent/document Escape listeners do not fire.
+  let documentEscapes = 0;
+  const onDocKey = (event: KeyboardEvent) => {
+    if (event.key === 'Escape') documentEscapes += 1;
+  };
+  document.addEventListener('keydown', onDocKey);
+  try {
+    const input = await focused(composer);
+    const esc = press(input, 'Escape');
+    expect(esc.defaultPrevented).to.equal(true);
+    expect(documentEscapes).to.equal(0);
+
+    // When idle and no menu is open, Escape is NOT consumed and bubbles normally.
+    composer.running = false;
+    await composer.updateComplete;
+    const idleEsc = press(input, 'Escape');
+    expect(idleEsc.defaultPrevented).to.equal(false);
+    expect(documentEscapes).to.equal(1);
+  } finally {
+    document.removeEventListener('keydown', onDocKey);
+  }
 });

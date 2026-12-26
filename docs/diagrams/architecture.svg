@@ -144,8 +144,10 @@
   <text class="title" x="213" y="630">Goals</text>
   <rect class="node core" x="286" y="610" width="130" height="31" rx="8"/>
   <text class="title" x="351" y="630">Schedules</text>
-  <rect class="node core" x="148" y="648" width="268" height="36" rx="8"/>
-  <text class="title" x="282" y="670.5">Skills</text>
+  <rect class="node core" x="148" y="648" width="130" height="31" rx="8"/>
+  <text class="title" x="213" y="668">Skills</text>
+  <rect class="node core" x="286" y="648" width="130" height="31" rx="8"/>
+  <text class="title" x="351" y="668">Human Wait</text>
 
   <!-- Agent harness: the Run layer sits on the Kernel. -->
   <rect class="band centre" x="464" y="370" width="512" height="326" rx="12"/>

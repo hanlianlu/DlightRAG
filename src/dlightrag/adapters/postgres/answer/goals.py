@@ -14,7 +14,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from dlightrag.adapters.postgres.core._migrations import ForeignKeyRequirement, TableRequirement
+from dlightrag.adapters.postgres.core._migrations import (
+    ForeignKeyRequirement,
+    IndexRequirement,
+    TableRequirement,
+)
 from dlightrag.adapters.postgres.core._operations import ConnectionPool, PostgresOperationRunner
 from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
 from dlightrag.agent_modules.goals.goal_service import ActiveGoal
@@ -54,6 +58,14 @@ CREATE TABLE IF NOT EXISTS dlightrag_answer_goals (
         CHECK (blocked_reason IS NULL OR char_length(blocked_reason) BETWEEN 1 AND 2000)
 )
 """,
+)
+
+ANSWER_GOALS_INDEXES = (
+    IndexRequirement(
+        "idx_dlightrag_answer_goals_live_phase",
+        "dlightrag_answer_goals",
+        "(phase) WHERE phase IN ('active', 'paused')",
+    ),
 )
 
 ANSWER_GOALS_SCHEMA_TABLE = TableRequirement(
@@ -361,6 +373,7 @@ class PGAnswerGoalStore(PostgresOperationRunner):
 
 __all__ = [
     "ANSWER_GOALS_DDL",
+    "ANSWER_GOALS_INDEXES",
     "ANSWER_GOALS_SCHEMA_TABLE",
     "PGAnswerGoalStore",
 ]

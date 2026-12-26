@@ -26,6 +26,7 @@ from dlightrag.application.answer.execution.driver import (
     AgentRunDriver,
     ProducedAnswer,
     RunContext,
+    run_tool_events,
 )
 from dlightrag.application.answer.execution.input import (
     AnswerRunInput,
@@ -35,12 +36,14 @@ from dlightrag.application.answer.highlights import enrich_semantic_highlights
 from dlightrag.application.answer.links.cards import collect_link_cards
 from dlightrag.application.answer.model_runtime import AnswerModelRuntime
 from dlightrag.application.answer.results import store_answer_result
-from dlightrag.engine.agent.run.execution.restore import held_image_ids
+from dlightrag.engine.agent.run.execution.restore import hold_placed_images
 from dlightrag.engine.agent.run.published_artifacts import PublicationLimits
 from dlightrag.engine.agent.run.resource_settlement import attached_resource_update
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.agent.session.runtime import label_unsealed
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
+from dlightrag.engine.agent.skill_reads import attached_files_from_events
 from dlightrag.engine.agent.skills import SkillsBundleFactory
 from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.ai.reasoning import (
@@ -57,6 +60,7 @@ from dlightrag.engine.evidence.citations.finalization import FinalizedAnswer, fi
 from dlightrag.engine.evidence.citations.media import (
     evidence_images_from_sources,
     held_evidence_images,
+    placed_image_ids,
 )
 from dlightrag.engine.evidence.model import EvidenceItem, PassageItem
 from dlightrag.engine.evidence.public import public_contexts
@@ -93,6 +97,7 @@ async def publication_plan(
     *,
     answer: str,
     attachments: Sequence[ArtifactAttachment],
+    accepted: Mapping[str, str] | None = None,
     limits: PublicationLimits,
     evidence: Sequence[EvidenceItem],
     protected_digests: Collection[str] = frozenset(),
@@ -108,6 +113,7 @@ async def publication_plan(
         root,
         answer=answer,
         attachments=attachments,
+        accepted=accepted,
         limits=limits,
         evidence=evidence,
         protected_digests=protected_digests,
@@ -290,10 +296,25 @@ async def _finalized_and_planned(
         if artifact_root is not None
         else ()
     )
+    # The rows name the roots; what each attach checked of their closures is in the Run's
+    # events, so an attempt other than the one that attached holds the same files to it.
+    accepted = (
+        {
+            file.resource_id: file.digest
+            for file in attached_files_from_events(
+                await run_tool_events(
+                    context.store, owner_id=session.owner_id, run_id=session.run_id
+                )
+            )
+        }
+        if artifact_attachments
+        else {}
+    )
     publication = await publication_plan(
         artifact_root,
         answer=finalized.answer,
         attachments=artifact_attachments,
+        accepted=accepted,
         limits=settings.publication,
         evidence=produced.evidence,
         # Read only where there is a root to publish into.
@@ -337,7 +358,9 @@ async def finish_answer(
         skills_bundle_factory=skills_bundle_factory,
         protected_index=protected_index,
     )
-    if publication.issues:
+    if publication.issues or publication.withheld:
+        # Before the correcting turn, so its answer is labelled unless it attaches again.
+        driver.withdraw_attestations(publication.refused)
         corrected = await driver.correct(publication.correction_feedback())
         if corrected is not None:
             produced = corrected
@@ -350,6 +373,11 @@ async def finish_answer(
                 protected_index=protected_index,
             )
             driver.record_correction_outcome(publication.outcome)
+    finalized.answer = label_unsealed(
+        finalized.answer, driver.withdraw_attestations(publication.refused)
+    )
+    for issue in publication.withheld:
+        logger.warning("Artifact source withheld from publication: %s", issue.description)
     await driver.reconcile(shown=produced.answer_text, final=finalized.answer)
     evidence = produced.evidence
     if request.semantic_highlights:
@@ -360,6 +388,8 @@ async def finish_answer(
             model_factory=partial(models.new_highlight_model, context.bindings),
         )
     trace = await driver.trace()
+    if publication.withheld:
+        trace["artifact_sources_withheld"] = [issue.as_dict() for issue in publication.withheld]
     trace["agent_shell_confinement"] = shell_confinement
     trace["agent_effort"] = agent_effort_trace(
         request.effort,
@@ -370,16 +400,15 @@ async def finish_answer(
     )
     trace["query_image_description_count"] = len(run.image_descriptions)
     cited_images = evidence_images_from_sources(finalized.sources)
+    placed = placed_image_ids(finalized.answer, cited=cited_images)
     images = [
         *cited_images,
         # What the Agent looked at, on top of what retrieval selected. A Run on
         # an empty corpus still holds the screenshots and page images it read, and the
-        # Answer can only place them if the projection carries them. Retrieval's own
-        # ids are passed in so the two provenances cannot claim one id between them.
+        # Answer can only place them if the projection carries them.
         *held_evidence_images(
-            finalized.answer,
-            cited=cited_images,
-            held=await held_image_ids(context.store, session, finalized.answer),
+            placed,
+            held=await hold_placed_images(context.store, session, placed, lineage=context.lineage),
             run_id=session.run_id,
         ),
     ]

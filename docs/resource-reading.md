@@ -373,15 +373,18 @@ textual URL then falls back to the Extract chain.
   of succeeded turns, newest first, up to the attachment allowance left.
 
 **Lineage adoption** is on by default (`answer.generation.lineage_adoption`). When `read_resource`, `view`
-or `materialize` names an unknown handle, the loader looks in the same owner and Agent Session for a
-retained row of an adoptable kind (fetched Web body, tool attachment, Published Artifact, or a Resource an
-earlier turn adopted; not a rendering) with a matching Blob digest.
+or `materialize` names an unknown handle, or the finished Answer places an image this Run does not hold, the
+loader looks in the same owner and Agent Session for a retained row of an adoptable kind (fetched Web body,
+tool attachment, Published Artifact, or a Resource an earlier turn adopted; not a rendering) with a matching
+Blob digest.
 
+- An image the Answer places is adopted under the id the Answer names it by, if it could be placed in its own
+  turn: a tool attached it, or that turn adopted it.
 - A stored conversion view is checked before registration (decodes, same handle, matching input digest);
   one that fails refuses adoption ("the document was not converted again"), every time.
-- The bytes become a Resource of this Run under a new canonical handle with the earlier one as alias; the
-  stored view, images and conversion facts carry over unchanged. A later turn adopts it again by the new
-  handle.
+- What a tool names becomes a Resource of this Run under a new canonical handle with the earlier one as
+  alias; the stored view, images and conversion facts carry over unchanged. A later turn adopts it again by
+  the new handle.
 - The adoption is written as this Run's own rows (adoption with handle, bytes, alias and declared sources
   of a product, [ADR 0038](adr/0038-an-interactive-report-is-built-by-a-toolkit.md); view; images) in one
   transaction under the Run's lease, on the conversation's Agent Session even when a Child adopted, so

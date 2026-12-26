@@ -8,14 +8,21 @@ or nullable phase field is interpreted as state.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Literal
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Literal
 
 from dlightrag.engine.agent.session.effects import ReplayPolicy, canonical_json
 from dlightrag.engine.agent.session.ids import AttemptId, EntryId, IntentId, LaneId, OperationId
 
+if TYPE_CHECKING:
+    from dlightrag.engine.agent.session.plan import AgentRunPlan
+
 type CompactionCause = Literal["trigger", "provider_context_overflow", "empty_output"]
 type WrapUpCause = Literal["turn_budget_exhausted", "repeated_call_loop"]
+type HumanWaitKind = Literal["ask_user", "browser_takeover"]
 
 ToolCallDisposition = Literal[
     "executable",
@@ -77,12 +84,27 @@ class OperationMeta:
     acceptance_digest: str
     plan_json: str
     plan_digest: str
+    _plan_cache: Any = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.idempotency_key:
             raise ValueError("Operation idempotency key cannot be empty")
         if len(self.acceptance_digest) != 64 or len(self.plan_digest) != 64:
             raise ValueError("Operation Meta digests must be SHA-256")
+
+    @property
+    def plan(self) -> AgentRunPlan:
+        """Lazily decode and memoize the pinned :class:`AgentRunPlan` for this Operation."""
+        cached = self._plan_cache
+        if cached is None:
+            from dlightrag.engine.agent.session.plan import AgentRunPlan
+
+            payload = json.loads(self.plan_json)
+            if not isinstance(payload, dict):
+                raise ValueError("canonical Plan is not an object")
+            cached = AgentRunPlan.from_payload(payload)
+            object.__setattr__(self, "_plan_cache", cached)
+        return cached
 
     def canonical_payload(self) -> dict[str, Any]:
         return {
@@ -275,6 +297,42 @@ class ToolEffectPending:
 
 
 @dataclass(frozen=True, slots=True)
+class WaitingForHuman:
+    """One executable Tool call paused awaiting owner input or browser hand-back (ADR 0136).
+
+    The call at ``source_index`` inside ``batch`` remains unsettled while awaiting a
+    response keyed by ``wait_id`` before ``expires_at``. Because ``ask_user`` and
+    ``browser`` execute sequentially (``read_only=False``), at most one human wait can
+    be active per Operation.
+    """
+
+    operation_id: OperationId
+    turn_number: int
+    batch: ToolBatchPlan
+    source_index: int
+    wait_id: str
+    wait_kind: HumanWaitKind
+    prompt_payload: Mapping[str, Any]
+    expires_at: datetime
+    attempt_id: AttemptId | None = None
+    steers: tuple[AcceptedSteer, ...] = ()
+    state_type: Literal["waiting_for_human"] = "waiting_for_human"
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.source_index < len(self.batch.items):
+            raise ValueError("waiting Tool source position is outside its Plan")
+        if self.batch.items[self.source_index].disposition != "executable":
+            raise ValueError("only an executable Tool item may wait for human input")
+        if not self.wait_id.strip():
+            raise ValueError("WaitingForHuman wait_id cannot be empty")
+        if self.wait_kind not in {"ask_user", "browser_takeover"}:
+            raise ValueError(f"unknown WaitingForHuman wait_kind: {self.wait_kind}")
+        if self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None:
+            raise ValueError("WaitingForHuman expires_at must be timezone-aware")
+        object.__setattr__(self, "prompt_payload", dict(self.prompt_payload))
+
+
+@dataclass(frozen=True, slots=True)
 class CompactionPending:
     operation_id: OperationId
     turn_count: int
@@ -380,6 +438,7 @@ type RunOperationState = (
     | ProviderRequestPending
     | ToolBatchReady
     | ToolEffectPending
+    | WaitingForHuman
     | CompactionPending
     | CompletionReady
     | Cancelling
@@ -387,6 +446,60 @@ type RunOperationState = (
     | OperationCancelled
     | OperationFailed
 )
+
+
+def next_state_after_human_wait(state: WaitingForHuman) -> ReadyForProvider | ToolBatchReady:
+    """Return the exact state that follows settling ``state``'s waiting Tool call."""
+    if state.source_index + 1 == len(state.batch.items):
+        return ReadyForProvider(
+            state.operation_id,
+            turn_count=state.turn_number,
+            steers=state.steers,
+        )
+    return ToolBatchReady(
+        state.operation_id,
+        turn_number=state.turn_number,
+        batch=state.batch,
+        next_source_index=state.source_index + 1,
+        steers=state.steers,
+    )
+
+
+def format_human_wait_reply(
+    *,
+    action: Literal["reply", "hand_back"],
+    selected_option: str | None = None,
+    text: str | None = None,
+    observation_text: str | None = None,
+) -> str:
+    """Render one owner human-wait response into deterministic model-visible tool output."""
+    if action == "hand_back":
+        note = (text or "").strip()
+        base = (observation_text or "").strip() or (
+            "The user handed browser control back to the agent. Inspect the current page before acting."
+        )
+        return f"{base}\nUser note: {note}" if note else base
+    option = (selected_option or "").strip()
+    free_text = (text or "").strip()
+    if option and free_text:
+        return f"User selected: {option}\nUser note: {free_text}"
+    if option:
+        return f"User selected: {option}"
+    return f"User replied: {free_text}"
+
+
+def human_wait_timeout_text(state: WaitingForHuman) -> str:
+    """Deterministic tool-result message when a ``WaitingForHuman`` deadline expires."""
+    deadline = state.expires_at.astimezone(UTC).isoformat()
+    if state.wait_kind == "browser_takeover":
+        return (
+            f"Browser takeover wait ({state.wait_id}) timed out at {deadline} without hand-back. "
+            "Snapshot the current page or inform the user what remains blocked."
+        )
+    return (
+        f"The user did not respond to ask_user ({state.wait_id}) before the deadline ({deadline}). "
+        "Proceed with reasonable defaults where safe, or explain clearly what remains blocked."
+    )
 
 
 def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
@@ -426,6 +539,18 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             source_index=state.source_index,
             attempt_id=state.attempt_id.value,
             concurrent_attempt_ids=[attempt.value for attempt in state.concurrent_attempt_ids],
+            steers=[item.canonical_payload() for item in state.steers],
+        )
+    elif isinstance(state, WaitingForHuman):
+        payload.update(
+            turn_number=state.turn_number,
+            batch=state.batch.canonical_payload(),
+            source_index=state.source_index,
+            wait_id=state.wait_id,
+            wait_kind=state.wait_kind,
+            prompt_payload=dict(state.prompt_payload),
+            expires_at=state.expires_at.astimezone(UTC).isoformat(),
+            attempt_id=(state.attempt_id.value if state.attempt_id is not None else None),
             steers=[item.canonical_payload() for item in state.steers],
         )
     elif isinstance(state, CompactionPending):
@@ -571,6 +696,32 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             steers=_steers(payload),
             concurrent_attempt_ids=_attempts(payload, "concurrent_attempt_ids"),
         )
+    if kind == "waiting_for_human":
+        raw_expires = payload.get("expires_at")
+        if not isinstance(raw_expires, str) or not raw_expires:
+            raise ValueError("WaitingForHuman requires an ISO-8601 expires_at timestamp")
+        parsed_expires = datetime.fromisoformat(raw_expires)
+        if parsed_expires.tzinfo is None:
+            parsed_expires = parsed_expires.replace(tzinfo=UTC)
+        raw_prompt = payload.get("prompt_payload")
+        prompt_payload = dict(raw_prompt) if isinstance(raw_prompt, Mapping) else {}
+        raw_wait_kind = str(payload["wait_kind"])
+        if raw_wait_kind not in {"ask_user", "browser_takeover"}:
+            raise ValueError(f"unknown WaitingForHuman wait_kind: {raw_wait_kind}")
+        return WaitingForHuman(
+            operation_id,
+            turn_number=int(payload["turn_number"]),
+            batch=_batch(dict(payload["batch"])),
+            source_index=int(payload["source_index"]),
+            wait_id=str(payload["wait_id"]),
+            wait_kind=raw_wait_kind,  # type: ignore[arg-type]
+            prompt_payload=prompt_payload,
+            expires_at=parsed_expires,
+            attempt_id=(
+                AttemptId(str(payload["attempt_id"])) if payload.get("attempt_id") else None
+            ),
+            steers=_steers(payload),
+        )
     if kind == "compaction_pending":
         return CompactionPending(
             operation_id,
@@ -636,6 +787,7 @@ __all__ = [
     "Cancelling",
     "CompactionPending",
     "CompletionReady",
+    "HumanWaitKind",
     "OperationCancelled",
     "OperationCompleted",
     "OperationFailed",
@@ -649,8 +801,12 @@ __all__ = [
     "ToolBatchReady",
     "ToolCallDisposition",
     "ToolEffectPending",
+    "WaitingForHuman",
     "WrapUp",
     "WrapUpCause",
     "decode_operation_state",
+    "format_human_wait_reply",
+    "human_wait_timeout_text",
+    "next_state_after_human_wait",
     "operation_state_payload",
 ]

@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -20,25 +21,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dlightrag.engine.agent.run.attachment_replay import AttachmentOccurrence
 from dlightrag.engine.agent.run.children.activity import render_child_activity
-from dlightrag.engine.agent.run.children.persistence import (
-    CancelChild,
-    ContinueChild,
-    CreateChildGuidance,
-    ExpireChildGuidance,
-    FinishChild,
-    ListChildGuidance,
-    ListChildren,
-    LoadChild,
-    LoadChildGuidance,
-    LoadChildTranscript,
-    PersistChild,
-    ReleaseChildren,
-    ReplyChildGuidance,
-    SteerChild,
-    WaitChildGuidance,
-)
+from dlightrag.engine.agent.run.children.persistence import ChildStore
 from dlightrag.engine.agent.session.effects import canonical_json
 from dlightrag.engine.agent.session.ids import EntryId, IntentId, SessionId
+from dlightrag.engine.agent.session.runtime import (
+    AgentOperationCancelled,
+    OperationEffectFailed,
+)
 from dlightrag.engine.agent.tool_content import tool_content_message_fields
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
@@ -46,9 +35,10 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
     ToolRuntime,
 )
+from dlightrag.engine.dependencies import TransientDependencyError
 from dlightrag.engine.evidence.citations.syntax import parse_citations
 from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceDelta
-from dlightrag.engine.runtime.coordinator import RunCancellationObserved
+from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
 
 type ChildStatus = Literal["running", "succeeded", "failed", "cancelled"]
 type ChildContextMode = Literal["isolated", "parent"]
@@ -71,6 +61,23 @@ MAX_CHILD_MAX_TURNS = CHILD_SAFETY_MAX_TURNS
 
 #: How many ids a refusal for an unknown child or request lists before it counts the rest.
 _LISTED_IDS = 16
+#: Total character budget across child summaries in a multi-child notification/result batch.
+#: Keeps a 16-child fan-out bounded while pointing to ``read_subagent`` for full detail.
+_MAX_MANY_RESULT_SUMMARY_CHARS = 32_000
+#: Minimum character share preserved for each individual child summary when truncating a batch.
+_MIN_PER_CHILD_SUMMARY_CHARS = 1_000
+
+
+#: Exceptions that abort the Child Operation rather than being turned into a failed ToolResult
+#: by ``AgentSessionRuntime._run_effect``.
+_ABORTING_WAIT_EXCEPTIONS = (
+    asyncio.CancelledError,
+    LeaseLostError,
+    RunCancellationObserved,
+    AgentOperationCancelled,
+    TransientDependencyError,
+    OperationEffectFailed,
+)
 
 
 class _ParentRunCancelled(asyncio.CancelledError):
@@ -349,21 +356,7 @@ class SubagentHost:
     owner_id: str = ""
     max_concurrency: int = DEFAULT_CHILD_CONCURRENCY
     check_cancelled: Callable[[], Awaitable[None]] | None = None
-    persist: PersistChild | None = None
-    load_child: LoadChild | None = None
-    list_children: ListChildren | None = None
-    load_transcript: LoadChildTranscript | None = None
-    finish_child: FinishChild | None = None
-    request_cancel: CancelChild | None = None
-    release_children: ReleaseChildren | None = None
-    steer_child: SteerChild | None = None
-    continue_child: ContinueChild | None = None
-    reply_guidance: ReplyChildGuidance | None = None
-    create_guidance: CreateChildGuidance | None = None
-    load_guidance: LoadChildGuidance | None = None
-    wait_guidance: WaitChildGuidance | None = None
-    expire_guidance: ExpireChildGuidance | None = None
-    list_guidance: ListChildGuidance | None = None
+    store: ChildStore | None = None
     guidance_timeout_seconds: int = 300
     model_guidance: str | None = None
     prepare_dispatch: (
@@ -382,6 +375,7 @@ class SubagentHost:
     # durable roster row records the same call for every accepted Child.
     parent_call_ids: dict[str, str] = field(default_factory=dict)
     _semaphore: asyncio.Semaphore | None = field(default=None, init=False, repr=False)
+    _held_slots: set[str] = field(default_factory=set, init=False, repr=False)
     _detaching: bool = field(default=False, init=False, repr=False)
     _cancel_requested: set[str] = field(default_factory=set, init=False, repr=False)
     # Settled results the parent has been handed through status, wait, cancel or an
@@ -413,15 +407,62 @@ class SubagentHost:
             self._semaphore = asyncio.Semaphore(max(1, self.max_concurrency))
         return self._semaphore
 
+    @asynccontextmanager
+    async def release_slot_while_waiting(self, child_session_id: str) -> AsyncIterator[None]:
+        """Yield a running child's concurrency slot while parked in ``ask_parent``.
+
+        Re-acquires the slot on normal return AND on ordinary exceptions that
+        ``AgentSessionRuntime._run_effect`` catches and converts into a failed ``ToolResult``
+        (so the continuing child remains bounded by ``max_concurrency``). Skips re-acquire
+        only on aborting exceptions (cancellation, lease loss, dependency outage, or operation
+        effect failure) so shutdown never blocks on ``acquire()`` and leaves ``_held_slots``
+        clear so ``_run_one``'s finally will not double-release.
+        """
+        sem = self._semaphore
+        released = sem is not None and child_session_id in self._held_slots
+        if released and sem is not None:
+            self._held_slots.discard(child_session_id)
+            sem.release()
+        reacquire = False
+        try:
+            yield
+            reacquire = True
+        except _ABORTING_WAIT_EXCEPTIONS:
+            raise
+        except Exception:
+            reacquire = True
+            raise
+        finally:
+            if reacquire and released and sem is not None:
+                await sem.acquire()
+                self._held_slots.add(child_session_id)
+
     async def restore_pending(self) -> None:
         """Rebuild runnable process tasks from durable accepted envelopes."""
-        if self.list_children is None:
+        if self.store is None:
             return
-        rows = await self.list_children(owner_id=self.owner_id, run_id=self.run_id)
+        rows = await self.store.list_child_statuses(owner_id=self.owner_id, run_id=self.run_id)
         for row in rows or ():
             if not isinstance(row, Mapping) or str(row.get("status")) != "running":
                 continue
-            dispatch = _dispatch_from_row(self, row)
+            child_id = str(row.get("child_session_id") or "")
+            existing = self.tasks.get(child_id)
+            if existing is not None and not existing.done():
+                continue
+            if not _is_running_work(self, row):
+                continue
+            full_row: Mapping[str, Any] | None = (
+                row
+                if "context_snapshot" in row
+                else await self.store.load_child(
+                    owner_id=self.owner_id,
+                    run_id=self.run_id,
+                    child_session_id=child_id,
+                )
+            )
+            if full_row is None or str(full_row.get("status")) != "running":
+                continue
+            dispatch = _dispatch_from_row(self, full_row)
             if dispatch is not None:
                 _start_child_task(self, *dispatch)
 
@@ -440,10 +481,10 @@ class SubagentHost:
         Child has settled: its notification carries the results not yet read and names
         the Children still running, and the next has a new identity.
         """
-        if self.list_children is None:
+        if self.store is None:
             return ()
-        if self.list_guidance is not None and self.parent_session_id is not None:
-            questions = await self.list_guidance(
+        if self.parent_session_id is not None:
+            questions = await self.store.list_guidance(
                 owner_id=self.owner_id,
                 run_id=self.run_id,
                 parent_session_id=self.parent_session_id.value,
@@ -459,7 +500,7 @@ class SubagentHost:
                         "Reply with reply_subagent using exactly this request_id."
                     )
                     return ((notification_id, content),)
-        rows = await self.list_children(owner_id=self.owner_id, run_id=self.run_id)
+        rows = await self.store.list_child_statuses(owner_id=self.owner_id, run_id=self.run_id)
         grouped: dict[str, list[Mapping[str, Any]]] = {}
         for row in rows or ():
             if not isinstance(row, Mapping):
@@ -491,8 +532,17 @@ class SubagentHost:
         return tuple(notifications)
 
     def notify_parent(self) -> None:
-        """Wake the parent barrier after a durable result or future question write."""
+        """Wake the parent barrier after a durable result, steer, or question write."""
         self._parent_wake.set()
+
+    def cancel_local_task(self, child_session_id: str) -> bool:
+        """Cancel one locally running Child task immediately after durable cancellation."""
+        self._cancel_requested.add(child_session_id)
+        task = self.tasks.get(child_session_id)
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
 
     async def wait_for_activity(self, *, child_id: str | None = None) -> None:
         """Park until durable child work changes; never poll a provider in a loop.
@@ -529,23 +579,23 @@ class SubagentHost:
                 if task is not wake:
                     await task
             return
-        if self.list_children is None:
+        if self.store is None:
             return
-        rows = await self.list_children(owner_id=self.owner_id, run_id=self.run_id)
+        rows = await self.store.list_child_statuses(owner_id=self.owner_id, run_id=self.run_id)
         if any(_is_running_work(self, row) for row in rows or () if isinstance(row, Mapping)):
             raise RuntimeError("accepted Child dispatch lost its reconstructible envelope")
 
     async def has_running_children(self) -> bool:
-        if self.list_children is None:
+        if self.store is None:
             return any(not task.done() for task in self.tasks.values())
-        rows = await self.list_children(owner_id=self.owner_id, run_id=self.run_id)
+        rows = await self.store.list_child_statuses(owner_id=self.owner_id, run_id=self.run_id)
         return any(_is_running_work(self, row) for row in rows or () if isinstance(row, Mapping))
 
     async def stop(self, *, cancel: bool) -> None:
         """Join local tasks, preserving durable work on process detach."""
         child_ids = set(self.tasks)
-        if self.list_children is not None:
-            rows = await self.list_children(owner_id=self.owner_id, run_id=self.run_id)
+        if self.store is not None:
+            rows = await self.store.list_child_statuses(owner_id=self.owner_id, run_id=self.run_id)
             child_ids.update(
                 str(row.get("child_session_id") or "")
                 for row in rows or ()
@@ -577,8 +627,8 @@ class SubagentHost:
                 await asyncio.gather(*closing)
             if await self.has_running_children():
                 raise RuntimeError("cancelled Child Session did not settle")
-        if not cancel and self.release_children is not None:
-            await self.release_children(owner_id=self.owner_id, run_id=self.run_id)
+        if not cancel and self.store is not None:
+            await self.store.release_children(owner_id=self.owner_id, run_id=self.run_id)
         self.tasks.clear()
 
 
@@ -719,29 +769,24 @@ def subagent_tools(
     async def message_child(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
         """Atomically steer a running child or continue a settled one without a status race."""
         args = cast(ChildMessageInput, raw)
-        if (
-            host.steer_child is None and host.continue_child is None
-        ) or host.parent_session_id is None:
+        if host.store is None or host.parent_session_id is None:
             return ToolResult.text("Child messaging is unavailable.", is_error=True)
         if not await _roster_holds(host, args.child_session_id):
             return await _unknown_child(host, args.child_session_id)
-        if host.steer_child is not None:
-            receipt = await host.steer_child(
-                owner_id=host.owner_id,
-                run_id=host.run_id,
-                child_session_id=args.child_session_id,
-                parent_session_id=host.parent_session_id.value,
-                content=args.content,
-                submission_key=f"parent-steer:{runtime.intent_id.value}",
-                origin="parent",
-            )
-            if receipt.get("outcome") == "unknown_child":
-                return await _unknown_child(host, args.child_session_id)
-            if receipt.get("outcome") != "terminal_child" or host.continue_child is None:
-                return ToolResult.text(canonical_json(dict(receipt)))
-        if host.continue_child is None:
-            return ToolResult.text("Child messaging is unavailable.", is_error=True)
-        receipt = await host.continue_child(
+        receipt = await host.store.steer_child(
+            owner_id=host.owner_id,
+            run_id=host.run_id,
+            child_session_id=args.child_session_id,
+            parent_session_id=host.parent_session_id.value,
+            content=args.content,
+            submission_key=f"parent-steer:{runtime.intent_id.value}",
+            origin="parent",
+        )
+        if receipt.get("outcome") == "unknown_child":
+            return await _unknown_child(host, args.child_session_id)
+        if receipt.get("outcome") != "terminal_child":
+            return ToolResult.text(canonical_json(dict(receipt)))
+        receipt = await host.store.continue_child(
             owner_id=host.owner_id,
             run_id=host.run_id,
             child_session_id=args.child_session_id,
@@ -759,11 +804,11 @@ def subagent_tools(
 
     async def reply(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
         args = cast(GuidanceReplyInput, raw)
-        if host.reply_guidance is None or host.parent_session_id is None:
+        if host.store is None or host.parent_session_id is None:
             return ToolResult.text("Child guidance reply is unavailable.", is_error=True)
         if not await _guidance_holds(host, args.request_id):
             return await _unknown_request(host, args.request_id)
-        receipt = await host.reply_guidance(
+        receipt = await host.store.reply_guidance(
             owner_id=host.owner_id,
             run_id=host.run_id,
             request_id=args.request_id,
@@ -779,9 +824,9 @@ def subagent_tools(
     async def read(raw: BaseModel, _runtime: ToolRuntime) -> ToolResult:
         args = cast(ReadSubagentInput, raw)
         await _check_cancelled(host)
-        if host.load_child is None or host.load_transcript is None:
+        if host.store is None:
             return ToolResult.text("Child transcript is unavailable.", is_error=True)
-        row = await host.load_child(
+        row = await host.store.load_child_status(
             owner_id=host.owner_id,
             run_id=host.run_id,
             child_session_id=args.child_session_id,
@@ -790,7 +835,7 @@ def subagent_tools(
             return await _unknown_child(host, args.child_session_id)
         status = str(row.get("status") or "running")
         # One message beyond the page says whether the page is all there is.
-        page = await host.load_transcript(
+        page = await host.store.load_transcript(
             owner_id=host.owner_id,
             run_id=host.run_id,
             session_id=args.child_session_id,
@@ -832,17 +877,10 @@ def child_guidance_tools(*, host: SubagentHost) -> tuple[AgentTool, ...]:
 
     async def ask(raw: BaseModel, runtime: ToolRuntime) -> ToolResult:
         args = cast(AskParentInput, raw)
-        if (
-            host.create_guidance is None
-            or host.load_guidance is None
-            or host.wait_guidance is None
-            or host.expire_guidance is None
-            or host.load_child is None
-            or host.parent_session_id is None
-        ):
+        if host.store is None or host.parent_session_id is None:
             return ToolResult.text("Parent guidance is unavailable.", is_error=True)
         child_id = runtime.execution_scope
-        child = await host.load_child(
+        child = await host.store.load_child_status(
             owner_id=host.owner_id,
             run_id=host.run_id,
             child_session_id=child_id,
@@ -853,7 +891,7 @@ def child_guidance_tools(*, host: SubagentHost) -> tuple[AgentTool, ...]:
         child_epoch = int(child.get("fencing_epoch") or 0)
         request_id = runtime.intent_id.value
         timeout = args.expires_after_seconds or host.guidance_timeout_seconds
-        guidance = await host.create_guidance(
+        guidance = await host.store.create_guidance(
             owner_id=host.owner_id,
             run_id=host.run_id,
             request_id=request_id,
@@ -888,7 +926,7 @@ def child_guidance_tools(*, host: SubagentHost) -> tuple[AgentTool, ...]:
                 return ToolResult.text("Parent guidance request is corrupt.", is_error=True)
             remaining = max(0.0, (expires_at - datetime.now(UTC)).total_seconds())
             if remaining <= 0:
-                await host.expire_guidance(
+                await host.store.expire_guidance(
                     owner_id=host.owner_id,
                     run_id=host.run_id,
                     request_id=request_id,
@@ -896,7 +934,7 @@ def child_guidance_tools(*, host: SubagentHost) -> tuple[AgentTool, ...]:
                     child_operation_id=operation_id,
                     child_fencing_epoch=child_epoch,
                 )
-                guidance = await host.load_guidance(
+                guidance = await host.store.load_guidance(
                     owner_id=host.owner_id, run_id=host.run_id, request_id=request_id
                 )
                 if not isinstance(guidance, Mapping):
@@ -906,16 +944,40 @@ def child_guidance_tools(*, host: SubagentHost) -> tuple[AgentTool, ...]:
 
                     raise LeaseLostError
                 continue
-            guidance = await host.wait_guidance(
-                owner_id=host.owner_id,
-                run_id=host.run_id,
-                request_id=request_id,
-                timeout_seconds=remaining,
-            )
+            async with host.release_slot_while_waiting(child_id):
+                guidance = await host.store.wait_guidance(
+                    owner_id=host.owner_id,
+                    run_id=host.run_id,
+                    request_id=request_id,
+                    timeout_seconds=remaining,
+                )
             if not isinstance(guidance, Mapping):
                 return ToolResult.text("Parent guidance request disappeared.", is_error=True)
 
     return tuple(declaration.bind(ask) for declaration in child_guidance_declarations())
+
+
+def _snapshot_for_child(
+    context_snapshot: ChildContextSnapshot,
+    request: ChildRequest,
+) -> ChildContextSnapshot:
+    """Return a zero-transcript snapshot for ``isolated`` children; full snapshot for ``parent``."""
+    if request.context == "parent":
+        return context_snapshot
+    if (
+        context_snapshot.messages_json == "[]"
+        and context_snapshot.evidence_state_json == "{}"
+        and not context_snapshot.attachment_occurrences
+    ):
+        return context_snapshot
+    return ChildContextSnapshot.from_values(
+        parent_session_id=context_snapshot.parent_session_id,
+        parent_entry_id=context_snapshot.parent_entry_id,
+        depth=context_snapshot.depth,
+        messages=[],
+        evidence_state=None,
+        attachment_occurrences=(),
+    )
 
 
 async def _spawn(
@@ -940,24 +1002,31 @@ async def _spawn(
         )
         for position in range(len(args.children))
     )
+    child_snapshots = tuple(
+        _snapshot_for_child(context_snapshot, request) for request in args.children
+    )
 
     # Every reconstructible envelope commits before any handle becomes visible, and
     # every envelope is built before the first commits: a child that cannot be prepared
     # must not leave its siblings persisted as running with nothing to start them.
-    if host.persist is not None:
+    if host.store is not None:
         if host.prepare_dispatch is None:
             raise RuntimeError("spawn_agent has no durable dispatch envelope builder")
         envelopes = [
             _with_dispatch_state(
-                host.prepare_dispatch(child_id, request, context_snapshot),
+                host.prepare_dispatch(child_id, request, child_snapshot),
                 wake=args.wake,
                 max_turns=request.max_turns,
                 title=request.title,
             )
-            for child_id, request in zip(child_ids, args.children, strict=True)
+            for child_id, request, child_snapshot in zip(
+                child_ids, args.children, child_snapshots, strict=True
+            )
         ]
-        for child_id, request, envelope in zip(child_ids, args.children, envelopes, strict=True):
-            await host.persist(
+        for child_id, request, child_snapshot, envelope in zip(
+            child_ids, args.children, child_snapshots, envelopes, strict=True
+        ):
+            await host.store.persist_child(
                 owner_id=host.owner_id,
                 run_id=host.run_id,
                 child_session_id=child_id.value,
@@ -968,13 +1037,15 @@ async def _spawn(
                 context_mode=request.context,
                 model_role=request.model_role,
                 tools=request.tools,
-                depth=context_snapshot.depth + 1,
-                context_snapshot=context_snapshot.canonical_payload(),
+                depth=child_snapshot.depth + 1,
+                context_snapshot=child_snapshot.canonical_payload(),
                 **envelope,
             )
 
-    for child_id, request in zip(child_ids, args.children, strict=True):
-        _start_child_task(host, child_id, request, runtime.call_id, context_snapshot)
+    for child_id, request, child_snapshot in zip(
+        child_ids, args.children, child_snapshots, strict=True
+    ):
+        _start_child_task(host, child_id, request, runtime.call_id, child_snapshot)
     return _many_result(
         tuple(
             ChildOutcome(
@@ -1053,7 +1124,10 @@ async def _run_one(
     if host.run_child is None:
         raise RuntimeError("spawn_agent has no child runner")
     try:
-        async with host.semaphore():
+        sem = host.semaphore()
+        await sem.acquire()
+        host._held_slots.add(child_id.value)
+        try:
             await _check_cancelled(host)
             outcome = await host.run_child(
                 child_id,
@@ -1061,6 +1135,10 @@ async def _run_one(
                 parent_call_id,
                 context_snapshot,
             )
+        finally:
+            if child_id.value in host._held_slots:
+                host._held_slots.discard(child_id.value)
+                sem.release()
     except RunCancellationObserved as exc:
         await _finish_cancelled_child(host, child_id.value)
         raise _ParentRunCancelled from exc
@@ -1096,8 +1174,8 @@ async def _finish_outcome(
     child_id: str,
     outcome: ChildOutcome,
 ) -> ChildOutcome:
-    if host.finish_child is not None:
-        committed = await host.finish_child(
+    if host.store is not None:
+        committed = await host.store.finish_child(
             owner_id=host.owner_id,
             run_id=host.run_id,
             child_session_id=child_id,
@@ -1171,8 +1249,16 @@ def _dispatch_from_row(
 
 
 def _is_running_work(host: SubagentHost, row: Mapping[str, Any]) -> bool:
-    """Return whether one roster row is reconstructible running Child work."""
-    return str(row.get("status")) == "running" and _dispatch_from_row(host, row) is not None
+    """Return whether one roster or slim status row is reconstructible running Child work."""
+    if str(row.get("status")) != "running":
+        return False
+    if "has_dispatch_envelope" in row:
+        if not bool(row.get("has_dispatch_envelope")):
+            return False
+        if host.parent_session_id is None:
+            return False
+        return str(row.get("envelope_parent_session_id") or "") == host.parent_session_id.value
+    return _dispatch_from_row(host, row) is not None
 
 
 async def _check_cancelled(host: SubagentHost) -> None:
@@ -1187,9 +1273,9 @@ async def _check_cancelled(host: SubagentHost) -> None:
 async def _request_child_cancel(host: SubagentHost, child_id: str) -> None:
     """Persist cancellation intent without revoking the active Child writer."""
     host._cancel_requested.add(child_id)
-    if host.request_cancel is None:
+    if host.store is None:
         return
-    requested = await host.request_cancel(
+    requested = await host.store.request_cancel(
         owner_id=host.owner_id,
         run_id=host.run_id,
         child_session_id=child_id,
@@ -1209,7 +1295,7 @@ async def _cancel_child(host: SubagentHost, child_id: str) -> ChildOutcome:
         task.cancel()
         try:
             outcome = await task
-            if host.load_child is None:
+            if host.store is None:
                 return outcome
             current = await _status(host, child_id)
             if current.status != "running":
@@ -1218,7 +1304,7 @@ async def _cancel_child(host: SubagentHost, child_id: str) -> ChildOutcome:
             # Cancellation before coroutine entry leaves the durable request for
             # the reconstructed closure path below.
             pass
-    if host.request_cancel is None:
+    if host.store is None:
         return await _finish_cancelled_child(host, child_id)
     host.tasks.pop(child_id, None)
     await host.restore_pending()
@@ -1238,8 +1324,8 @@ async def _finish_cancelled_child(host: SubagentHost, child_id: str) -> ChildOut
         summary="Child session cancelled.",
         child_session_id=child_id,
     )
-    if host.finish_child is not None:
-        committed = await host.finish_child(
+    if host.store is not None:
+        committed = await host.store.finish_child(
             owner_id=host.owner_id,
             run_id=host.run_id,
             child_session_id=child_id,
@@ -1261,9 +1347,9 @@ async def _finish_cancelled_child(host: SubagentHost, child_id: str) -> ChildOut
 
 
 async def _load_terminal_child(host: SubagentHost, child_id: str) -> ChildOutcome | None:
-    if host.load_child is None:
+    if host.store is None:
         return None
-    row = await host.load_child(
+    row = await host.store.load_child_status(
         owner_id=host.owner_id,
         run_id=host.run_id,
         child_session_id=child_id,
@@ -1291,8 +1377,8 @@ async def _roster_status(host: SubagentHost, child_id: str) -> tuple[ChildOutcom
 
     None means the Run has no such Child, which is not the same as a Child that failed.
     """
-    if host.load_child is not None:
-        row = await host.load_child(
+    if host.store is not None:
+        row = await host.store.load_child_status(
             owner_id=host.owner_id,
             run_id=host.run_id,
             child_session_id=child_id,
@@ -1330,20 +1416,20 @@ async def _roster_status(host: SubagentHost, child_id: str) -> tuple[ChildOutcom
 
 
 async def _roster_holds(host: SubagentHost, child_id: str) -> bool:
-    """Whether the roster has the Child; true when the host cannot look it up."""
-    if host.load_child is None:
+    """Whether the roster has the Child."""
+    if host.store is None:
         return True
-    row = await host.load_child(
+    row = await host.store.load_child_status(
         owner_id=host.owner_id, run_id=host.run_id, child_session_id=child_id
     )
     return row is not None
 
 
 async def _guidance_holds(host: SubagentHost, request_id: str) -> bool:
-    """Whether the Run has the request, replied to or not; true when the host cannot look it up."""
-    if host.load_guidance is None:
+    """Whether the Run has the request, replied to or not."""
+    if host.store is None:
         return True
-    row = await host.load_guidance(
+    row = await host.store.load_guidance(
         owner_id=host.owner_id, run_id=host.run_id, request_id=request_id
     )
     return row is not None
@@ -1357,11 +1443,11 @@ def _id_list(ids: tuple[str, ...]) -> str:
 
 async def _unknown_child(host: SubagentHost, child_id: str) -> ToolResult:
     """Refuse a child id this Run never issued, naming the ids it did."""
-    if host.list_children is None:
+    if host.store is None:
         known = tuple(dict.fromkeys((*host.tasks, *host.outcomes, *host.parent_call_ids)))
     else:
         parent = host.parent_session_id.value if host.parent_session_id is not None else None
-        rows = await host.list_children(owner_id=host.owner_id, run_id=host.run_id)
+        rows = await host.store.list_child_statuses(owner_id=host.owner_id, run_id=host.run_id)
         known = tuple(
             child
             for row in rows or ()
@@ -1473,9 +1559,9 @@ async def _pending_guidance(
     child_id: str | None = None,
 ) -> tuple[Mapping[str, Any], ...]:
     """The questions the parent owes an answer, of one child or of every child."""
-    if host.list_guidance is None or host.parent_session_id is None:
+    if host.store is None or host.parent_session_id is None:
         return ()
-    questions = await host.list_guidance(
+    questions = await host.store.list_guidance(
         owner_id=host.owner_id,
         run_id=host.run_id,
         parent_session_id=host.parent_session_id.value,
@@ -1490,9 +1576,9 @@ async def _pending_guidance(
 
 async def _unread_siblings(host: SubagentHost, child_id: str) -> tuple[ChildOutcome, ...]:
     """The settled results of every child but ``child_id`` that the parent has not read."""
-    if host.list_children is None:
+    if host.store is None:
         return ()
-    rows = await host.list_children(owner_id=host.owner_id, run_id=host.run_id)
+    rows = await host.store.list_child_statuses(owner_id=host.owner_id, run_id=host.run_id)
     return _unread(
         host,
         _settled_results(
@@ -1553,15 +1639,57 @@ def _single_result(outcome: ChildOutcome) -> ToolResult:
     return _many_result((outcome,))
 
 
+def _bounded_batch_summaries(
+    outcomes: tuple[ChildOutcome, ...],
+    *,
+    max_total_chars: int = _MAX_MANY_RESULT_SUMMARY_CHARS,
+    min_per_child_chars: int = _MIN_PER_CHILD_SUMMARY_CHARS,
+) -> list[str]:
+    """Keep single results untouched; water-fill truncate oversized multi-child batches."""
+    summaries = [outcome.summary.strip() or "(no summary)" for outcome in outcomes]
+    if len(outcomes) <= 1 or sum(len(text) for text in summaries) <= max_total_chars:
+        return summaries
+    remaining_budget = max_total_chars
+    order = sorted(range(len(summaries)), key=lambda idx: len(summaries[idx]))
+    caps: dict[int, int] = {}
+    for position, idx in enumerate(order):
+        share = max(min_per_child_chars, remaining_budget // (len(order) - position))
+        length = len(summaries[idx])
+        if length <= share:
+            caps[idx] = length
+            remaining_budget = max(0, remaining_budget - length)
+        else:
+            caps[idx] = share
+            remaining_budget = max(0, remaining_budget - share)
+    bounded: list[str] = []
+    for idx, (outcome, text) in enumerate(zip(outcomes, summaries, strict=True)):
+        cap = caps[idx]
+        if len(text) <= cap:
+            bounded.append(text)
+            continue
+        cut = cap
+        min_break = int(cap * 0.8)
+        for sep in ("\n", " "):
+            boundary = text.rfind(sep, min_break, cap)
+            if boundary > 0:
+                cut = boundary
+                break
+        prefix = text[:cut].rstrip()
+        omitted = len(text) - len(prefix)
+        bounded.append(
+            f"{prefix}\n[truncated {omitted} chars; call "
+            f'read_subagent(child_session_id="{outcome.child_session_id}") for the full report]'
+        )
+    return bounded
+
+
 def _many_result(outcomes: tuple[ChildOutcome, ...]) -> ToolResult:
     lines: list[str] = []
     children: list[dict[str, Any]] = []
     inclusive_usage: dict[str, int] = {}
-    for outcome in outcomes:
-        lines.append(
-            f"Child {outcome.child_session_id} [{outcome.status}]: "
-            f"{outcome.summary.strip() or '(no summary)'}"
-        )
+    summaries = _bounded_batch_summaries(outcomes)
+    for outcome, summary in zip(outcomes, summaries, strict=True):
+        lines.append(f"Child {outcome.child_session_id} [{outcome.status}]: {summary}")
         if outcome.handles:
             lines.extend(f"- merged {item}" for item in outcome.handles)
         if outcome.usage:

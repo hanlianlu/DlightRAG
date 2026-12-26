@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Collection
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -162,14 +163,21 @@ class _Memory:
     refuse: bool = False
     candidates: tuple[MemoryRecord, ...] = ()
     standing_records: tuple[MemoryRecord, ...] = ()
+    fact_records: tuple[MemoryRecord, ...] = ()
+    search_by_query: dict[str, tuple[MemoryRecord, ...]] = field(default_factory=dict)
     own: tuple[MemoryRecord, ...] = ()
     answer_run_own: tuple[MemoryRecord, ...] = ()
     profile_records: tuple[MemoryRecord, ...] = ()
+    consolidated_ids: set[str] = field(default_factory=set)
+    lock_available: bool = True
+    lock_acquires: int = 0
     after_apply: Callable[[], None] | None = None
     queries: list[str] = field(default_factory=list)
 
     async def search(self, *, owner_id: str, query: str, limit: int) -> tuple[MemoryRecord, ...]:
         self.queries.append(query)
+        if query in self.search_by_query:
+            return self.search_by_query[query][:limit]
         return self.candidates
 
     async def standing(
@@ -177,10 +185,34 @@ class _Memory:
     ) -> tuple[MemoryRecord, ...]:
         return self.standing_records[:limit]
 
+    async def facts(self, *, owner_id: str, limit: int = 40) -> tuple[MemoryRecord, ...]:
+        return self.fact_records[:limit]
+
     async def browse(
         self, *, owner_id: str, cursor: Any = None, limit: int = 100
-    ) -> tuple[tuple[MemoryRecord, ...], None]:
-        return self.profile_records[:limit], None
+    ) -> tuple[tuple[MemoryRecord, ...], Any]:
+        start = 0 if cursor is None else int(cursor[1])
+        page = self.profile_records[start : start + limit]
+        next_offset = start + len(page)
+        next_cursor = (None, str(next_offset)) if next_offset < len(self.profile_records) else None
+        return page, next_cursor
+
+    async def consolidation_counts(self, *, owner_id: str) -> tuple[int, int]:
+        active = len(self.profile_records)
+        unconsolidated = sum(
+            1 for record in self.profile_records if record.memory_id not in self.consolidated_ids
+        )
+        return active, unconsolidated
+
+    async def mark_consolidated(self, *, owner_id: str, memory_ids: Collection[str]) -> int:
+        before = len(self.consolidated_ids)
+        self.consolidated_ids.update(memory_ids)
+        return len(self.consolidated_ids) - before
+
+    @asynccontextmanager
+    async def consolidation_lock(self, *, owner_id: str) -> AsyncIterator[bool]:
+        self.lock_acquires += 1
+        yield self.lock_available
 
     async def session_records(self, *, owner_id: str, session_id: str, origin_kind: str):
         if origin_kind == "answer_run":
@@ -196,10 +228,10 @@ class _Memory:
         if self.after_apply is not None:
             self.after_apply()
         return MemoryOperationReceipt(
-            change_id="c",
+            change_id=f"c-{len(self.applied)}",
             action=operation.action,
             outcome="changed",
-            memory_ids=("m",),
+            memory_ids=(f"m-{len(self.applied)}",),
             provenance=operation.provenance,
         )
 
@@ -1651,3 +1683,323 @@ def test_memory_exact_match_always_outranks_multi_leg_non_exact() -> None:
         ]
     )
     assert [record.memory_id for record in ranked] == ["mem-exact", "mem-other"]
+
+
+def _fact(memory_id: str, body: str) -> MemoryRecord:
+    return MemoryRecord(
+        owner_id=OWNER,
+        memory_id=memory_id,
+        kind="fact",
+        body=body,
+        provenance=MemoryProvenance(origin_kind="session_pass", origin_id="p-1"),
+    )
+
+
+async def test_judge_retrieves_unseen_active_facts_by_proposed_claim_and_supersedes() -> None:
+    berlin = _fact("mem-berlin", "Lives in Berlin.")
+    store = _Store(turns=_turns("I moved to Munich last week.", "Congrats on the move!"))
+    # Raw prompt search finds nothing (low lexical overlap); claim search on the proposed fact
+    # body discovers "Lives in Berlin.".
+    memory = _Memory(
+        candidates=(),
+        search_by_query={"The owner lives in Munich.": (berlin,)},
+    )
+    model = _Model(
+        [
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="add",
+                        kind="fact",
+                        body="The owner lives in Munich.",
+                    )
+                ]
+            ),
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="update",
+                        kind="fact",
+                        body="The owner lives in Munich.",
+                        targets=[1],
+                    )
+                ]
+            ),
+        ]
+    )
+
+    assert await _run(_pass(store, memory, model=model)) == "applied"
+
+    assert len(model.asked) == 2
+    assert "Lives in Berlin." not in model.asked[0][1]["content"]
+    assert "[1] (fact) Lives in Berlin." in model.asked[1][1]["content"]
+    assert "The owner lives in Munich." in memory.queries
+    (operation,) = memory.applied
+    assert operation.action == "remember"
+    assert operation.supersedes_id == "mem-berlin"
+    assert operation.body == "The owner lives in Munich."
+
+
+async def test_judge_skips_second_call_when_all_related_facts_were_already_shown() -> None:
+    berlin = _fact("mem-berlin", "Lives in Berlin.")
+    store = _Store(turns=_turns("I still live in Berlin and work on AI.", "Got it."))
+    memory = _Memory(
+        candidates=(berlin,),
+        fact_records=(berlin,),
+        search_by_query={"The owner works on AI.": (berlin,)},
+    )
+    model = _Model(
+        [
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="add",
+                        kind="fact",
+                        body="The owner works on AI.",
+                    )
+                ]
+            )
+        ]
+    )
+
+    assert await _run(_pass(store, memory, model=model)) == "applied"
+
+    assert len(model.asked) == 1
+    assert [operation.body for operation in memory.applied] == ["The owner works on AI."]
+
+
+async def test_judge_does_not_fire_second_call_for_unrelated_existing_facts() -> None:
+    unrelated_facts = tuple(_fact(f"mem-unrelated-{i}", f"Unrelated fact {i}.") for i in range(40))
+    store = _Store(turns=_turns("I use Neovim for Rust.", "Nice editor choice."))
+    # Claim search finds nothing related; unrelated recent facts must NOT trigger a 2nd LLM call.
+    memory = _Memory(
+        candidates=(),
+        fact_records=unrelated_facts,
+        search_by_query={"The owner uses Neovim for Rust.": ()},
+    )
+    model = _Model(
+        [
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="add",
+                        kind="fact",
+                        body="The owner uses Neovim for Rust.",
+                    )
+                ]
+            )
+        ]
+    )
+
+    assert await _run(_pass(store, memory, model=model)) == "applied"
+
+    assert len(model.asked) == 1
+    assert [operation.body for operation in memory.applied] == ["The owner uses Neovim for Rust."]
+
+
+async def test_consolidate_profile_substitutes_fused_anchor_into_subsequent_batches() -> None:
+    # 135 preferences: Batch 0 fuses anchor mem-000 + mem-001 -> m-1.
+    # Batch 1 (overlapping anchor batch) must receive m-1 in place of mem-000/mem-001.
+    records = tuple(_mem(f"mem-{idx:03d}", f"Preference number {idx}.") for idx in range(135))
+    model = _Model(
+        [
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="fuse",
+                        kind="preference",
+                        body="Merged anchor preference 0 and 1.",
+                        targets=[1, 2],
+                    )
+                ]
+            ),
+            # Batch 1 sees handle 1 = "Merged anchor preference 0 and 1." (m-1),
+            # handles 2..19 = mem-002..mem-019, handle 20 = mem-100.
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="fuse",
+                        kind="preference",
+                        body="Merged anchor with tail 100.",
+                        targets=[1, 20],
+                    )
+                ]
+            ),
+        ]
+    )
+    memory = _Memory(profile_records=records)
+    session_pass = _pass(_Store(), memory, model=model)
+
+    settled = await session_pass.consolidate_profile(owner_id=OWNER, run_id=RUN)
+
+    assert settled == 2
+    assert len(model.asked) == 2
+    assert "Merged anchor preference 0 and 1." in model.asked[1][1]["content"]
+    assert "Preference number 0." not in model.asked[1][1]["content"]
+    assert "Preference number 1." not in model.asked[1][1]["content"]
+    assert memory.applied[1].action == "fuse"
+    assert memory.applied[1].source_ids == ("m-1", "mem-100")
+
+
+async def test_consolidate_profile_reaches_tail_unconsolidated_records_beyond_820() -> None:
+    # 900 already-consolidated unscoped preferences + 6 unconsolidated scoped experiences.
+    consolidated = tuple(_mem(f"old-{idx:03d}", f"Old rule {idx}.") for idx in range(900))
+    unconsolidated = tuple(
+        MemoryRecord(
+            owner_id=OWNER,
+            memory_id=f"new-{idx}",
+            kind="experience",
+            body=f"Tail unconsolidated experience {idx}.",
+            provenance=MemoryProvenance(origin_kind="session_pass", origin_id="p-tail"),
+            scope="report-writing",
+        )
+        for idx in range(6)
+    )
+
+    class _PrioritizingMemory(_Memory):
+        async def consolidation_records(
+            self, *, owner_id: str, limit: int = 1000
+        ) -> tuple[tuple[MemoryRecord, ...], frozenset[str]]:
+            del owner_id
+            uncons = [
+                record
+                for record in self.profile_records
+                if record.memory_id not in self.consolidated_ids
+            ]
+            cons = [
+                record
+                for record in self.profile_records
+                if record.memory_id in self.consolidated_ids
+            ]
+            ordered = tuple((uncons + cons)[:limit])
+            return ordered, frozenset(record.memory_id for record in uncons)
+
+    memory = _PrioritizingMemory(
+        profile_records=(*consolidated, *unconsolidated),
+        consolidated_ids={record.memory_id for record in consolidated},
+    )
+    model = _Model([ConsolidationVerdict()])
+    session_pass = _pass(_Store(), memory, model=model)
+
+    await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN)
+
+    # All 6 tail unconsolidated records are reached and stamped in 1 batch (not 10 wasted batches).
+    assert len(model.asked) == 1
+    assert "Tail unconsolidated experience 0." in model.asked[0][1]["content"]
+    assert await memory.consolidation_counts(owner_id=OWNER) == (906, 0)
+    # Subsequent call sees 0 unconsolidated and makes 0 LLM calls.
+    await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN)
+    assert len(model.asked) == 1
+
+
+async def test_consolidate_profile_paginates_past_100_records_and_stamps_consolidated() -> None:
+    # 135 preferences: exceeds the 100-record single page cap. Duplicates sit past record 100.
+    records = tuple(_mem(f"mem-{idx:03d}", f"Preference number {idx}.") for idx in range(135))
+    model = _Model(
+        [
+            # Batch 1 (0..99): clean
+            ConsolidationVerdict(),
+            # Batch 2 (0..19 anchor + 100..134 tail): fuses mem-000 (handle 1) and mem-120 (handle 41)
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="fuse",
+                        kind="preference",
+                        body="Merged preference 0 and 120.",
+                        targets=[1, 41],
+                    )
+                ]
+            ),
+        ]
+    )
+    memory = _Memory(profile_records=records)
+    session_pass = _pass(_Store(), memory, model=model)
+
+    settled = await session_pass.consolidate_profile(owner_id=OWNER, run_id=RUN)
+
+    assert settled == 1
+    assert len(model.asked) == 2
+    assert "Preference number 120." in model.asked[1][1]["content"]
+    (operation,) = memory.applied
+    assert operation.action == "fuse"
+    assert operation.source_ids == ("mem-000", "mem-120")
+    # The retired tail source was never stamped consolidated, while surviving tail records
+    # beyond index 100 and the newly created fused record are stamped consolidated.
+    assert "mem-120" not in memory.consolidated_ids
+    assert "mem-134" in memory.consolidated_ids
+    assert "m-1" in memory.consolidated_ids
+
+
+async def test_maybe_consolidate_profile_respects_durable_counts_and_cross_process_lock() -> None:
+    from dlightrag.application.memory.session_pass import (
+        PROFILE_CONSOLIDATION_EVERY_ADDS,
+        PROFILE_CONSOLIDATION_MIN_RECORDS,
+    )
+
+    records = tuple(
+        _mem(f"mem-{idx}", f"Preference {idx}.") for idx in range(PROFILE_CONSOLIDATION_MIN_RECORDS)
+    )
+    # Only 4 unconsolidated (< 5): skips without acquiring lock or calling model.
+    memory = _Memory(
+        profile_records=records,
+        consolidated_ids={
+            record.memory_id for record in records[PROFILE_CONSOLIDATION_EVERY_ADDS - 1 :]
+        },
+    )
+    model = _Model([ConsolidationVerdict()])
+    session_pass = _pass(_Store(), memory, model=model)
+    assert await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN) == 0
+    assert memory.lock_acquires == 0
+    assert model.asked == []
+
+    # Now 5 unconsolidated, but another replica holds the lock: 0 model calls.
+    memory.consolidated_ids = {
+        record.memory_id for record in records[PROFILE_CONSOLIDATION_EVERY_ADDS:]
+    }
+    memory.lock_available = False
+    assert await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN) == 0
+    assert memory.lock_acquires == 1
+    assert model.asked == []
+
+    # Lock free: consolidates once, marks records consolidated, and a second call skips.
+    memory.lock_available = True
+    assert await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN) == 0
+    assert len(model.asked) == 1
+    assert len(memory.consolidated_ids) == PROFILE_CONSOLIDATION_MIN_RECORDS
+    assert await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN) == 0
+    assert len(model.asked) == 1
+
+
+async def test_runner_triggers_durable_consolidation_for_direct_tool_writes() -> None:
+    from dlightrag.application.memory.session_pass import PROFILE_CONSOLIDATION_MIN_RECORDS
+
+    records = tuple(
+        _mem(f"mem-{idx}", f"Preference {idx}.") for idx in range(PROFILE_CONSOLIDATION_MIN_RECORDS)
+    )
+    store = _Store(turns=_turns("Just checking.", "Done."))
+    # Session Pass itself writes nothing (empty verdict), simulating direct memory_remember writes
+    # already stored in PostgreSQL with consolidated_at IS NULL.
+    memory = _Memory(profile_records=records)
+    model = _Model(
+        [
+            ConsolidationVerdict(),
+            ConsolidationVerdict(
+                writes=[
+                    VerdictWrite(
+                        action="fuse",
+                        kind="preference",
+                        body="Merged direct tool writes.",
+                        targets=[1, 2],
+                    )
+                ]
+            ),
+        ]
+    )
+    runner = SessionMemoryPassRunner(session_pass=_pass(store, memory, model=model), store=store)
+    runner.run_settled(_settled("answer-1"))
+    await _until(lambda: len(memory.applied) == 1)
+    await runner.aclose()
+
+    assert len(model.asked) == 2
+    assert memory.applied[0].action == "fuse"
+    assert memory.applied[0].source_ids == ("mem-0", "mem-1")

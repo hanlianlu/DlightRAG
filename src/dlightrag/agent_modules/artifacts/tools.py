@@ -11,7 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dlightrag.agent_modules.artifacts.publication import (
     ArtifactValidationError,
-    artifact_closure,
     artifact_link,
     prepare_artifact_attachment,
     run_artifact_check,
@@ -43,9 +42,12 @@ from dlightrag.engine.agent.sealed_artifact import (
 )
 from dlightrag.engine.agent.skill_delivery import ChangedFile, DeliveryLedger, PageProvenance
 from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
-from dlightrag.engine.agent.skill_reads import FACT_SEALED_SKILL
+from dlightrag.engine.agent.skill_reads import (
+    FACT_ATTACHED_DIGEST,
+    FACT_ATTACHED_FILE,
+    FACT_SEALED_SKILL,
+)
 from dlightrag.engine.agent.tools.contracts import (
-    TOOL_PROGRESS_FACT_MAX_CHARS,
     AdmittedBytesReader,
     AgentspaceInventoryFacts,
     AgentspacePathFact,
@@ -339,16 +341,11 @@ def attach_artifact_tool(
             unjudged = None
             if sealed_artifacts:
                 # Inside the same hold: the gate must judge the bytes the check accepted, not a
-                # later read of the root a parallel tool could have replaced. A read that fails
-                # after the check already read the file is a host fault; under a reserved name it
-                # is a refusal, not a way around the gate.
+                # later read a parallel tool could have changed. A read that fails after the check
+                # already read the file is a host fault; under a reserved name it is a refusal,
+                # not a way around the gate.
                 names = {contract.name.casefold() for contract in sealed_artifacts}
-                closure = artifact_closure(
-                    artifacts_root,
-                    (attachment.relative_path, *attachment.sources),
-                    limits=limits,
-                )
-                for relative in closure:
+                for relative, digest in attachment.files.items():
                     suffix = PurePosixPath(relative).suffix.lower()
                     if PurePosixPath(relative).name.casefold() not in names and suffix != ".zip":
                         continue
@@ -361,17 +358,14 @@ def attach_artifact_tool(
                             relative, sealed_artifacts, UNREADABLE
                         )
                         continue
-                    if (
-                        relative == attachment.relative_path
-                        and hashlib.sha256(data).hexdigest() != attachment.content_digest
-                    ):
+                    if hashlib.sha256(data).hexdigest() != digest:
                         unjudged = unjudged or attest_refused(relative, sealed_artifacts, CHANGED)
                         continue
                     sealed_candidates.append((relative, data))
         if unjudged is not None:
             return refuse(unjudged)
         refused = None
-        attested: set[str] = set()
+        attested: dict[str, str] = {}
         for relative, data in sealed_candidates:
             # The gate is a small read-only Skill script over a temporary copy of the bytes; it
             # answers for the bytes, so a later turn re-attaching an already sealed Artifact gets
@@ -388,20 +382,29 @@ def attach_artifact_tool(
             if not verdict.sealed:
                 refused = verdict
                 break
-            attested.add(verdict.skill)
+            attested[relative] = verdict.skill
         if refused is not None:
             return refuse(refused)
-        sealed = ",".join(sorted(attested))
-        if sealed and len(sealed) <= TOOL_PROGRESS_FACT_MAX_CHARS:
-            # Only a live update reaches the durable ``tool_progress`` event (the settlement carries
-            # none of the result's facts), and that event is the one record a resumed attempt's
-            # ledger can read the gate's conclusion back from.
-            await runtime.emit_update(ToolResult.text("", details={FACT_SEALED_SKILL: sealed}))
-        if delivery_ledger is not None:
-            for skill in attested:
+        for relative, digest in attachment.files.items():
+            resource_id, skill = artifact_resource_id(relative), attested.get(relative)
+            # Only a live update reaches the durable ``tool_progress`` event, and that event is the
+            # record settlement holds the published bytes to and a resumed attempt's ledger reads
+            # the gate's conclusion back from. A file it fails to record does not publish, the root
+            # excepted, whose row carries its digest too.
+            await runtime.emit_update(
+                ToolResult.text(
+                    "",
+                    details={
+                        FACT_ATTACHED_FILE: resource_id,
+                        FACT_ATTACHED_DIGEST: digest,
+                        **({FACT_SEALED_SKILL: skill} if skill else {}),
+                    },
+                )
+            )
+            if skill and delivery_ledger is not None:
                 # A gate attestation is stronger evidence than this attempt's own load history, so
                 # the reader's label can follow the fact instead of an older attempt's missing read.
-                delivery_ledger.record_sealed_attestation(skill)
+                delivery_ledger.record_sealed_attestation(skill, resource_id)
         link = artifact_link(attachment)
         resource_id = artifact_resource_id(attachment.relative_path)
         read_call = artifact_read_call(attachment.relative_path)

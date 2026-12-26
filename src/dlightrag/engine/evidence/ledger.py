@@ -161,6 +161,14 @@ class EvidenceLedger:
         #: Where each in-flight Effect Intent's freeze began, so re-executing that
         #: intent reproduces the same bytes instead of reporting nothing new.
         self._intent_marks: dict[str, dict[str, int]] = {}
+        #: Monotonic counter incremented on every durable ledger mutation so settlement can
+        #: skip redundant JSON serialization and SHA-256 hashing on untouched tool calls.
+        self._generation: int = 0
+
+    @property
+    def generation(self) -> int:
+        """Monotonic revision of durable evidence state; increments on every durable mutation."""
+        return self._generation
 
     @property
     def passages(self) -> Sequence[PassageItem]:
@@ -209,6 +217,7 @@ class EvidenceLedger:
                 return
             reach = replace(reach, given_urls=tuple(sorted(addresses - {reach.url})))
         self._reaches[key] = reach
+        self._generation += 1
 
     def note_materialized(self, workspace_path: str, reach: SourceReach) -> None:
         """Record that ``workspace_path`` holds a materialized copy of ``reach``.
@@ -220,7 +229,10 @@ class EvidenceLedger:
         path = workspace_path.strip()
         if not path:
             return
+        if self._materialized.get(path) == reach:
+            return
         self._materialized[path] = reach
+        self._generation += 1
 
     def materialized_reaches(self) -> Mapping[str, SourceReach]:
         """Workspace relative paths known to hold materialized copies of public sources."""
@@ -241,9 +253,15 @@ class EvidenceLedger:
         """
         passages, _, _, reaches, materialized, prior_session = _decode_state(state)
         inherited = merge_source_accesses(prior_session, source_accesses(passages, reaches))
-        self._session_accesses = merge_source_accesses(self._session_accesses, inherited)
+        updated_accesses = merge_source_accesses(self._session_accesses, inherited)
+        changed = updated_accesses != self._session_accesses
+        self._session_accesses = updated_accesses
         for path, reach in materialized.items():
-            self._materialized.setdefault(path, reach)
+            if path not in self._materialized:
+                self._materialized[path] = reach
+                changed = True
+        if changed:
+            self._generation += 1
 
     def pending_row_count(self) -> int:
         """Return how many admitted items no Tool result has frozen yet, and one would render."""
@@ -323,6 +341,7 @@ class EvidenceLedger:
         # the pictures it held are gone with the process that held them.
         self._shown = self._lengths()
         self._pending_images = []
+        self._generation += 1
 
     def merge_child_state(
         self,
@@ -415,6 +434,8 @@ class EvidenceLedger:
                 self._named.add(identity)
             (self._entities if item.kind == "entity" else self._relationships).append(item)
             counts[item.kind] += 1
+        if new_chunks or counts["entity"] or counts["relationship"]:
+            self._generation += 1
         return EvidenceDelta(
             new_chunks=new_chunks,
             new_entities=counts["entity"],

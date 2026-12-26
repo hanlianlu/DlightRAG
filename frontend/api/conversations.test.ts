@@ -10,6 +10,7 @@ import {
   forkAnswerRun,
   getAnswerRunChild,
   getAnswerRunChildrenPage,
+  getAnswerStepSearch,
   getArtifactTextAt,
   getConversationHistory,
   createConversation,
@@ -754,4 +755,92 @@ test('every command carries the zone this browser is in, as an answer does', asy
   // What Intl resolves in this environment, which is what a browser would send.
   assert.equal(posted[0]?.timezone, browserTimeZone());
   assert.equal(typeof posted[0]?.timezone, 'string');
+});
+
+test('conversationSummary preserves explicit null goalPhase and goalObjective when cleared', async () => {
+  globalThis.fetch = async () => Response.json({
+    items: [
+      {
+        conversation_id: 'c-active',
+        title: 'Active',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+        goal_phase: 'active',
+        goal_objective: 'Track Q4',
+      },
+      {
+        conversation_id: 'c-cleared',
+        title: 'Cleared',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+        goal_phase: null,
+        goal_objective: null,
+      },
+    ],
+    next_cursor: null,
+  });
+
+  const page = await listConversations();
+  assert.equal(page.items[0]?.goalPhase, 'active');
+  assert.equal(page.items[0]?.goalObjective, 'Track Q4');
+  assert.equal(page.items[1]?.goalPhase, null);
+  assert.equal(page.items[1]?.goalObjective, null);
+  assert.equal('goalPhase' in page.items[1]!, true);
+  assert.equal('goalObjective' in page.items[1]!, true);
+});
+
+test('getAnswerStepSearch parses optional snippet and agent_counts and defaults gracefully when absent', async () => {
+  globalThis.fetch = async () => Response.json({
+    run_id: 'run-1',
+    steps: [
+      {
+        agent: 'main',
+        agent_label: 'main',
+        at: '2026-01-01T00:00:00Z',
+        kind: 'tool',
+        sequence: 3,
+        name: 'read',
+        subject: 'report.pdf',
+        outcome: 'succeeded',
+        duration_ms: 42,
+        excerpt: 'Line 1 header',
+        snippet: '…line 42 mentions covenant cap…',
+        marks: [],
+      },
+      {
+        agent: 'child-1',
+        agent_label: 'Analyst',
+        at: '2026-01-01T00:01:00Z',
+        kind: 'say',
+        sequence: 4,
+        name: null,
+        subject: null,
+        outcome: null,
+        duration_ms: null,
+        excerpt: 'Fallback excerpt only',
+        marks: [],
+      },
+    ],
+    next_before: 'cursor-1',
+    matched: 5,
+    terms: ['covenant'],
+    match: 'all',
+    agent_counts: {main: 1, 'child-1': 1, 'child-2': 3},
+  });
+
+  const withExtras = await getAnswerStepSearch('run-1', 'covenant', null, new AbortController().signal);
+  assert.equal(withExtras.steps[0]?.snippet, '…line 42 mentions covenant cap…');
+  assert.equal(withExtras.steps[1]?.snippet, null);
+  assert.deepEqual(withExtras.agentCounts, {main: 1, 'child-1': 1, 'child-2': 3});
+
+  globalThis.fetch = async () => Response.json({
+    run_id: 'run-1',
+    steps: [],
+    next_before: null,
+    matched: 0,
+    terms: [],
+    match: 'all',
+  });
+  const withoutExtras = await getAnswerStepSearch('run-1', 'none', null, new AbortController().signal);
+  assert.equal(withoutExtras.agentCounts, null);
 });

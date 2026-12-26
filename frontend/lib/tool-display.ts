@@ -13,6 +13,8 @@ const MCP_TOOL_PREFIX = 'mcp_';
 /** Progressive verbs for tools currently running (live status bar and in-flight steps). */
 const TOOL_VERBS: Record<string, string> = {
   search_knowledge_base: 'Searching the knowledge base',
+  read_corpus_passage: 'Reading surrounding passages',
+  ask_user: 'Waiting for your reply',
   search_web: 'Searching the web',
   read: 'Reading a document',
   read_resource: 'Reading a document',
@@ -28,6 +30,7 @@ const TOOL_VERBS: Record<string, string> = {
   find: 'Finding files',
   ls: 'Listing files',
   load_skill: 'Loading skill',
+  load_tools: 'Loading tools',
   publish_skill: 'Publishing skill',
   delete_skill: 'Removing skill',
   set_skill_enabled: 'Updating skill',
@@ -49,6 +52,8 @@ const TOOL_VERBS: Record<string, string> = {
 /** Concise action labels for settled (completed or failed) tool steps in traces, findings, and search. */
 const TOOL_ACTION_LABELS: Record<string, string> = {
   search_knowledge_base: 'Search knowledge base',
+  read_corpus_passage: 'Read corpus passage',
+  ask_user: 'Ask user',
   search_web: 'Web search',
   read: 'Read document',
   read_resource: 'Read document',
@@ -64,6 +69,7 @@ const TOOL_ACTION_LABELS: Record<string, string> = {
   find: 'Find files',
   ls: 'List files',
   load_skill: 'Load skill',
+  load_tools: 'Load tools',
   publish_skill: 'Publish skill',
   delete_skill: 'Remove skill',
   set_skill_enabled: 'Update skill',

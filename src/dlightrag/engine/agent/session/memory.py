@@ -21,7 +21,10 @@ from dlightrag.engine.agent.session.registers import (
     RegisterWrite,
     SetRegister,
 )
-from dlightrag.engine.agent.session.repository import AgentSessionSnapshot
+from dlightrag.engine.agent.session.repository import (
+    AgentSessionSnapshot,
+    slim_terminal_operation_meta,
+)
 from dlightrag.engine.agent.session.transactions import (
     RegisterConflict,
     SessionTransaction,
@@ -104,7 +107,7 @@ class MemoryAgentSessionRepository[HostDeltaT]:
         ):
             raise ValueError("Agent Session refresh Entry delta is not gap-free")
         # Tuple concatenation reuses every decoded immutable old Entry reference.
-        return AgentSessionSnapshot(
+        refreshed = AgentSessionSnapshot(
             session_id=session_id,
             commit_sequence=commit_sequence,
             last_entry_sequence=last_entry_sequence,
@@ -112,6 +115,26 @@ class MemoryAgentSessionRepository[HostDeltaT]:
             registers=session.ordered_registers(),
             selected_lane_id=previous.selected_lane_id,
         )
+        previous_graph = previous._graph
+        if previous_graph is not None:
+            try:
+                next_graph = previous_graph.append_entries(delta) if delta else previous_graph
+            except ValueError:
+                return refreshed
+            selected_graph = next_graph
+            for record in refreshed.registers:
+                if (
+                    isinstance(record.value, LaneHead)
+                    and record.value.lane_id == refreshed.selected_lane_id
+                    and record.value.entry_id is not None
+                ):
+                    try:
+                        selected_graph = next_graph.select_head(record.value.entry_id)
+                    except KeyError:
+                        return refreshed
+                    break
+            object.__setattr__(refreshed, "_graph", selected_graph)
+        return refreshed
 
     async def transact(
         self,
@@ -158,6 +181,7 @@ class MemoryAgentSessionRepository[HostDeltaT]:
             elif isinstance(write, DeleteRegister):
                 session.registers.pop(write.ref, None)
                 register_sequences.append((write.ref, commit_sequence))
+        slim_terminal_operation_meta(session.registers, transaction.register_writes)
         session.commit_sequence = commit_sequence
         return TransactionCommit(
             commit_sequence=commit_sequence,

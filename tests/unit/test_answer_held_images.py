@@ -12,13 +12,27 @@ at the two seams that decide it: what the Run admits, and how a transport addres
 from __future__ import annotations
 
 import logging
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from dlightrag.adapters.http.browser.presentation import build_answer_presentation
 from dlightrag.application.answer.results import project_answer_result, store_answer_result
-from dlightrag.engine.evidence.citations.media import held_evidence_images
+from dlightrag.engine.agent.run.execution.restore import RestoreStore, hold_placed_images
+from dlightrag.engine.agent.run.resources.lineage import (
+    LINEAGE_ADOPTION_KIND,
+    LineageResourceBytes,
+)
+from dlightrag.engine.agent.run.resources.registry import ResourceEffectOwner
+from dlightrag.engine.agent.tools.contracts import ResourceAttachmentBytes
+from dlightrag.engine.evidence.citations.media import (
+    held_evidence_images,
+    held_image_placement,
+    placed_image_ids,
+)
+from dlightrag.engine.runtime.coordinator import RunSession
+from dlightrag.engine.runtime.records import RunFetchedResource
 from tests.support.reader_gate import reader_of
 
 _RUN_ID = "0199a0a0-0000-7000-8000-0000000000aa"
@@ -33,7 +47,7 @@ _SHOT = "res-shot-0123456789abcdef"
 
 def _held(answer: str, *held: str, **kwargs: Any) -> list[dict[str, Any]]:
     """What the Answer places of the images the Run holds."""
-    return held_evidence_images(answer, held=held, run_id=_RUN_ID, **kwargs)
+    return held_evidence_images(placed_image_ids(answer, **kwargs), held=held, run_id=_RUN_ID)
 
 
 def _stored(answer: str, images: list[dict[str, Any]]) -> dict[str, Any]:
@@ -173,20 +187,15 @@ def test_the_web_presentation_places_a_held_image_inline() -> None:
 def test_the_tool_advertises_exactly_the_syntax_the_answer_accepts() -> None:
     """The two halves are wired to each other, and this is where a break would show.
 
-    A `view` result tells the Model how to place the picture, and the Answer stage decides what it
-    may place. If either side drifts -- a different scheme, a label that is not the one the reader
-    sees, an id nothing can resolve -- the Model writes a marker that resolves to nothing and the
-    reader gets a literal ``![...](...)`` in the Answer. That failure is silent, which is why the
-    seam is asserted rather than assumed.
+    The result of a `view` or a screenshot tells the Model how to place the picture, and the Answer
+    stage decides what it may place. If either side drifts -- a different scheme, a label that is
+    not the one the reader sees, an id nothing can resolve -- the Model writes a marker that
+    resolves to nothing and the reader gets a literal ``![...](...)`` in the Answer. That failure is
+    silent, which is why the seam is asserted rather than assumed.
     """
-    from dlightrag.agent_modules.resources.tools import _placement
+    advertised = held_image_placement(_VIEWED, "Rotation Station")
 
-    advertised = _placement(_VIEWED, "Rotation Station")
-
-    assert (
-        advertised
-        == "\nTo show the reader this image: ![Rotation Station](evidence:" + _VIEWED + ")"
-    )
+    assert advertised == f"To show the reader this image: ![Rotation Station](evidence:{_VIEWED})"
     assert [image["id"] for image in _held(advertised, _VIEWED)] == [_VIEWED]
 
 
@@ -273,3 +282,125 @@ def test_a_dropped_id_leaves_the_reader_the_alt_text_and_no_broken_image() -> No
     assert presentation.parts[0].html is not None
     assert 'alt="Rotation Station"' in presentation.parts[0].html
     assert "src=" not in presentation.parts[0].html
+
+
+class _Rows:
+    """What the store says this Run holds, and how often it was asked."""
+
+    def __init__(self, *rows: tuple[str, str, str]) -> None:
+        self.reads = 0
+        self._rows = tuple(
+            RunFetchedResource(
+                resource_id=resource_id,
+                ordinal=0,
+                digest="digest",
+                filename=resource_id,
+                mime_type=mime_type,
+                source_locator=resource_id.encode(),
+                capabilities={"resource_kind": kind},
+            )
+            for resource_id, mime_type, kind in rows
+        )
+
+    async def list_fetched_resources(
+        self, *, owner_id: str, run_id: str
+    ) -> tuple[RunFetchedResource, ...]:
+        assert (owner_id, run_id) == ("owner", _RUN_ID)
+        self.reads += 1
+        return self._rows
+
+
+class _EarlierTurns:
+    """What the Session's earlier turns held, and what this Run recorded of it as its own."""
+
+    def __init__(self, *held: tuple[str, str, str]) -> None:
+        self.asked: list[str] = []
+        self.recorded: list[tuple[ResourceAttachmentBytes, ResourceEffectOwner | None]] = []
+        self._held = {
+            resource_id: LineageResourceBytes(
+                resource_id=resource_id,
+                origin_run_id="an-earlier-run",
+                filename="screenshot",
+                media_type=mime_type,
+                content=resource_id.encode(),
+                resource_kind=kind,
+            )
+            for resource_id, mime_type, kind in held
+        }
+
+    async def load(self, resource_id: str) -> LineageResourceBytes | None:
+        self.asked.append(resource_id)
+        return self._held.get(resource_id)
+
+    async def record(
+        self, resources: tuple[ResourceAttachmentBytes, ...], owner: ResourceEffectOwner | None
+    ) -> None:
+        self.recorded.extend((resource, owner) for resource in resources)
+
+
+async def _hold(rows: _Rows, *placed: str, lineage: _EarlierTurns | None = None) -> frozenset[str]:
+    session = cast(RunSession, SimpleNamespace(owner_id="owner", run_id=_RUN_ID))
+    return await hold_placed_images(cast(RestoreStore, rows), session, placed, lineage=lineage)
+
+
+async def test_a_run_holds_the_images_its_tools_attached_or_it_adopted() -> None:
+    """The rows are the ones the run-resource route reads, whichever Session of the Run wrote them.
+
+    A viewed picture, a screenshot, a Child's attachment and an adopted image all count; a fetched
+    page's image, a document and a conversion do not, and neither does an image nobody placed.
+    """
+    rows = _Rows(
+        ("res-view-1", "image/png", "tool_attachment"),
+        ("res-shot-1", "image/jpeg", "tool_attachment"),
+        ("att_model_1", "IMAGE/WEBP", "tool_attachment"),
+        ("res-adopted", "image/png", LINEAGE_ADOPTION_KIND),
+        ("res-unplaced", "image/png", "tool_attachment"),
+        ("res-pdf", "application/pdf", "tool_attachment"),
+        ("res-web-image", "image/png", "web"),
+        ("res-asset", "image/png", "conversion_asset"),
+    )
+    placed = ("res-view-1", "res-shot-1", "att_model_1", "res-adopted")
+
+    held = await _hold(rows, *placed, "res-pdf", "res-web-image", "res-asset", "res-invented")
+
+    assert held == set(placed)
+
+
+async def test_an_image_of_an_earlier_turn_becomes_this_runs_own_where_its_answer_places_it() -> (
+    None
+):
+    """An Answer is kept with what it shows, so the Run that shows an image holds it.
+
+    What could be placed in its own turn can be placed later, under the id it always had; the rest
+    of what an earlier turn held is no more an image to place here than it was there.
+    """
+    earlier = _EarlierTurns(
+        ("res-shot-1", "image/png", "tool_attachment"),
+        ("res-view-2", "image/jpeg", LINEAGE_ADOPTION_KIND),
+        ("res-pdf", "application/pdf", "tool_attachment"),
+        ("res-web-image", "image/png", "web"),
+        ("artifact-chart", "image/png", "published_artifact"),
+    )
+    rows = _Rows(("res-view-own", "image/png", "tool_attachment"))
+    of_earlier_turns = ("res-shot-1", "res-view-2", "res-pdf", "res-web-image", "artifact-chart")
+
+    held = await _hold(rows, "res-view-own", *of_earlier_turns, "res-invented", lineage=earlier)
+
+    assert held == {"res-view-own", "res-shot-1", "res-view-2"}
+    # What this Run holds is not looked for elsewhere.
+    assert "res-view-own" not in earlier.asked
+    assert [
+        (row.resource_id, row.mime_type, row.content, row.resource_kind, owner)
+        for row, owner in earlier.recorded
+    ] == [
+        ("res-shot-1", "image/png", b"res-shot-1", LINEAGE_ADOPTION_KIND, None),
+        ("res-view-2", "image/jpeg", b"res-view-2", LINEAGE_ADOPTION_KIND, None),
+    ]
+
+
+async def test_an_answer_that_places_no_image_reads_nothing() -> None:
+    rows, earlier = _Rows(("res-view-1", "image/png", "tool_attachment")), _EarlierTurns()
+
+    assert await _hold(rows, lineage=earlier) == frozenset()
+
+    assert (rows.reads, earlier.asked) == (0, [])

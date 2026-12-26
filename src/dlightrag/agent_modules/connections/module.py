@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -21,11 +22,14 @@ from dlightrag.engine.agent.run.bindings import (
     ConnectionToolResolver,
     RunConnectionBinding,
     RunToolClaim,
+    connection_name_parts,
     decode_connection_bindings,
     decode_connection_surface,
     is_connection_tool,
+    split_connection_tool,
 )
 from dlightrag.engine.agent.run.contract import (
+    EVERY_REQUEST,
     Accepted,
     Admission,
     Bound,
@@ -37,6 +41,7 @@ from dlightrag.engine.agent.run.contract import (
     ReferenceSection,
     RunServices,
     Shape,
+    ToolGroup,
     ToolTraits,
 )
 from dlightrag.engine.agent.tools.contracts import AgentTool, ToolDeclaration
@@ -99,6 +104,35 @@ def external_server_guidance(surface: Sequence[ConnectionSurface]) -> str:
             f"[End external server guidance — {label}]"
         )
     return "\n\n".join(sections)
+
+
+def connection_tool_groups(
+    names: Iterable[str], surface: Sequence[ConnectionSurface]
+) -> dict[str, ToolGroup]:
+    """The group of each tool whose name's Connection part one pinned Connection gives (ADR 0137).
+
+    Publication gives a Connection the first of its parts that no other holds, so the parts that
+    carry its identity are matched first and a label's own part only where one Connection is left to
+    it. A tool published under an older name, such as one a rename has not replaced yet, gets none
+    and stays declared.
+    """
+    part_of = {name: split[0] for name in names if (split := split_connection_tool(name))}
+    held = set(part_of.values())
+    owners: dict[str, ConnectionSurface] = {}
+    unplaced: list[tuple[str, ConnectionSurface]] = []
+    for entry in surface:
+        readable, hashed, identity = connection_name_parts(entry.label, entry.connection_id)
+        if own := next((part for part in (hashed, identity) if part in held), None):
+            owners[own] = entry
+        else:
+            unplaced.append((readable, entry))
+    claims = Counter(readable for readable, _ in unplaced)
+    owners.update({readable: entry for readable, entry in unplaced if claims[readable] == 1})
+    return {
+        name: ToolGroup(" ".join(owners[part].label.split()), external=True)
+        for name, part in part_of.items()
+        if part in owners
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +259,11 @@ class ConnectionsModule:
     def declare(self, pin: ConnectionsPin, shape: Shape) -> Declared:
         # A server's own text is passed on as published, and its long results are spilled to the
         # workspace like any other tool's, since nothing here knows how long a server answers.
-        tools = tuple(DeclaredTool(tool, ToolTraits(spill_bounded=True)) for tool in pin.tools)
+        groups = connection_tool_groups((tool.name for tool in pin.tools), pin.surface)
+        tools = tuple(
+            DeclaredTool(tool, groups.get(tool.name), ToolTraits(spill_bounded=True))
+            for tool in pin.tools
+        )
         # What a server's tool is called is the server's own, so only the names a Connection tool
         # carries (and no other tool's does) say the Session holds one.
         named = frozenset(tool.name for tool in pin.tools if is_connection_tool(tool.name))
@@ -238,7 +276,7 @@ class ConnectionsModule:
             ),
         )
         resources = (
-            tuple(DeclaredTool(tool) for tool in mcp_resource_declarations())
+            tuple(DeclaredTool(tool, EVERY_REQUEST) for tool in mcp_resource_declarations())
             if pin.resources
             else ()
         )

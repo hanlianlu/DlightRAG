@@ -101,6 +101,9 @@ of `endpoints`) is refused at start: leave one of `endpoints` out of it.
   a write costs 2 times the input price instead of 1.25, and a request after a pause of up to an hour
   reads the prefix it would have written again. Each live conversation writes its prefix once more on its
   first turn ([Observability](observability.md#reading-the-prompt-cache)).
+- **Seldom-used tools are loaded when wanted** ([ADR 0137](adr/0137-seldom-used-tools-are-listed-by-name-and-loaded-when-wanted.md)) where the
+  model can: there is nothing to do. Before going back to an earlier release, let the Runs that are
+  going on end.
 
 ## Vectors That Were Kept In Milvus
 
@@ -594,6 +597,57 @@ ALTER TABLE dlightrag_connection_heads
 ALTER TABLE dlightrag_answer_connection_pins
     ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT FALSE;
 COMMIT;
+```
+
+### Run control-plane scaling indexes and human-wait trigger
+
+The `runs` scope adds an incremental migration (`20261227_control_plane_scaling_and_human_wait`)
+that a writer applies automatically at start: it adds `evidence_compacted_at` to `dlightrag_runs`,
+creates five partial/lookup indexes for sweeps and live goals, rebuilds `idx_dlightrag_runs_claim`
+and `idx_dlightrag_runs_cancel_pending` if they still carry their older definitions, and updates
+`dlightrag_enforce_run_event_constraints()` so queued human-wait resolutions settle cleanly.
+
+On a busy deployment with a large `dlightrag_runs`, `dlightrag_answer_child_sessions`,
+`dlightrag_answer_child_operations`, or `dlightrag_answer_goals` table, apply the column and
+indexes online **before** starting the writer (outside a transaction block, since PostgreSQL does
+not allow `CONCURRENTLY` inside `BEGIN ... COMMIT`). The writer's migration skips every index that
+already carries its new definition:
+
+```sql
+ALTER TABLE dlightrag_runs
+    ADD COLUMN IF NOT EXISTS evidence_compacted_at TIMESTAMPTZ;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dlightrag_runs_evidence_compaction
+    ON dlightrag_runs (finished_at)
+    WHERE finished_at IS NOT NULL AND evidence_compacted_at IS NULL;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dlightrag_answer_child_sessions_child
+    ON dlightrag_answer_child_sessions (owner_id, child_session_id);
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dlightrag_answer_child_sessions_working_state
+    ON dlightrag_answer_child_sessions (owner_id, run_id)
+    WHERE host_state_json <> '{}'::jsonb;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dlightrag_answer_child_operations_working_state
+    ON dlightrag_answer_child_operations (owner_id, run_id)
+    WHERE outcome_json <> '{}'::jsonb;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dlightrag_answer_goals_live_phase
+    ON dlightrag_answer_goals (phase)
+    WHERE phase IN ('active', 'paused');
+
+-- Rebuild the two changed partial indexes online without dropping coverage first:
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dlightrag_runs_claim_v2
+    ON dlightrag_runs (lane, created_at, run_id)
+    WHERE status IN ('queued', 'running');
+DROP INDEX CONCURRENTLY IF EXISTS idx_dlightrag_runs_claim;
+ALTER INDEX idx_dlightrag_runs_claim_v2 RENAME TO idx_dlightrag_runs_claim;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dlightrag_runs_cancel_pending_v2
+    ON dlightrag_runs (lease_owner, created_at, run_id)
+    WHERE status IN ('queued', 'running') AND cancel_requested_at IS NOT NULL;
+DROP INDEX CONCURRENTLY IF EXISTS idx_dlightrag_runs_cancel_pending;
+ALTER INDEX idx_dlightrag_runs_cancel_pending_v2 RENAME TO idx_dlightrag_runs_cancel_pending;
 ```
 
 ## The Extensions

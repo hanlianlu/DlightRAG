@@ -347,13 +347,14 @@ class _MemoryStore:
         fencing_epoch: int,
         checkpoint: Mapping[str, object],
         next_attempt_at: datetime.datetime,
+        phase: str = "deferred",
     ) -> bool:
         row = self.runs[run_id]
         if row["lease_owner"] != worker_id or row["fencing_epoch"] != fencing_epoch:
             return False
         row.update(
             status="queued",
-            phase="deferred",
+            phase=phase,
             checkpoint=dict(checkpoint),
             next_attempt_at=next_attempt_at,
             lease_owner=None,

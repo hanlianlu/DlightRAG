@@ -33,8 +33,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import Callable, Coroutine, Sequence
+import uuid
+from collections.abc import Callable, Collection, Coroutine, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal, Protocol, cast
 
 from dlightrag_memory import Memory, MemoryProvenance, MemoryRecord, MemoryWriteRejectedError
@@ -98,14 +101,23 @@ _CANDIDATE_LIMIT = 20
 # Standing preferences and in-scope experiences shown beside search hits so the pass can reliably
 # update or fuse existing rules even when long assistant prose dilutes search similarity.
 _STANDING_CANDIDATE_LIMIT = 40
+# Active facts fetched on claim-targeted follow-up when a verdict proposes a new fact add, so
+# low-lexical-overlap contradictions (e.g. "I moved to Munich" vs "Lives in Berlin.") are seen
+# and superseded instead of co-existing as contradictory active facts.
+_FACT_CANDIDATE_LIMIT = 20
 # The tail of the context and the new material, together, that the candidate search is run on:
 # a reply as short as "yes, that" is searched by what it answers.
 _SEARCH_QUERY_CHARS = 2_000
 #: Minimum active memories before automatic profile-wide deduplication triggers.
 PROFILE_CONSOLIDATION_MIN_RECORDS = 12
-#: Trigger one profile-wide deduplication pass after this many new ``add`` writes for an owner.
+#: Trigger one profile-wide deduplication pass once at least this many active records remain
+#: unconsolidated in PostgreSQL (covering both Session Pass and direct ``memory_remember`` writes).
 PROFILE_CONSOLIDATION_EVERY_ADDS = 5
+#: TTL for the PostgreSQL profile-consolidation lease row; renewed between batches.
+PROFILE_CONSOLIDATION_LEASE_SECONDS = 300.0
 _PROFILE_CONSOLIDATION_PAGE_LIMIT = 100
+_PROFILE_CONSOLIDATION_MAX_PAGES = 10
+_PROFILE_CONSOLIDATION_OVERLAP = 20
 # Every pass waits as this one scheduling owner, so passes together take a fair
 # share of model capacity beside the owners whose answers are live.
 _SCHEDULING_OWNER = "dlightrag-session-memory-pass"
@@ -215,12 +227,6 @@ class SessionMemoryPass:
         self._model = model
         self._settings = settings
         self._holder = holder
-        # Counts new ``add`` writes settled per owner since the last profile consolidation check.
-        self._added_by_owner: dict[str, int] = {}
-
-    def take_added_count(self, owner_id: str) -> int:
-        """Return and reset the count of new ``add`` writes settled for ``owner_id``."""
-        return self._added_by_owner.pop(owner_id, 0)
 
     async def run(self, *, owner_id: str, session_id: str, run_id: str) -> PassOutcome:
         """Run one pass; what it writes is attributed to ``run_id``, the Run that asked for it."""
@@ -343,7 +349,13 @@ class SessionMemoryPass:
                 return "superseded"
 
             plan = await self._judge(
-                owner_id, session_id, run_id, batch, read_from=watermark + 1, through=through
+                owner_id,
+                session_id,
+                run_id,
+                batch,
+                read_from=watermark + 1,
+                first_sequence=turns[0].sequence,
+                through=through,
             )
             if plan is None:
                 return "model_failed"
@@ -366,19 +378,24 @@ class SessionMemoryPass:
         batch: tuple[ConversationTurn, ...],
         *,
         read_from: int,
+        first_sequence: int | None = None,
         through: int,
     ) -> SessionMemoryPlan | None:
         """The plan the model's verdict on one batch becomes, or None when the model fails.
 
         The batch covers the entries from ``read_from`` through ``through``. The model is also
-        shown the last ``CONTEXT_ROUNDS`` rounds before ``read_from``, as context to read the
-        batch by, and the search for the memories it compares the batch with reads that context as well.
-        It is told the Skills the Session's Runs loaded up to ``through``, which are the scopes its
-        experiences may name.
+        shown the last ``CONTEXT_ROUNDS`` rounds before the batch's first entry, as context to read
+        the batch by, and the search for the memories it compares the batch with reads that context
+        as well. It is told the Skills the Session's Runs loaded up to ``through``, which are the
+        scopes its experiences may name.
         """
+        context_before = read_from if first_sequence is None else first_sequence
         earlier, scopes = await asyncio.gather(
             self._store.session_turns_before(
-                owner_id=owner_id, session_id=session_id, before=read_from, rounds=CONTEXT_ROUNDS
+                owner_id=owner_id,
+                session_id=session_id,
+                before=context_before,
+                rounds=CONTEXT_ROUNDS,
             ),
             # The work the conversation did up to the part being judged: what an experience it
             # holds is about, and so where that experience stands.
@@ -403,28 +420,50 @@ class SessionMemoryPass:
         )
         candidates = _merge_records(searched, standing)
         own = _merge_records(pass_own, run_own)
+        context_turns = [ConversationTurn(role=turn.role, text=turn.text) for turn in earlier]
         request = consolidation_request(
             turns=batch,
-            context_turns=[ConversationTurn(role=turn.role, text=turn.text) for turn in earlier],
+            context_turns=context_turns,
             candidates=candidates,
             session_records=own,
             record_limit=self._settings.session_record_limit,
             scopes=scopes,
         )
-        try:
-            with model_call_scope(_SCHEDULING_OWNER):
-                raw = await self._model(list(request.messages), structured_output=_VERDICT)
-            verdict = cast(ConsolidationVerdict, _VERDICT.parse(raw))
-        except Exception:
-            # The watermark stays: the next successful Run asks again over this range. The
-            # session is named so a deployment whose pass keeps failing is diagnosable from
-            # one line rather than from a watermark that never moves.
-            logger.warning(
-                "Session Memory Pass model call failed",
-                extra={"session_id": str(session_id)},
-                exc_info=True,
-            )
+        verdict = await self._ask_verdict(request.messages, session_id=session_id)
+        if verdict is None:
             return None
+
+        # Claim-targeted fact contradiction resolution: ``standing`` excludes facts, and raw
+        # conversation text often has low lexical overlap with an existing fact (e.g. "I moved to
+        # Munich" vs "Lives in Berlin."). When the model proposes adding a new ``fact``, retrieve
+        # active facts related to the extracted claim(s) and recent active facts; if any unseen
+        # active facts surface, re-judge once so contradictions are superseded cleanly.
+        proposed_fact_adds = tuple(
+            dict.fromkeys(
+                write.body
+                for write in verdict.writes
+                if write.action == "add" and write.kind == "fact"
+            )
+        )
+        if proposed_fact_adds:
+            shown_ids = {record.memory_id for record in (*candidates, *own)}
+            unseen_facts = await self._unseen_fact_candidates(
+                owner_id=owner_id,
+                claims=proposed_fact_adds,
+                shown_ids=shown_ids,
+            )
+            if unseen_facts:
+                request = consolidation_request(
+                    turns=batch,
+                    context_turns=context_turns,
+                    candidates=_merge_records(candidates, unseen_facts),
+                    session_records=own,
+                    record_limit=self._settings.session_record_limit,
+                    scopes=scopes,
+                )
+                verdict = await self._ask_verdict(request.messages, session_id=session_id)
+                if verdict is None:
+                    return None
         return SessionMemoryPlan(
             read_from=read_from,
             read_through=through,
@@ -438,6 +477,56 @@ class SessionMemoryPass:
             ),
             run_id=run_id,
         )
+
+    async def _ask_verdict(
+        self, messages: Sequence[dict[str, str]], *, session_id: str
+    ) -> ConsolidationVerdict | None:
+        """Call the verdict model (``query`` role at ``memory_consolidation.reasoning``, ADR 0045/0127).
+
+        Retains the ``query`` role rather than ``extract`` because ``docs/memory-pass-eval.md``
+        established that non-reasoning extraction models miss implicit preferences and subtle
+        supersede/fuse actions whereas ``query`` at low reasoning reaches 98% recall.
+        """
+        try:
+            with model_call_scope(_SCHEDULING_OWNER):
+                raw = await self._model(list(messages), structured_output=_VERDICT)
+            return cast(ConsolidationVerdict, _VERDICT.parse(raw))
+        except Exception:
+            # The watermark stays: the next successful Run asks again over this range. The
+            # session is named so a deployment whose pass keeps failing is diagnosable from
+            # one line rather than from a watermark that never moves.
+            logger.warning(
+                "Session Memory Pass model call failed",
+                extra={"session_id": str(session_id)},
+                exc_info=True,
+            )
+            return None
+
+    async def _unseen_fact_candidates(
+        self,
+        *,
+        owner_id: str,
+        claims: Sequence[str],
+        shown_ids: set[str],
+    ) -> tuple[MemoryRecord, ...]:
+        """Find active ``fact`` records related to ``claims`` that the first judge call did not see.
+
+        Relies strictly on claim-targeted ``memory.search(query=claim)`` bounded to
+        ``_FACT_CANDIDATE_LIMIT`` unseen facts rather than unconditionally pulling unrelated recent
+        facts, so adding an unrelated fact does not double the LLM cost on every batch.
+        """
+        lookups: list[Coroutine[Any, Any, Sequence[MemoryRecord]]] = [
+            self._memory.search(owner_id=owner_id, query=claim, limit=_FACT_CANDIDATE_LIMIT)
+            for claim in claims
+        ]
+        groups = await asyncio.gather(*lookups)
+        merged = _merge_records(*groups)
+        unseen = [
+            record
+            for record in merged
+            if record.kind == "fact" and record.memory_id not in shown_ids
+        ]
+        return tuple(unseen[:_FACT_CANDIDATE_LIMIT])
 
     async def _apply(
         self, owner_id: str, session_id: str, plan: SessionMemoryPlan, state: MemoryCapability
@@ -479,74 +568,209 @@ class SessionMemoryPass:
                     continue
                 if receipt.outcome == "conflict":
                     logger.info("Session Memory Pass write conflicted; the profile moved")
-                elif receipt.changed and write.action == "add":
-                    self._added_by_owner[owner_id] = self._added_by_owner.get(owner_id, 0) + 1
         return await self._advance(owner_id, session_id, plan.read_through)
+
+    async def maybe_consolidate_profile(self, *, owner_id: str, run_id: str) -> int:
+        """Consolidate the owner's profile if durable PostgreSQL counts meet the thresholds.
+
+        Counts all unconsolidated active records in PostgreSQL (covering both Session Pass writes
+        and direct ``memory_remember`` tool writes) across restarts and replicas, and coordinates
+        cross-process execution with a non-blocking PostgreSQL advisory lock.
+        """
+        return await self._consolidate_profile(
+            owner_id=owner_id,
+            run_id=run_id,
+            min_unconsolidated=PROFILE_CONSOLIDATION_EVERY_ADDS,
+        )
 
     async def consolidate_profile(self, *, owner_id: str, run_id: str) -> int:
         """Deduplicate and fuse overlapping memories across an owner's active profile.
 
-        Runs without adding any new table or daemon loop: invoked on demand or by
-        ``SessionMemoryPassRunner`` after enough new records accumulate. Returns the number
-        of settled merge/update writes.
+        Runs without adding any new table or daemon loop: guarded by a cross-process PostgreSQL
+        advisory lock so replicas never run duplicate consolidation storms, and paginates past
+        the 100-record single-page cap in bounded batches. Returns the number of settled
+        merge/update writes.
         """
+        return await self._consolidate_profile(
+            owner_id=owner_id,
+            run_id=run_id,
+            min_unconsolidated=0,
+        )
+
+    async def _consolidate_profile(
+        self, *, owner_id: str, run_id: str, min_unconsolidated: int
+    ) -> int:
         state = await self._gate.capability(owner_id=owner_id)
         if not state.enabled:
             return 0
-        records, _ = await self._memory.browse(
-            owner_id=owner_id, limit=_PROFILE_CONSOLIDATION_PAGE_LIMIT
-        )
-        if len(records) < PROFILE_CONSOLIDATION_MIN_RECORDS:
-            return 0
-        request = profile_consolidation_request(records)
-        try:
-            with model_call_scope(_SCHEDULING_OWNER):
-                raw = await self._model(list(request.messages), structured_output=_VERDICT)
-            verdict = cast(ConsolidationVerdict, _VERDICT.parse(raw))
-        except Exception:
-            logger.warning("Profile consolidation model call failed", exc_info=True)
-            return 0
-        writes = plan_profile_consolidation(
-            verdict,
-            handles=request.handles,
-            handle_scopes=request.handle_scopes,
-        )
-        if not writes:
-            return 0
-
-        async def guard(settlement: object | None) -> None:
-            if not await self._gate.capability_current(
-                owner_id=owner_id, epoch=state.epoch, settlement=settlement
+        counts_fn = getattr(self._memory, "consolidation_counts", None)
+        if min_unconsolidated > 0 and counts_fn is not None:
+            active_count, unconsolidated_count = await counts_fn(owner_id=owner_id)
+            if (
+                active_count < PROFILE_CONSOLIDATION_MIN_RECORDS
+                or unconsolidated_count < min_unconsolidated
             ):
-                raise MemoryWriteRejectedError(MEMORY_INACTIVE)
+                return 0
 
-        settled = 0
-        for index, write in enumerate(writes):
-            target_digest = hashlib.sha256(
-                f"{write.action}:{'|'.join(sorted(write.target_ids))}:{write.body}".encode()
-            ).hexdigest()[:24]
-            pass_key = f"profile:{owner_id}:{target_digest}"
-            provenance = MemoryProvenance(
-                origin_kind="session_pass",
-                origin_id=pass_key,
-                run_id=run_id,
-                session_id=None,
-            )
-            operation = planned_operation(
-                write,
-                index=index,
+        lock_fn = getattr(self._memory, "consolidation_lock", None)
+        renew_fn = getattr(self._memory, "renew_consolidation_lease", None)
+        lease_holder = f"{self._holder}:{uuid.uuid4().hex}"
+        if lock_fn is None:
+            lock_ctx: Any = nullcontext(True)
+        elif renew_fn is not None:
+            lock_ctx = lock_fn(
                 owner_id=owner_id,
-                provenance=provenance,
-                pass_key=pass_key,
+                holder=lease_holder,
+                lease_seconds=PROFILE_CONSOLIDATION_LEASE_SECONDS,
             )
-            try:
-                receipt = await self._memory.apply(operation, guard=guard)
-            except (MemoryWriteRejectedError, ValueError) as exc:
-                logger.info("Profile consolidation write refused: %s", exc)
-                continue
-            if receipt.changed:
-                settled += 1
-        return settled
+        else:
+            lock_ctx = lock_fn(owner_id=owner_id)
+        async with lock_ctx as acquired:
+            if not acquired:
+                return 0
+            # Re-check durable counts inside the cross-process lease to eliminate TOCTOU storms.
+            if min_unconsolidated > 0 and counts_fn is not None:
+                active_count, unconsolidated_count = await counts_fn(owner_id=owner_id)
+                if (
+                    active_count < PROFILE_CONSOLIDATION_MIN_RECORDS
+                    or unconsolidated_count < min_unconsolidated
+                ):
+                    return 0
+
+            records, unconsolidated_ids = await self._fetch_profile_records(owner_id=owner_id)
+            if len(records) < PROFILE_CONSOLIDATION_MIN_RECORDS:
+                return 0
+
+            mark_fn = getattr(self._memory, "mark_consolidated", None)
+            batches = _consolidation_batches(
+                records,
+                unconsolidated_ids=unconsolidated_ids,
+                only_unconsolidated_buckets=(
+                    min_unconsolidated > 0 and unconsolidated_ids is not None
+                ),
+            )
+            retired_ids: set[str] = set()
+            replacements: dict[str, MemoryRecord] = {}
+            settled = 0
+
+            for batch_index, raw_batch in enumerate(batches):
+                if batch_index > 0 and renew_fn is not None:
+                    renewed = await renew_fn(
+                        owner_id=owner_id,
+                        holder=lease_holder,
+                        lease_seconds=PROFILE_CONSOLIDATION_LEASE_SECONDS,
+                    )
+                    if not renewed:
+                        logger.warning("Profile consolidation lost its lease and stopped")
+                        break
+                state = await self._gate.capability(owner_id=owner_id)
+                if not state.enabled:
+                    break
+                active_batch = _resolve_active_batch(raw_batch, retired_ids, replacements)
+                if not active_batch:
+                    continue
+                if len(active_batch) == 1:
+                    if mark_fn is not None:
+                        await mark_fn(owner_id=owner_id, memory_ids=(active_batch[0].memory_id,))
+                    continue
+
+                request = profile_consolidation_request(active_batch)
+                try:
+                    with model_call_scope(_SCHEDULING_OWNER):
+                        raw = await self._model(list(request.messages), structured_output=_VERDICT)
+                    verdict = cast(ConsolidationVerdict, _VERDICT.parse(raw))
+                except Exception:
+                    logger.warning("Profile consolidation model call failed", exc_info=True)
+                    break
+
+                writes = plan_profile_consolidation(
+                    verdict,
+                    handles=request.handles,
+                    handle_scopes=request.handle_scopes,
+                )
+
+                async def guard(settlement: object | None, *, epoch: int = state.epoch) -> None:
+                    if not await self._gate.capability_current(
+                        owner_id=owner_id, epoch=epoch, settlement=settlement
+                    ):
+                        raise MemoryWriteRejectedError(MEMORY_INACTIVE)
+
+                by_id = {record.memory_id: record for record in active_batch}
+                created_ids: list[str] = []
+                for index, write in enumerate(writes):
+                    target_digest = hashlib.sha256(
+                        f"{write.action}:{'|'.join(sorted(write.target_ids))}:{write.body}".encode()
+                    ).hexdigest()[:24]
+                    pass_key = f"profile:{owner_id}:{target_digest}"
+                    provenance = MemoryProvenance(
+                        origin_kind="session_pass",
+                        origin_id=pass_key,
+                        run_id=run_id,
+                        session_id=None,
+                    )
+                    operation = planned_operation(
+                        write,
+                        index=index,
+                        owner_id=owner_id,
+                        provenance=provenance,
+                        pass_key=pass_key,
+                    )
+                    try:
+                        receipt = await self._memory.apply(operation, guard=guard)
+                    except (MemoryWriteRejectedError, ValueError) as exc:
+                        logger.info("Profile consolidation write refused: %s", exc)
+                        continue
+                    if receipt.changed:
+                        settled += 1
+                        retired_ids.update(write.target_ids)
+                        if receipt.memory_id is not None:
+                            created_ids.append(receipt.memory_id)
+                            replacement = _replacement_record(
+                                owner_id=owner_id,
+                                memory_id=receipt.memory_id,
+                                write=write,
+                                receipt=receipt,
+                                provenance=provenance,
+                                targets=[
+                                    by_id[target_id]
+                                    for target_id in write.target_ids
+                                    if target_id in by_id
+                                ],
+                            )
+                            for target_id in write.target_ids:
+                                replacements[target_id] = replacement
+
+                if mark_fn is not None:
+                    inspected_ids = [
+                        record.memory_id
+                        for record in active_batch
+                        if record.memory_id not in retired_ids
+                    ]
+                    inspected_ids.extend(created_ids)
+                    await mark_fn(owner_id=owner_id, memory_ids=inspected_ids)
+            return settled
+
+    async def _fetch_profile_records(
+        self, *, owner_id: str
+    ) -> tuple[list[MemoryRecord], frozenset[str] | None]:
+        """Fetch active memories for consolidation, prioritizing unconsolidated records first."""
+        max_records = _PROFILE_CONSOLIDATION_MAX_PAGES * _PROFILE_CONSOLIDATION_PAGE_LIMIT
+        fetch_fn = getattr(self._memory, "consolidation_records", None)
+        if fetch_fn is not None:
+            fetched, unconsolidated_ids = await fetch_fn(owner_id=owner_id, limit=max_records)
+            return list(fetched), frozenset(unconsolidated_ids)
+        records: list[MemoryRecord] = []
+        cursor: tuple[datetime, str] | None = None
+        for _ in range(_PROFILE_CONSOLIDATION_MAX_PAGES):
+            page, cursor = await self._memory.browse(
+                owner_id=owner_id,
+                cursor=cursor,
+                limit=_PROFILE_CONSOLIDATION_PAGE_LIMIT,
+            )
+            records.extend(page)
+            if cursor is None or not page:
+                break
+        return records, None
 
     async def _advance(self, owner_id: str, session_id: str, through: int) -> int | None:
         return await self._store.advance_session_memory(
@@ -588,6 +812,131 @@ def _merge_records(*groups: Sequence[MemoryRecord]) -> tuple[MemoryRecord, ...]:
                 seen.add(record.memory_id)
                 merged.append(record)
     return tuple(merged)
+
+
+def _resolve_active_batch(
+    raw_batch: Sequence[MemoryRecord],
+    retired_ids: set[str],
+    replacements: dict[str, MemoryRecord],
+) -> tuple[MemoryRecord, ...]:
+    """Substitute retired anchor/batch records with their live replacement records."""
+    resolved: list[MemoryRecord] = []
+    seen: set[str] = set()
+    for record in raw_batch:
+        current: MemoryRecord | None = record
+        visited: set[str] = set()
+        while current is not None and current.memory_id in retired_ids:
+            if current.memory_id in visited:
+                current = None
+                break
+            visited.add(current.memory_id)
+            current = replacements.get(current.memory_id)
+        if current is None or current.memory_id in seen:
+            continue
+        seen.add(current.memory_id)
+        resolved.append(current)
+    return tuple(resolved)
+
+
+def _replacement_record(
+    *,
+    owner_id: str,
+    memory_id: str,
+    write: Any,
+    receipt: Any,
+    provenance: MemoryProvenance,
+    targets: Sequence[MemoryRecord],
+) -> MemoryRecord:
+    """Build the live replacement MemoryRecord created by an update or fuse write."""
+    first_target = targets[0] if targets else None
+    kind = receipt.kind or write.kind or (first_target.kind if first_target is not None else "fact")
+    body = receipt.body or write.body
+    scope = first_target.scope if first_target is not None else write.scope
+    supersedes_id = write.target_ids[0] if write.action == "update" and write.target_ids else None
+    timestamp = receipt.created_at
+    return MemoryRecord(
+        owner_id=owner_id,
+        memory_id=memory_id,
+        kind=kind,
+        body=body,
+        provenance=provenance,
+        status="active",
+        supersedes_id=supersedes_id,
+        created_at=timestamp,
+        updated_at=timestamp,
+        scope=scope,
+    )
+
+
+def _consolidation_batches(
+    records: Sequence[MemoryRecord],
+    *,
+    page_limit: int = _PROFILE_CONSOLIDATION_PAGE_LIMIT,
+    overlap: int = _PROFILE_CONSOLIDATION_OVERLAP,
+    max_batches: int = _PROFILE_CONSOLIDATION_MAX_PAGES,
+    unconsolidated_ids: Collection[str] | None = None,
+    only_unconsolidated_buckets: bool = False,
+) -> list[tuple[MemoryRecord, ...]]:
+    """Partition active records into bounded consolidation batches.
+
+    Profiles up to ``page_limit`` stay a single batch in their original order.
+    Larger profiles are grouped by ``(scope, kind)`` (since records only fuse within a scope),
+    prioritizing buckets that contain unconsolidated records so tail unconsolidated records beyond
+    ``max_batches`` are always reached and stamped instead of triggering repeated storms.
+    """
+    if len(records) <= page_limit:
+        return [tuple(records)]
+
+    unconsolidated_set = set(unconsolidated_ids) if unconsolidated_ids is not None else None
+    buckets: dict[tuple[str, str], list[MemoryRecord]] = {}
+    for record in records:
+        key = (record.scope or "", record.kind)
+        buckets.setdefault(key, []).append(record)
+
+    if unconsolidated_set is not None:
+        bucket_has_unconsolidated = {
+            key: any(record.memory_id in unconsolidated_set for record in bucket)
+            for key, bucket in buckets.items()
+        }
+        candidate_keys = (
+            [key for key in buckets if bucket_has_unconsolidated[key]]
+            if only_unconsolidated_buckets
+            else list(buckets)
+        )
+        ordered_keys = sorted(
+            candidate_keys,
+            key=lambda item: (not bucket_has_unconsolidated[item], item[0] != "", item[0], item[1]),
+        )
+    else:
+        ordered_keys = sorted(buckets, key=lambda item: (item[0] != "", item[0], item[1]))
+
+    batches: list[tuple[MemoryRecord, ...]] = []
+    current: list[MemoryRecord] = []
+    anchor_size = max(0, min(overlap, page_limit // 2))
+    step = max(1, page_limit - anchor_size)
+
+    for key in ordered_keys:
+        bucket = buckets[key]
+        if len(bucket) > page_limit:
+            if current:
+                batches.append(tuple(current))
+                current = []
+            batches.append(tuple(bucket[:page_limit]))
+            anchor = bucket[:anchor_size]
+            offset = page_limit
+            while offset < len(bucket):
+                tail = bucket[offset : offset + step]
+                batches.append(tuple((*anchor, *tail)))
+                offset += step
+            continue
+        if current and len(current) + len(bucket) > page_limit:
+            batches.append(tuple(current))
+            current = []
+        current.extend(bucket)
+
+    if current:
+        batches.append(tuple(current))
+    return batches[:max_batches]
 
 
 def _batch(
@@ -646,8 +995,6 @@ class SessionMemoryPassRunner:
         self._again: dict[tuple[str, str], str] = {}
         self._sweeper: asyncio.Task[None] | None = None
         self._closing = False
-        self._adds_since_consolidation: dict[str, int] = {}
-        self._consolidating_owners: set[str] = set()
 
     def run_settled(self, run: SettledRun) -> None:
         # Only a succeeded Answer Run has an Agent Session to consolidate.
@@ -744,24 +1091,11 @@ class SessionMemoryPassRunner:
             while True:
                 self._again.pop(key, None)
                 async with self._slots:
-                    await self._pass.run(owner_id=owner_id, session_id=session_id, run_id=asking)
-                    added = self._pass.take_added_count(owner_id)
-                    if added:
-                        total = self._adds_since_consolidation.get(owner_id, 0) + added
-                        self._adds_since_consolidation[owner_id] = total
-                        if (
-                            total >= PROFILE_CONSOLIDATION_EVERY_ADDS
-                            and owner_id not in self._consolidating_owners
-                            and not self._closing
-                        ):
-                            self._consolidating_owners.add(owner_id)
-                            self._adds_since_consolidation[owner_id] = 0
-                            try:
-                                await self._pass.consolidate_profile(
-                                    owner_id=owner_id, run_id=asking
-                                )
-                            finally:
-                                self._consolidating_owners.discard(owner_id)
+                    outcome = await self._pass.run(
+                        owner_id=owner_id, session_id=session_id, run_id=asking
+                    )
+                    if not self._closing and outcome not in ("disabled", "busy"):
+                        await self._pass.maybe_consolidate_profile(owner_id=owner_id, run_id=asking)
                 later = self._again.get(key)
                 if later is None or self._closing:
                     break

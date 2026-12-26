@@ -1,10 +1,9 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The contracts one model-visible tool call is made of."""
 
-import json
 import math
-from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass, field
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
@@ -24,36 +23,26 @@ from dlightrag.engine.agent.tool_content import (
 )
 from dlightrag.engine.ai.messages import AssistantTurn, ToolChoice, ToolDefinition
 from dlightrag.engine.ai.structured import StructuredOutput
-from dlightrag.engine.ai.tokens import estimate_tokens
 from dlightrag.engine.sources import DeclaredSource
 
 type RepeatGuard = Literal["failed_until_mutation", "until_mutation", "window"]
+type HumanWaitKind = Literal["ask_user", "browser_takeover"]
 
 
-def declaration_tokens(
-    definitions: Iterable[ToolDefinition | Mapping[str, Any]],
-) -> int:
-    """The token estimate of one request's whole tool array.
+@dataclass(frozen=True, slots=True)
+class HumanWaitRequest:
+    """Structured pause request returned by a tool to enter ``WaitingForHuman`` (ADR 0136)."""
 
-    It is the exact serialization every accounting site measures: acceptance, Run-plan
-    accounting, compaction, and the projections that state what a tool surface costs. A
-    pinned Run plan holds its definitions as JSON objects while a live Tool holds the one
-    definition it generated, so both shapes measure the same.
-    """
-    payload: list[dict[str, Any]] = []
-    for definition in definitions:
-        if isinstance(definition, Mapping):
-            payload.append(dict(definition))
-        else:
-            payload.append(asdict(definition))
-    return estimate_tokens(
-        json.dumps(
-            payload,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    )
+    wait_kind: HumanWaitKind
+    prompt_payload: Mapping[str, Any]
+    ttl_seconds: int = 86_400
+    wait_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.wait_kind not in {"ask_user", "browser_takeover"}:
+            raise ValueError(f"unknown HumanWaitRequest wait_kind: {self.wait_kind}")
+        if self.ttl_seconds < 1:
+            raise ValueError("HumanWaitRequest ttl_seconds must be positive")
 
 
 class ToolModelFunc(Protocol):
@@ -201,14 +190,15 @@ class ToolEffects:
 TOOL_SUBJECT_MAX_CHARS = 64
 """Longest Tool Subject one producer may report; the browser edge keeps its own cap."""
 
-TOOL_PROGRESS_FACT_KEYS = frozenset({"sealed_skill"})
+TOOL_PROGRESS_FACT_KEYS = frozenset({"attached_file", "attached_digest", "sealed_skill"})
 """The scalar facts a Tool may report on an update through ``ToolResult.details``.
 
 The Runtime forwards exactly these onto the durable ``tool_progress`` event, beside the Tool's
 subject; anything else in ``details`` is never forwarded, so a Tool cannot widen what the event
-log holds by putting a key there. The one key today is ``sealed_skill``, which ``attach_artifact``
-records when a Skill's gate attests a sealed artifact: no other event in the log says the gate ran,
-so a resumed attempt can recover that conclusion from nowhere else. A key is added here only for a
+log holds by putting a key there. The keys today are ``attach_artifact``'s, one update for each
+file it accepted: ``attached_file`` and ``attached_digest``, the bytes it checked, and
+``sealed_skill`` where a Skill's gate attested them. Nothing else in the log says what was checked
+or that a gate ran, so a later attempt can recover neither from anywhere else. A key is added here only for a
 fact a reader of the record needs and cannot recover from anywhere else. A value must be a string, an integer or a boolean, and a string
 is bounded by ``TOOL_PROGRESS_FACT_MAX_CHARS``.
 """
@@ -414,6 +404,8 @@ class ToolResult:
     on every producer (``bounded_tool_facts``) — so a card states a search's provider and sources
     or a read's line count without parsing the model-visible result.
     """
+    human_wait: HumanWaitRequest | None = None
+    """When set, suspends the active Operation durably into ``WaitingForHuman`` (ADR 0136)."""
 
     def __post_init__(self) -> None:
         if self.subject is not None:
@@ -434,6 +426,7 @@ class ToolResult:
         telemetry: Mapping[str, Any] | None = None,
         reader_text: str | None = None,
         facts: Mapping[str, Any] | None = None,
+        human_wait: HumanWaitRequest | None = None,
     ) -> ToolResult:
         """Build the common text-only result without weakening typed content."""
         return cls(
@@ -447,6 +440,7 @@ class ToolResult:
             telemetry=telemetry,
             reader_text=reader_text,
             facts=facts,
+            human_wait=human_wait,
         )
 
     @property
@@ -649,6 +643,8 @@ __all__ = [
     "CommittedOutput",
     "EvidenceSourceFact",
     "ExecutedTurn",
+    "HumanWaitKind",
+    "HumanWaitRequest",
     "OBSERVED_TRUNCATED_DETAIL",
     "RepeatGuard",
     "ResourceAttachmentBytes",
@@ -674,5 +670,4 @@ __all__ = [
     "AgentspacePathFact",
     "already_in_source_order",
     "bounded_tool_facts",
-    "declaration_tokens",
 ]

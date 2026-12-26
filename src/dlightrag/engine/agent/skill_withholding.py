@@ -23,13 +23,12 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from dlightrag.engine.agent.shell_parse import shell_words, strip_ansi
+
 SKILLS_DIRECTORY = "skills"
 """The top-level workspace directory a Skill's files lie under, as ``skills/<name>/<path>``."""
 
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-_SHELL_WORD_BREAK = re.compile(r"""[\s'"`;|&<>()=:]+""")
-#: A terminal's colour and cursor codes (``--color=always``), which sit inside a printed path.
-_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def _segments(path: str) -> list[str]:
@@ -97,7 +96,7 @@ class SkillWithholding:
         if self._in_source(command):
             return True
         names, climbs = False, False
-        for word in _SHELL_WORD_BREAK.split(command):
+        for word in shell_words(command):
             parts = _workspace_segments(word, root)
             climbs = climbs or ".." in parts
             if parts[:1] != [SKILLS_DIRECTORY]:
@@ -118,10 +117,10 @@ class SkillWithholding:
         """
         if not self._skills:
             return False
-        text = _CSI.sub("", text)
+        text = strip_ansi(text)
         if self._in_source(text):
             return True
-        for word in _SHELL_WORD_BREAK.split(text):
+        for word in shell_words(text):
             parts = _workspace_segments(word, root)
             while parts[:1] == [".."]:
                 del parts[0]
