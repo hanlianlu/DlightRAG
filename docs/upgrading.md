@@ -582,6 +582,20 @@ ALTER TABLE dlightrag_privacy_settings
 COMMIT;
 ```
 
+### A connection that only reads
+
+A personal MCP connection may be held to the tools its server marks as read-only, and a Run keeps the choice it began with.
+Connections and Runs that exist are not held to it:
+
+```sql
+BEGIN;
+ALTER TABLE dlightrag_connection_heads
+    ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dlightrag_answer_connection_pins
+    ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT FALSE;
+COMMIT;
+```
+
 ## The Extensions
 
 The image carries pgvector 1.0.0 and pg_textsearch 1.6.1. A database the previous image created keeps

@@ -745,7 +745,7 @@ wheels = [
 
 [[package]]
 name = "dlightrag"
-version = "5.1.18"
+version = "5.1.19"
 source = { editable = "." }
 dependencies = [
     { name = "aiobotocore" },
@@ -894,7 +894,7 @@ dev = [
 
 [[package]]
 name = "dlightrag-memory"
-version = "5.1.18"
+version = "5.1.19"
 source = { editable = "packages/memory" }
 dependencies = [
     { name = "asyncpg" },
@@ -911,12 +911,12 @@ requires-dist = [
 
 [[package]]
 name = "dlightrag-mineru"
-version = "5.1.18"
+version = "5.1.19"
 source = { editable = "packages/mineru" }
 
 [[package]]
 name = "dlightrag-observability"
-version = "5.1.18"
+version = "5.1.19"
 source = { editable = "packages/observability" }
 dependencies = [
     { name = "opentelemetry-exporter-otlp-proto-http" },

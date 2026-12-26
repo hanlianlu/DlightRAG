@@ -265,3 +265,91 @@ async def test_pg_run_store_emits_unified_notify_on_all_immediate_queued_transit
         is True
     )
     assert not any("pg_notify" in sql for sql, _ in conn_defer_future.executed)
+
+
+async def test_finish_fenced_run_preserves_answer_only_on_explicit_cancel_not_cancel_beaten_success() -> (
+    None
+):
+    """Cancel-beaten finish_success yields with result=None (or usage-only), while explicit
+    finish_cancelled commits the Run's partial_result (answer + usage) intact."""
+    import json
+    import uuid
+
+    from dlightrag.adapters.postgres.runtime._terminal import finish_fenced_run
+
+    class _FakeTerminalConn:
+        def __init__(self, responses: list[object]) -> None:
+            self._responses = list(responses)
+            self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            self.calls.append((sql, args))
+            return self._responses.pop(0)
+
+    run_id = uuid.uuid4()
+
+    # 1) finish_success beaten by an already-recorded cancellation -> result_json is NULL.
+    conn_beaten = _FakeTerminalConn([1, None, True, 2])
+    outcome_beaten = await finish_fenced_run(
+        conn_beaten,
+        owner_id="owner-1",
+        run_id=run_id,
+        lease_owner="w1",
+        fencing_epoch=1,
+        status="succeeded",
+        stop_reason="stop",
+        result={"answer": "hello"},
+        error_kind=None,
+        error_message=None,
+        event_type="done",
+        payload={"status": "succeeded"},
+        withhold_on_cancel=True,
+    )
+    assert outcome_beaten.committed is True
+    assert outcome_beaten.status == "cancelled"
+    assert conn_beaten.calls[-1][1][6] is None
+
+    # 2) finish_success beaten by cancellation with usage -> preserves only usage, not answer.
+    conn_usage = _FakeTerminalConn([1, None, True, 3])
+    outcome_usage = await finish_fenced_run(
+        conn_usage,
+        owner_id="owner-1",
+        run_id=run_id,
+        lease_owner="w1",
+        fencing_epoch=1,
+        status="succeeded",
+        stop_reason="stop",
+        result={"answer": "hello", "usage": {"total_tokens": 42}},
+        error_kind=None,
+        error_message=None,
+        event_type="done",
+        payload={"status": "succeeded"},
+        withhold_on_cancel=True,
+    )
+    assert outcome_usage.committed is True
+    assert outcome_usage.status == "cancelled"
+    assert json.loads(str(conn_usage.calls[-1][1][6])) == {"usage": {"total_tokens": 42}}
+
+    # 3) Explicit finish_cancelled (withhold_on_cancel=False) preserves partial answer + usage.
+    conn_cancel = _FakeTerminalConn([1, 4])
+    outcome_cancel = await finish_fenced_run(
+        conn_cancel,
+        owner_id="owner-1",
+        run_id=run_id,
+        lease_owner="w1",
+        fencing_epoch=1,
+        status="cancelled",
+        stop_reason=None,
+        result={"answer": "partial stream", "usage": {"total_tokens": 17}},
+        error_kind=None,
+        error_message=None,
+        event_type="done",
+        payload={"status": "cancelled"},
+        withhold_on_cancel=False,
+    )
+    assert outcome_cancel.committed is True
+    assert outcome_cancel.status == "cancelled"
+    assert json.loads(str(conn_cancel.calls[-1][1][6])) == {
+        "answer": "partial stream",
+        "usage": {"total_tokens": 17},
+    }

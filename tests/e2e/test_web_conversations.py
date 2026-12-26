@@ -511,8 +511,18 @@ def test_browser_back_respects_the_shared_draft_guard(page: Page) -> None:
     conversation_id = _active_id(page)
     page.get_by_role("button", name="New chat").click()
     page.locator(f'[data-conversation-id="{conversation_id}"] .conversation-select').click()
-    page.get_by_role("textbox", name="Message").fill("keep this route")
+    # Text-only drafts persist per conversation without interrupting Back navigation.
+    page.get_by_role("textbox", name="Message").fill("saved per conversation")
+    page.go_back()
+    page.wait_for_url("**/web/")
+    assert page.get_by_role("textbox", name="Message").input_value() == ""
 
+    page.locator(f'[data-conversation-id="{conversation_id}"] .conversation-select').click()
+    page.wait_for_url(f"**/web/conversations/{conversation_id}")
+    assert page.get_by_role("textbox", name="Message").input_value() == "saved per conversation"
+
+    # Staged attachments cannot be persisted across navigation, so Back guards them.
+    _add_draft_with_image(page, "keep this route")
     page.go_back()
     dialog = page.get_by_role("dialog", name="Discard draft?")
     dialog.get_by_role("button", name="Keep editing").click()
@@ -547,7 +557,7 @@ def test_draft_confirmation_and_sidebar_toggle_preserve_the_composer(page: Page)
     page.goto("/web/")
     # The shell redraws the composer while it boots, and a draft typed before that is lost.
     page.locator("[aria-current='page']").wait_for()
-    page.get_by_role("textbox", name="Message").fill("Unsent draft")
+    _add_draft_with_image(page, "Unsent draft")
 
     composer = page.locator("#composer")
     composer_handle = composer.evaluate_handle("node => node")
