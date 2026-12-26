@@ -24,11 +24,11 @@ import mimetypes
 import secrets
 import struct
 from bisect import bisect_left, bisect_right
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib.metadata import version
-from itertools import accumulate
+from itertools import accumulate, groupby
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -82,6 +82,7 @@ from dlightrag.engine.ai.media import verify_web_image_bytes
 from dlightrag.engine.ai.tokens import estimate_tokens
 from dlightrag.engine.documents.charset import declared_charset
 from dlightrag.engine.documents.converters import (
+    PDF_PAGES,
     ConversionRefusedError,
     DocumentConversionError,
     ExtractedVisual,
@@ -136,6 +137,9 @@ BROWSER_RENDER = "browser_render"
 _RENDERED_FILENAME = "rendered.html"
 #: The serialized DOM is UTF-8 whatever its own ``<meta charset>`` says.
 _RENDERED_MIME = "text/html; charset=utf-8"
+#: A page that hands over fewer characters than this, and carries scripts, is more often the shell they
+#: build it in than a page: its menu and a skip link, where the article should be.
+_SHELL_TEXT_CHARS = 500
 #: A cursor names the representation it pages, so one Resource's two cannot be confused.
 _RENDERED_CURSOR_PREFIX = "r."
 _VISUAL_CURSOR_KIND = "visual"
@@ -262,6 +266,8 @@ class _ConvertedResource:
     evidence_available: bool = True
     note: str | None = None
     extraction_status: str = EXTRACTION_TEXT
+    #: Whether the text says which of the document's pages it is of (a PDF read page by page).
+    paged: bool = False
 
     def __post_init__(self) -> None:
         self.text = lf_text(self.text)
@@ -960,7 +966,9 @@ class ResourceRegistry:
             representation, view = await self._read_text_view(resource, effect_owner=effect_owner)
             canonical = self._canonical_resource_id(resource_id)
             if not view.evidence_available or not view.text:
-                raise ResourceAdmissionError("Resource has no extracted text to copy")
+                raise ResourceAdmissionError(
+                    " ".join(filter(None, ("Resource has no extracted text to copy.", view.note)))
+                )
             return AdmittedBytes(
                 canonical,
                 "text/markdown",
@@ -969,6 +977,7 @@ class ResourceRegistry:
                     *self.conversion_effects(canonical),
                     *(self.rendered_effects(canonical) if _is_rendered(representation) else ()),
                 ),
+                note=view.note,
             )
         if (
             format is None
@@ -1177,13 +1186,16 @@ class ResourceRegistry:
         needle: str,
         *,
         max_window_tokens: int,
+        offset: int | None = None,
+        limit: int | None = None,
         rendered: bool = False,
         effect_owner: ResourceEffectOwner | None = None,
     ) -> ResourceFindResult:
         """The lines of the Resource's text that hold *needle*, for the model to read around.
 
         The text is the one a read pages, reached by the same acquisition and conversion, and
-        the lines are numbered as ``offset`` counts them. The answer is a locator, never
+        the lines are numbered as ``offset`` counts them. ``offset`` and ``limit`` name the lines
+        searched, from the first and to the last when not given. The answer is a locator, never
         evidence, and is trimmed to fit the budget; the count of matching lines is not.
         """
         if max_window_tokens < 1:
@@ -1193,14 +1205,30 @@ class ResourceRegistry:
             resource, rendered=rendered, effect_owner=effect_owner
         )
         text = view.text
-        matches = await asyncio.to_thread(find_lines, text, needle)
+        total_lines = line_count(text)
+        looked_at: tuple[int, int] | None = None
+        # A Resource with no text has no lines to name, as for a read of it.
+        if text and (offset is not None or limit is not None):
+            first = offset or 1
+            if first > total_lines:
+                raise ResourceOffsetError(
+                    first,
+                    total_lines,
+                    extraction_status=view.extraction_status,
+                    note=view.note,
+                )
+            last = total_lines if limit is None else min(total_lines, first + limit - 1)
+            looked_at = (first, last)
+        matches = await asyncio.to_thread(find_lines, text, needle, within=looked_at)
         found = ResourceFindResult(
             resource_id=self._canonical_resource_id(resource.resource_id),
             needle=needle,
             lines=matches.shown,
             matching_lines=matches.total,
-            total_lines=line_count(text),
+            total_lines=total_lines,
             extraction_status=view.extraction_status,
+            looked_at=looked_at,
+            elsewhere=matches.elsewhere,
             note=view.note,
             rendered=_is_rendered(representation),
         )
@@ -1651,12 +1679,13 @@ class ResourceRegistry:
             ),
             evidence_available=bool(snapshot.text.strip()),
             extraction_status=snapshot.extraction_status,
+            paged=snapshot.converter == PDF_PAGES,
             note=" ".join(
                 filter(
                     None,
                     (
                         snapshot.note,
-                        f"Known OCR pages: {list(snapshot.known_ocr_pages)} of {snapshot.known_page_count}."
+                        f"Pages without words: {_page_ranges(snapshot.known_ocr_pages)} of {snapshot.known_page_count}."
                         if snapshot.known_ocr_pages
                         else None,
                     ),
@@ -1826,12 +1855,23 @@ class ResourceRegistry:
         notes = [view.note] if view.note else []
         if _is_rendered(representation):
             notes.insert(0, _rendered_note(resource, representation))
+        elif (
+            self._page_renderer is not None
+            and resource.url is not None
+            and len(view.text) < _SHELL_TEXT_CHARS
+            and b"<script"
+            in self._fetched.get(self._canonical_resource_id(resource.resource_id), b"")
+        ):
+            notes.append(
+                f"Only {len(view.text)} characters of text, in a page that carries scripts: where they build the page, rendered=true reads it as they leave it."
+            )
         if _is_pdf(resource.filename, resource.declared_mime) and not _is_rendered(representation):
             count = self._pdf_counts.get(resource.resource_id)
             if count is not None:
                 notes.append(f"Physical PDF page count: {count}.")
+            unmapped = "" if view.paged else "; physical pages are not mapped to text lines"
             notes.append(
-                f"Extracted text view; physical pages are not mapped to text lines. Use view(resource_id={resource.resource_id!r}) for a bounded page overview, or locator='1' for page detail."
+                f"Extracted text view{unmapped}. Use view(resource_id={resource.resource_id!r}) for a bounded page overview, or locator='1' for page detail."
             )
         elif is_convertible(representation.filename, representation.declared_mime):
             notes.append(
@@ -2529,6 +2569,14 @@ def _unavailable_web_view(browser_failure: AgentBrowserError | None = None) -> _
         note=note,
         extraction_status="unavailable",
     )
+
+
+def _page_ranges(pages: Sequence[int]) -> str:
+    """Page numbers in order, a run of them by its ends: ``1-17, 19``."""
+    runs = [
+        [page for _, page in run] for _, run in groupby(enumerate(pages), lambda it: it[1] - it[0])
+    ]
+    return ", ".join(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]) for run in runs)
 
 
 def _is_rendered(representation: _Registered) -> bool:

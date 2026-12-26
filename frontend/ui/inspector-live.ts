@@ -13,7 +13,7 @@ import {
   type LiveInputEvent,
   type LiveUpdate,
 } from '../api/live-browser.ts';
-import {icon} from '../design-system/index.ts';
+import {icon, isImeKey} from '../design-system/index.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import liveStyles from '../styles/inspector-live.module.css';
 
@@ -121,6 +121,8 @@ export class DlInspectorLive extends LightElement {
   #driver: string | null = null;
   /** This dock's own count of the input events it has sent, oldest first. */
   #inputSequence = 0;
+  /** Whether the immediately preceding key pressed on the stage was Escape (for WCAG 2.1.2 breakout). */
+  #lastKeyWasEscape = false;
   #screenshotFailed = false;
   /** When the last pointer move was sent, and where the pointer is now. */
   #lastMove = 0;
@@ -295,6 +297,7 @@ export class DlInspectorLive extends LightElement {
     this.#handBack();
     this.#input = null;
     this.#driver = null;
+    this.#lastKeyWasEscape = false;
     this.attached = false;
     this.rung = [null, null];
     this.base = [null, null];
@@ -674,8 +677,9 @@ export class DlInspectorLive extends LightElement {
     this.#lastPoint = null;
   }
 
-  #clicked(event: MouseEvent): void {
+  #stageMouseButton(event: MouseEvent, button: 'left' | 'right' | 'middle'): void {
     if (!this.#driving()) return;
+    this.#lastKeyWasEscape = false;
     const canvas = this.#frameCanvas();
     if (canvas === null) return;
     const box = canvas.getBoundingClientRect();
@@ -685,9 +689,24 @@ export class DlInspectorLive extends LightElement {
       action: 'click',
       x: Math.round((event.clientX - box.left) * (canvas.width / box.width)),
       y: Math.round((event.clientY - box.top) * (canvas.height / box.height)),
-      button: event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left',
+      button,
     });
     event.preventDefault();
+  }
+
+  #clicked(event: MouseEvent): void {
+    if (event.button !== 0) return;
+    this.#stageMouseButton(event, 'left');
+  }
+
+  #contextmenu(event: MouseEvent): void {
+    event.preventDefault();
+    this.#stageMouseButton(event, 'right');
+  }
+
+  #auxclick(event: MouseEvent): void {
+    if (event.button !== 1) return;
+    this.#stageMouseButton(event, 'middle');
   }
 
   /** The canvas a frame is drawn on, or null while the stage shows something else. */
@@ -697,10 +716,50 @@ export class DlInspectorLive extends LightElement {
   }
 
   #keydown(event: KeyboardEvent): void {
-    if (!this.#driving()) return;
+    if (!this.#driving() || isImeKey(event)) return;
+    // WCAG 2.1.2: never trap Tab/Shift+Tab inside the stage so keyboard users can reach
+    // "Hand back to the agent" and surrounding controls.
+    if (event.key === 'Tab') {
+      this.#lastKeyWasEscape = false;
+      return;
+    }
+    // Standalone modifier presses are folded into the subsequent key chord instead of sent bare.
+    if (
+      event.key === 'Shift'
+      || event.key === 'Control'
+      || event.key === 'Alt'
+      || event.key === 'Meta'
+    ) {
+      return;
+    }
+    // First Escape forwards to the remote page (e.g. to dismiss a site popup); a second
+    // consecutive Escape exits the stage cleanly and focuses the hand-back control.
+    if (event.key === 'Escape') {
+      if (this.#lastKeyWasEscape) {
+        this.#lastKeyWasEscape = false;
+        this.querySelector<HTMLButtonElement>('[data-live-control]')?.focus();
+        return;
+      }
+      this.#lastKeyWasEscape = true;
+      this.#send({type: 'key', action: 'press', key: 'Escape'});
+      event.preventDefault();
+      return;
+    }
+    this.#lastKeyWasEscape = false;
     // Typing goes to the page as keys, and the dock keeps none of it.
-    this.#send({type: 'key', action: 'press', key: event.key});
+    this.#send({type: 'key', action: 'press', key: this.#playwrightKey(event)});
     event.preventDefault();
+  }
+
+  #playwrightKey(event: KeyboardEvent): string {
+    const modifiers: string[] = [];
+    if (event.ctrlKey) modifiers.push('Control');
+    if (event.altKey) modifiers.push('Alt');
+    if (event.metaKey) modifiers.push('Meta');
+    if (event.shiftKey && (event.key.length > 1 || modifiers.length > 0)) {
+      modifiers.push('Shift');
+    }
+    return modifiers.length > 0 ? [...modifiers, event.key].join('+') : event.key;
   }
 
   #wheelled(event: WheelEvent): void {
@@ -807,8 +866,9 @@ export class DlInspectorLive extends LightElement {
     return html`
       <div class=${liveStyles.stage} tabindex=${taken ? '0' : nothing}
            @mousemove=${this.#pointer} @click=${this.#clicked}
+           @auxclick=${this.#auxclick}
            @keydown=${this.#keydown} @wheel=${this.#wheelled}
-           @contextmenu=${(event: Event) => event.preventDefault()}>
+           @contextmenu=${this.#contextmenu}>
         <canvas class=${liveStyles.frame} width=${frame.width} height=${frame.height}
                 role="img"
                 aria-label=${msg('The page this Run is driving', {id: 'inspectorLive.frameAlt'})}></canvas>
@@ -822,7 +882,7 @@ export class DlInspectorLive extends LightElement {
     const observer = this.#observer();
     return html`
       <div class=${liveStyles.controls}>
-        <button type="button" class=${liveStyles.action} ?disabled=${!live || observer}
+        <button type="button" class=${liveStyles.action} data-live-control ?disabled=${!live || observer}
                 aria-label=${taken
                   ? msg('Hand the browser back to the agent', {id: 'inspectorLive.releaseAria'})
                   : observer

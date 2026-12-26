@@ -30,6 +30,7 @@ from dlightrag.application.model_connections.notices import ModelsNotices
 from dlightrag.application.notices.core_types import (
     CONNECTION_NEEDS_AUTHORIZATION,
     GOAL_BLOCKED,
+    GOAL_COMPLETED,
     MODELS_EMBEDDING_MISMATCH,
     MODELS_UNAVAILABLE,
     SCHEDULE_CHECK_CAPPED,
@@ -236,6 +237,43 @@ async def test_a_write_that_leaves_a_goal_blocked_raises_a_notice_pointing_at_it
     assert (raised.target.kind, raised.target.ref) == (TargetKind.CONVERSATION, "chat-1")
     # The reason is read where the goal is; the Notice carries only counts.
     assert raised.params.model_dump() == {"rounds": 2, "max_rounds": 5}
+
+
+async def test_a_write_that_completes_a_goal_raises_goal_completed_notice():
+    sink = RecordingSink()
+    goals = _Goals(sink)
+    active = _goal()
+    await goals.store.insert(owner_id=OWNER, session_id=SESSION, goal=active, run_id="r1")
+    assert sink.raised == []
+
+    completed = replace(active, revision=2, phase=GoalPhase.COMPLETE)
+    await goals.store.replace(
+        owner_id=OWNER,
+        session_id=SESSION,
+        previous=active,
+        goal=completed,
+        run_id="r2",
+    )
+
+    (raised,) = sink.raised
+    assert raised.type == GOAL_COMPLETED.name
+    assert raised.key == GOAL_COMPLETED.key("goal-1")
+    assert raised.audience == AUDIENCE
+    assert raised.severity is Severity.ACTION
+    assert raised.target is not None
+    assert (raised.target.kind, raised.target.ref) == (TargetKind.CONVERSATION, "chat-1")
+    assert raised.params.model_dump() == {"rounds": 2, "max_rounds": 5}
+
+    # Updating an already-complete goal does not emit a duplicate completion notice.
+    sink.raised.clear()
+    await goals.store.replace(
+        owner_id=OWNER,
+        session_id=SESSION,
+        previous=completed,
+        goal=replace(completed, revision=3),
+        run_id="r3",
+    )
+    assert sink.raised == []
 
 
 async def test_a_blocked_goal_that_is_resumed_cleared_or_replaced_resolves_its_notice():

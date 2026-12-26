@@ -1575,3 +1575,45 @@ def test_the_round_prompt_continues_the_session_and_never_claims_a_new_context()
         "inactive goal",
     ):
         assert stale not in folded, f"the round prompt still claims {stale!r}"
+
+
+@pytest.mark.asyncio
+async def test_schedule_goal_round_blocks_when_schedule_daily_token_budget_is_exhausted() -> None:
+    store = FakeGoalStore()
+    goals = GoalService(store=store)
+    goal = await _goal(goals)
+    answers = FakeAnswers()
+    checked: list[tuple[str, str]] = []
+
+    async def budget_check(*, owner_id: str, goal_id: str) -> str | None:
+        checked.append((owner_id, goal_id))
+        return "Schedule daily token budget exhausted (1000/1000 tokens used in the last 24 hours)."
+
+    driver = _driver(goal_service=goals, answers=answers, runs=_runs(_view()))
+    driver.bind_schedule_budget_check(budget_check)
+
+    await driver.settle(_settled())
+
+    assert checked == [(_OWNER, goal.id)]
+    assert answers.requests == []
+    final = store.rows[(_OWNER, _SESSION)]
+    assert final.phase is GoalPhase.BLOCKED
+    assert final.blocked_reason is not None and "daily token budget" in final.blocked_reason
+
+
+@pytest.mark.asyncio
+async def test_goal_round_blocks_when_owner_daily_token_limit_is_exceeded() -> None:
+    from dlightrag.application.answer.service.contracts import DailyTokenLimitError
+
+    store = FakeGoalStore()
+    goals = GoalService(store=store)
+    await _goal(goals)
+    answers = FakeAnswers()
+    answers.raises = DailyTokenLimitError(limit=5000, spent=5200)
+    driver = _driver(goal_service=goals, answers=answers, runs=_runs(_view()))
+
+    await driver.settle(_settled())
+
+    final = store.rows[(_OWNER, _SESSION)]
+    assert final.phase is GoalPhase.BLOCKED
+    assert final.blocked_reason is not None and "daily token limit" in final.blocked_reason

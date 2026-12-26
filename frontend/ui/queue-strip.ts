@@ -45,12 +45,21 @@ export class DlQueueStrip extends LightElement {
     void this.#load();
   }
 
-  protected override updated(changed: PropertyValues<this>): void {
-    super.updated(changed);
+  protected override willUpdate(changed: PropertyValues<this>): void {
+    super.willUpdate(changed);
     if (changed.has('conversationId')) {
       this.#expanded = false;
       this.#editingId = null;
       this.#draft = '';
+      if (!this.conversationId) {
+        this.#items = [];
+      }
+    }
+  }
+
+  protected override updated(changed: PropertyValues<this>): void {
+    super.updated(changed);
+    if (changed.has('conversationId') && this.conversationId) {
       void this.#load();
     }
   }
@@ -63,7 +72,13 @@ export class DlQueueStrip extends LightElement {
   async #load(): Promise<void> {
     const conversationId = this.conversationId;
     if (!conversationId) {
-      this.#items = [];
+      if (this.#items.length > 0 || this.#expanded || this.#editingId !== null) {
+        this.#items = [];
+        this.#expanded = false;
+        this.#editingId = null;
+        this.#draft = '';
+        this.requestUpdate();
+      }
       return;
     }
     try {

@@ -400,6 +400,8 @@ def operation_state_payload(state: RunOperationState) -> dict[str, Any]:
             provider_attempts=state.provider_attempts,
             steers=[item.canonical_payload() for item in state.steers],
         )
+        if state.compaction_declined:
+            payload["compaction_declined"] = True
         _encode_wrap_up(payload, state.wrap_up)
     elif isinstance(state, ProviderRequestPending):
         payload.update(
@@ -536,6 +538,7 @@ def decode_operation_state(payload: dict[str, Any]) -> RunOperationState:
             turn_count=turn_count,
             provider_attempts=int(payload.get("provider_attempts") or 0),
             steers=_steers(payload),
+            compaction_declined=bool(payload.get("compaction_declined", False)),
             wrap_up=_wrap_up(payload),
         )
     if kind == "provider_request_pending":

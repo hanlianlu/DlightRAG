@@ -3,11 +3,39 @@
 
 from collections.abc import Mapping
 from typing import Any, TypeGuard
+from urllib.parse import quote
 
 from fastapi import HTTPException
 
 #: Served with an SVG, which is a document: it may draw, and no script or load of its own runs.
 INERT_SVG_CSP = "sandbox; default-src 'none'; img-src data:"
+
+
+def _content_disposition(disposition: str, raw_filename: str) -> str:
+    """Build an ASCII-safe RFC 5987 Content-Disposition header value.
+
+    Starlette encodes HTTP header values as latin-1, so ``filename="..."`` must hold only
+    printable ASCII while ``filename*=UTF-8''...`` preserves UTF-8 filenames (e.g. ``报告.pdf``)
+    for modern browsers.
+    """
+    cleaned = (
+        "".join(ch for ch in raw_filename if ord(ch) >= 32 and ord(ch) != 127)
+        .replace("/", "_")
+        .replace("\\", "_")
+        .strip(" .")
+    )
+    if not cleaned:
+        cleaned = "artifact"
+    ascii_fallback = "".join(
+        ch if (32 <= ord(ch) <= 126 and ch not in {'"', "\\", ";"}) else "_" for ch in cleaned
+    ).strip(" .")
+    stem, dot, ext = ascii_fallback.rpartition(".")
+    has_ext = bool(dot and ext and all(ch.isalnum() for ch in ext))
+    stem_to_check = stem if has_ext else ascii_fallback
+    if not any(ch.isalnum() for ch in stem_to_check):
+        ascii_fallback = f"artifact.{ext}" if has_ext else "artifact"
+    encoded = quote(cleaned, safe="")
+    return f"{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 
 
 def artifact_range(header: str, total: int) -> tuple[int, int | None, int, str | None]:
@@ -43,21 +71,22 @@ def artifact_response(
 ) -> tuple[str, dict[str, str]]:
     """Return the safe media type and headers for inert Artifact bytes."""
     media_type = str(descriptor.get("media_type") or "application/octet-stream")
+    base_media_type = media_type.split(";", 1)[0].strip().lower()
     safe_inline = (
-        media_type.startswith("image/")
-        or media_type.startswith("video/")
-        or media_type == "application/pdf"
+        base_media_type.startswith("image/")
+        or base_media_type.startswith("video/")
+        or base_media_type == "application/pdf"
     )
     effective_type = media_type if safe_inline and not download else "application/octet-stream"
-    filename = str(descriptor.get("filename") or "artifact").replace('"', "_")
+    filename = str(descriptor.get("filename") or "artifact")
     disposition = "attachment" if download or not safe_inline else "inline"
     headers = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, no-store",
-        "Content-Disposition": f'{disposition}; filename="{filename}"',
+        "Content-Disposition": _content_disposition(disposition, filename),
         "X-Content-Type-Options": "nosniff",
     }
-    if media_type == "image/svg+xml":
+    if base_media_type == "image/svg+xml":
         headers["Content-Security-Policy"] = INERT_SVG_CSP
     if content_range is not None:
         headers["Content-Range"] = content_range

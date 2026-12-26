@@ -230,7 +230,9 @@ export class ConversationRouteController implements ReactiveController {
 
   async #guard(next: WebRoute): Promise<boolean> {
     if (this.lifecycleInFlight || this.blocksLeaving()) return false;
-    if (!this.hasDraft) return true;
+    // Unsent text drafts are persisted per conversation and restored automatically on return,
+    // so only in-memory staged attachments require a discard confirmation when switching chats.
+    if (!this.#options.chat()?.hasStagedAttachments) return true;
     const accepted = await this.#options.ui.confirmDiscardDraft(next);
     if (accepted) this.#options.chat()?.clearDraft();
     return accepted;

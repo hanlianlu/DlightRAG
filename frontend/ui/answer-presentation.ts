@@ -11,6 +11,7 @@ import type {
   PresentationPart,
   PresentationSource,
 } from '../api/conversations.ts';
+import {icon} from '../design-system/index.ts';
 import {raise} from '../lib/dom.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {safeExternalHttpHref, safeImageSrc, safeSameOriginHref} from '../lib/urls.ts';
@@ -20,6 +21,7 @@ import {artifactDeliveryRecord} from './artifact-attestation.ts';
 import {artifactDownloadLink} from './artifact-download.ts';
 import {holdsDiagramSource} from './mermaid.ts';
 import {mountRichHtml, typesetRichContent} from './rich-rendering.ts';
+import {requestToast} from './toast-request.ts';
 import './video-playback.ts';
 
 /** How long a reference the trace points at stays lit.
@@ -27,6 +29,7 @@ import './video-playback.ts';
  * Long enough for an eye to land on the row it was sent to, short enough that the page is not
  * left carrying a highlight the reader did not ask for. */
 const REFERENCE_HIGHLIGHT_MS = 2000;
+const CODE_COPY_FEEDBACK_MS = 2000;
 
 interface ArtifactOpenDetail {
   artifact: AnswerArtifact;
@@ -49,9 +52,16 @@ export interface ShowReferenceDetail {
   runId?: string | null;
 }
 
+interface MountedCodeBlock {
+  key: string;
+  code: HTMLElement;
+  slot: HTMLSpanElement;
+}
+
 interface MountedRichPart {
   html: string;
   links: {anchor: HTMLAnchorElement; slot: HTMLSpanElement | null}[];
+  codeBlocks: MountedCodeBlock[];
 }
 
 /** The name of the bytes behind one Answer image, for the places a reader gets one name.
@@ -86,6 +96,8 @@ export class AnswerPresentationElement extends LightElement {
 
   #mountedRichParts = new WeakMap<HTMLElement, MountedRichPart>();
   #highlightTimer: ReturnType<typeof setTimeout> | undefined;
+  #copiedCodeKey: string | null = null;
+  #codeCopyTimer: ReturnType<typeof setTimeout> | undefined;
   /** The one id the delivery record's disclosure names; every Answer on a page needs its own. */
   readonly #recordEvidenceId = `answer-artifact-record-${crypto.randomUUID()}`;
 
@@ -108,6 +120,7 @@ export class AnswerPresentationElement extends LightElement {
 
   override disconnectedCallback(): void {
     this.#clearHighlight();
+    this.#clearCodeCopy();
     super.disconnectedCallback();
   }
 
@@ -118,6 +131,7 @@ export class AnswerPresentationElement extends LightElement {
     this.recordExpanded = false;
     // A lit row belongs to the Answer the trace was pointing at, not to the one that replaces it.
     this.#clearHighlight();
+    this.#clearCodeCopy();
   }
 
   protected override updated(changed: PropertyValues<this>): void {
@@ -138,9 +152,11 @@ export class AnswerPresentationElement extends LightElement {
           html: part.html,
           links: [...host.querySelectorAll<HTMLAnchorElement>('a[href]')]
             .map((anchor) => ({anchor, slot: null})),
+          codeBlocks: this.#mountCodeCopySlots(host, index),
         };
         this.#mountedRichParts.set(host, mounted);
       }
+      this.#renderCodeCopyButtons(mounted);
       this.#upgradeLinkCards(mounted, presentation);
       for (const [partIndex, placed] of presentation.parts.entries()) {
         if (placed.slot == null) continue;
@@ -237,6 +253,79 @@ export class AnswerPresentationElement extends LightElement {
     }
     if (part.type === 'artifact' && part.artifact) return this.#artifact(part.artifact, part.inline);
     return nothing;
+  }
+
+  #mountCodeCopySlots(host: HTMLElement, partIndex: number): MountedCodeBlock[] {
+    const blocks: MountedCodeBlock[] = [];
+    let codeIndex = 0;
+    host.querySelectorAll<HTMLPreElement>('pre').forEach((pre) => {
+      if (pre.classList.contains('mermaid-source')) return;
+      const code = pre.querySelector<HTMLElement>('code');
+      if (!code || code.classList.contains('language-mermaid')) return;
+      const parent = pre.parentElement;
+      let container: HTMLElement;
+      if (parent?.classList.contains('highlight')) {
+        parent.classList.add(answerStyles['code-block-wrap']);
+        container = parent;
+      } else {
+        container = document.createElement('div');
+        container.className = answerStyles['code-block-wrap'];
+        pre.replaceWith(container);
+        container.append(pre);
+      }
+      const slot = document.createElement('span');
+      slot.className = answerStyles['code-copy-slot'];
+      slot.dataset.answerTyped = '';
+      container.append(slot);
+      blocks.push({key: `${partIndex}:${codeIndex}`, code, slot});
+      codeIndex += 1;
+    });
+    return blocks;
+  }
+
+  #renderCodeCopyButtons(mounted: MountedRichPart): void {
+    for (const block of mounted.codeBlocks) {
+      const copied = this.#copiedCodeKey === block.key;
+      render(
+        html`<button type="button" class=${answerStyles['code-copy-button']} data-code-copy
+                     aria-label=${copied
+                       ? msg('Code copied', {id: 'answerPresentation.copiedCodeAria'})
+                       : msg('Copy code', {id: 'answerPresentation.copyCodeAria'})}
+                     @click=${() => void this.#copyCodeBlock(block)}>
+          ${icon(copied ? 'check' : 'copy', {size: 'xs'})}
+          <span>${copied
+            ? msg('Copied', {id: 'answerPresentation.copiedCode'})
+            : msg('Copy', {id: 'answerPresentation.copyCode'})}</span>
+        </button>`,
+        block.slot,
+      );
+    }
+  }
+
+  async #copyCodeBlock(block: MountedCodeBlock): Promise<void> {
+    const text = block.code.textContent ?? '';
+    try {
+      await navigator.clipboard.writeText(text);
+      this.#copiedCodeKey = block.key;
+      clearTimeout(this.#codeCopyTimer);
+      this.#codeCopyTimer = setTimeout(() => {
+        this.#codeCopyTimer = undefined;
+        this.#copiedCodeKey = null;
+        this.requestUpdate();
+      }, CODE_COPY_FEEDBACK_MS);
+      this.requestUpdate();
+    } catch {
+      requestToast(this, {
+        tone: 'error',
+        message: msg('Could not copy code.', {id: 'answerPresentation.copyCodeFailed'}),
+      });
+    }
+  }
+
+  #clearCodeCopy(): void {
+    clearTimeout(this.#codeCopyTimer);
+    this.#codeCopyTimer = undefined;
+    this.#copiedCodeKey = null;
   }
 
   #upgradeLinkCards(mounted: MountedRichPart, presentation: AnswerPresentation): void {

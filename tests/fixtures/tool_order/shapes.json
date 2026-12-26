@@ -62,7 +62,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "c6405b997b67237d47fd5ee6a67c56d20c0634dc236a7c19934638c5369b3b79"
+    "plan_digest": "d8b80ae041b142f571ce3e73c430741cda18ce716180332a331291adeed14683"
   },
   "browser_registering_with_mail_beside_a_workspace": {
     "bound": [
@@ -113,7 +113,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "43b9f85d22084453d833ef161c1230b457b2d6d7d64baf766da9f7d0f4d7ac4a"
+    "plan_digest": "d96a8ea5e97c6ad6fc25fb7f08982652f26bf8a322475673be96c134520febcf"
   },
   "child_asking_for_what_it_may_not_hold": {
     "bound": [
@@ -145,7 +145,7 @@
       "ask_parent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "e15452a95208d980bd775aadde944cbfc584aaed8737fd47f64bf7c2fc41bd90"
+    "plan_digest": "5cdfea54a581a060ed1f402e695883e51bed7e2c33ed5cf763bf85363894d477"
   },
   "child_with_connections_narrowed_away": {
     "bound": [
@@ -211,7 +211,7 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "41262acb38646b880e578ca4b0eddd1ef30e4566aad1f191c1edb2b45fd36085"
+    "plan_digest": "af9abd4708dc773607a4f993d236b348e93551f249d32d7b8376c18dc6daaefd"
   },
   "child_without_a_workspace": {
     "bound": [
@@ -242,7 +242,7 @@
       "load_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "c1e470e202a0f0ec5c0807ca0175f25e63866ac89fdb88740e8939aa571bfcff"
+    "plan_digest": "89ba1af5c043458eece3b8cc4660b6337010cbf0d991f4fb1475bdd75b1583c6"
   },
   "connections": {
     "bound": [
@@ -273,7 +273,7 @@
       "read_subagent"
     ],
     "external_context_sha256": "ebc8f61cf3436939fcc01f4022aeb75169ac804c1e371dcfb0b5f123d8101dd8",
-    "plan_digest": "6827040dbe1cf933c2c2e0bbf64a17e60a98fe888ad34cf6cfc71739e259a609"
+    "plan_digest": "2102d6c0e737e90c9a204b4ec76eae2a5140b81285863003dcb0d9e2c0f5317f"
   },
   "connections_with_resources": {
     "bound": [
@@ -310,7 +310,7 @@
       "read_subagent"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "84491a2806dc9cbec1ef59a9e4305f2bdb5fc4f84959b6d3705c46b0b23cda6c"
+    "plan_digest": "bececf77d4a7bfe8c2bb80c5a0667a1d9d0f98fd4a803f02828bc9a90c4595f3"
   },
   "environment": {
     "bound": [
@@ -359,7 +359,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "47062ac8e0364926f8cc9b0c2b3e752e3b002ba00650417d83acca6472646068"
+    "plan_digest": "dcca05ef2ff19ab96afc2a739d9110541c31421cce0871a99f8d75036bc29ddb"
   },
   "everything": {
     "bound": [
@@ -454,7 +454,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "4aa06125e7215452f425f7096de84dda4cb813c64a2df58834280e52c2944d62"
+    "plan_digest": "ff5fefc5ae00a41c3aa03c791d7a6d93e09c35f2a2a79be6e14731bbfc2a743a"
   },
   "fire_started": {
     "bound": [
@@ -495,10 +495,7 @@
       "flag_for_owner",
       "update_schedule",
       "load_skill",
-      "materialize_skill",
-      "publish_skill",
-      "delete_skill",
-      "set_skill_enabled"
+      "materialize_skill"
     ],
     "control_prompt_sha256": "eb03177e2c9b67e54ae341d09c761f09db22757900e9a7eeb5fef4678e7d4aa4",
     "declared": [
@@ -539,13 +536,10 @@
       "flag_for_owner",
       "update_schedule",
       "load_skill",
-      "materialize_skill",
-      "publish_skill",
-      "delete_skill",
-      "set_skill_enabled"
+      "materialize_skill"
     ],
     "external_context_sha256": "1a96aac8cf83a250a1b17515be98b47835a56d4defdf17b321f52ede130a1e27",
-    "plan_digest": "b636bb76b1143042f39fdd5c6edacda074746ced99d55f0b069c0324540f8e5c"
+    "plan_digest": "444be0d4b0edac34b180c779702f1c81d67561788e57bc21fdf9ac98d51b8d14"
   },
   "goals": {
     "bound": [
@@ -578,7 +572,7 @@
       "update_goal"
     ],
     "external_context_sha256": null,
-    "plan_digest": "046e6e4992a53d6a1de78343ff746f84c7310bee4d9818e1391e6f3a06267711"
+    "plan_digest": "7a493f89d29b4b3e4b6baf30120b94d840011b4d9856669a0bf80f5e29a41e9c"
   },
   "memory": {
     "bound": [
@@ -613,7 +607,7 @@
       "memory_lookup"
     ],
     "external_context_sha256": null,
-    "plan_digest": "4c2713b4451d2de83af97a944d901a59983c1f079168b7b6441b267520e0f877"
+    "plan_digest": "893165954a3ff86c7050f1924878d36dc3c827c24174a334221a96acdde8f373"
   },
   "minimum": {
     "bound": [
@@ -640,7 +634,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "caee0bea17296b6f7ea52de5550cda1810997a286b0d229caad401d1e57f00df"
+    "plan_digest": "184ace74da221641ba73737cc943ad9acb6f56380cba6288ef80456c10230ff0"
   },
   "schedules": {
     "bound": [
@@ -675,7 +669,7 @@
       "delete_schedule"
     ],
     "external_context_sha256": null,
-    "plan_digest": "276f6b8aaf0b7e6c70352f9964e56d336c29c9ec7172a4f43429715e063a0a2b"
+    "plan_digest": "17da135952ebf36e9a9d4ad5e2f8e451ce53504b546668e123a976709864dcb0"
   },
   "skills_to_load": {
     "bound": [
@@ -706,7 +700,7 @@
       "materialize_skill"
     ],
     "external_context_sha256": null,
-    "plan_digest": "ec8b7673e963b8c997ab3caf21253d928e0f96a7f424a7e6d3d315641d726918"
+    "plan_digest": "7509e7a5f0025c1d7a5a4909245a62aeaf9cc98ff2bf2bc781f6bd7ccc6113cb"
   },
   "skills_to_publish": {
     "bound": [
@@ -719,6 +713,10 @@
       "message_subagent",
       "reply_subagent",
       "read_subagent",
+      "list_schedules",
+      "create_schedule",
+      "update_schedule",
+      "delete_schedule",
       "load_skill",
       "materialize_skill",
       "publish_skill",
@@ -736,6 +734,10 @@
       "message_subagent",
       "reply_subagent",
       "read_subagent",
+      "list_schedules",
+      "create_schedule",
+      "update_schedule",
+      "delete_schedule",
       "load_skill",
       "materialize_skill",
       "publish_skill",
@@ -743,7 +745,7 @@
       "set_skill_enabled"
     ],
     "external_context_sha256": null,
-    "plan_digest": "eb39aadabbd4b9118969c989c8982a80c205b4b5710c306ea130be607a68aa86"
+    "plan_digest": "2d9ae3a8a3ce011a158599f4547678a1bf96d08c5ea3c9d6ec3515b2ceeee7ac"
   },
   "web": {
     "bound": [
@@ -772,7 +774,7 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "e7366750dd981d46715b4845a9fa24282c70d74bbc91215ffbe21adcb86d82ec"
+    "plan_digest": "7018bffd634d652a9481d81856d4fb61ccdccb645a5569aced09648bb5443494"
   },
   "web_and_environment": {
     "bound": [
@@ -823,6 +825,6 @@
       "read_subagent"
     ],
     "external_context_sha256": null,
-    "plan_digest": "1144911f377a3cb8c13f6ae7ce78b85781110fbd62051f6b397669152e930ae8"
+    "plan_digest": "d6ad4a3ca000680c163212e47153f7e06059ffa813ec6098e09f08b781db6e49"
   }
 }

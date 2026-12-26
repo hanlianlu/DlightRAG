@@ -45,6 +45,9 @@ const RUN_ERROR_KIND_COPY: Record<string, string> = {
   active_run_limit:
     'You have as many answers in progress as you may run at once. '
     + 'Wait for one to finish or stop one, then try again.',
+  owner_daily_token_limit:
+    'You have reached your daily token limit for answers. '
+    + 'Wait for the rolling 24-hour window to clear, then try again.',
   session_busy:
     'Another answer in this conversation was using the agent lane. This answer did not run. '
     + 'Retry; if the other answer is still working, send this message again and it will be '

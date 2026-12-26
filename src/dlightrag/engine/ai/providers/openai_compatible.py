@@ -3,7 +3,7 @@
 
 import json
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from typing import Any
 
@@ -41,8 +41,95 @@ from dlightrag.engine.ai.vendor_hosts import (
     is_official_openai_base_url,
     is_openrouter_base_url,
 )
+from dlightrag.engine.dependencies import ProviderUnavailableError, TransientDependencyError
 
 logger = logging.getLogger(__name__)
+
+
+class IncompleteStreamError(ProviderUnavailableError):
+    """An OpenAI-compatible SSE stream ended without a terminal finish_reason."""
+
+    def __init__(
+        self, message: str = "OpenAI-compatible stream ended without a finish_reason"
+    ) -> None:
+        TransientDependencyError.__init__(self, "providers", message)
+
+
+class _ReasoningDetailsAccumulator:
+    """Coalesce streaming OpenRouter ``reasoning_details`` deltas by ``(index, id, type)``."""
+
+    _APPENDABLE_FIELDS = ("text", "summary", "data")
+
+    def __init__(self) -> None:
+        self._items: list[Any] = []
+        self._by_key: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
+        self._by_index_type: dict[tuple[Any, Any], dict[str, Any]] = {}
+
+    @property
+    def items(self) -> list[Any]:
+        return self._items
+
+    def extend(self, incoming: list[Any]) -> None:
+        for raw in incoming:
+            if not isinstance(raw, Mapping):
+                self._items.append(raw)
+                continue
+            item = dict(raw)
+            idx = item.get("index")
+            item_id = item.get("id")
+            item_type = item.get("type")
+            if not (
+                isinstance(idx, int | str | None)
+                and isinstance(item_id, str | int | None)
+                and isinstance(item_type, str | None)
+            ):
+                self._items.append(item)
+                continue
+            key = (idx, item_id, item_type)
+            target = self._by_key.get(key)
+            if target is None and item_id is None and idx is not None:
+                target = self._by_index_type.get((idx, item_type))
+            if target is None:
+                self._items.append(item)
+                self._by_key[key] = item
+                if idx is not None:
+                    self._by_index_type[(idx, item_type)] = item
+                continue
+            for field in self._APPENDABLE_FIELDS:
+                if field not in item:
+                    continue
+                value = item[field]
+                if isinstance(value, str):
+                    existing = target.get(field)
+                    target[field] = existing + value if isinstance(existing, str) else value
+                elif value is not None and target.get(field) is None:
+                    target[field] = value
+            sig = item.get("signature")
+            if isinstance(sig, str) and sig:
+                existing_sig = target.get("signature")
+                if not existing_sig:
+                    target["signature"] = sig
+                elif isinstance(existing_sig, str) and sig != existing_sig:
+                    target["signature"] = existing_sig + sig
+            for field, value in item.items():
+                if field in self._APPENDABLE_FIELDS or field == "signature":
+                    continue
+                if target.get(field) is None and value is not None:
+                    target[field] = value
+
+
+def _merge_tool_call_field(existing: str, chunk: str) -> str:
+    """Accumulate a streamed tool-call ``id`` or ``name`` without duplicating repeated values."""
+    if not chunk:
+        return existing
+    if not existing:
+        return chunk
+    if chunk == existing:
+        return existing
+    if chunk.startswith(existing):
+        return chunk
+    return existing + chunk
+
 
 _PROMPT_CACHE_KEY_MAX_LEN = 64
 _EXTENDED_CACHE_RETENTION = "24h"
@@ -585,7 +672,7 @@ class OpenAICompatibleProvider(CompletionProvider):
         response = await self._open_stream(call_kwargs)
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
-        reasoning_details: list[Any] = []
+        reasoning_details = _ReasoningDetailsAccumulator()
         call_parts: dict[int, dict[str, str]] = {}
         finish_reason: Any = None
         usage: Any = None
@@ -600,8 +687,9 @@ class OpenAICompatibleProvider(CompletionProvider):
                 if not choices:
                     continue
                 choice = choices[0]
-                if getattr(choice, "finish_reason", None) is not None:
-                    finish_reason = choice.finish_reason
+                chunk_finish = getattr(choice, "finish_reason", None)
+                if isinstance(chunk_finish, str) and chunk_finish:
+                    finish_reason = chunk_finish
                 delta = choice.delta
                 extras = getattr(delta, "model_extra", None) or {}
                 reasoning = extras.get("reasoning_content")
@@ -626,14 +714,17 @@ class OpenAICompatibleProvider(CompletionProvider):
                     )
                     call_id = getattr(raw_call, "id", None)
                     if isinstance(call_id, str):
-                        parts["id"] += call_id
+                        parts["id"] = _merge_tool_call_field(parts["id"], call_id)
                     function = getattr(raw_call, "function", None)
                     name = getattr(function, "name", None)
                     if isinstance(name, str):
-                        parts["name"] += name
+                        parts["name"] = _merge_tool_call_field(parts["name"], name)
                     arguments = getattr(function, "arguments", None)
                     if isinstance(arguments, str):
                         parts["arguments"] += arguments
+
+        if finish_reason is None:
+            raise IncompleteStreamError("OpenAI-compatible stream ended without a finish_reason")
 
         reasoning = "".join(reasoning_parts)
         self.last_reasoning = reasoning
@@ -648,8 +739,8 @@ class OpenAICompatibleProvider(CompletionProvider):
         provider_state: dict[str, Any] = {}
         if reasoning:
             provider_state["reasoning_content"] = reasoning
-        if reasoning_details:
-            provider_state["reasoning_details"] = reasoning_details
+        if reasoning_details.items:
+            provider_state["reasoning_details"] = reasoning_details.items
         return AssistantTurn(
             text="".join(text_parts),
             reasoning=reasoning,
@@ -761,6 +852,7 @@ class OpenAICompatibleProvider(CompletionProvider):
             call_kwargs["extra_body"] = model_kwargs
         response = await self._open_stream(call_kwargs)
         reasoning_parts: list[str] = []
+        finish_reason: Any = None
         usage: Any = None
         served: Any = None
         async with closing_stream(response):
@@ -772,7 +864,11 @@ class OpenAICompatibleProvider(CompletionProvider):
                 choices = getattr(chunk, "choices", None)
                 if not choices:
                     continue
-                delta = choices[0].delta
+                choice = choices[0]
+                chunk_finish = getattr(choice, "finish_reason", None)
+                if isinstance(chunk_finish, str) and chunk_finish:
+                    finish_reason = chunk_finish
+                delta = choice.delta
                 extras = getattr(delta, "model_extra", None) or {}
                 rc = extras.get("reasoning_content")
                 if isinstance(rc, str) and rc:
@@ -782,6 +878,8 @@ class OpenAICompatibleProvider(CompletionProvider):
         self.last_reasoning = "".join(reasoning_parts)
         capture_stream_usage(usage_holder, usage, cost_fn=_cost_to_dict)
         capture_served_model(usage_holder, served)
+        if finish_reason is None:
+            raise IncompleteStreamError("OpenAI-compatible stream ended without a finish_reason")
 
 
 def _openai_tool_call(raw: Any) -> ToolCall:
@@ -812,6 +910,12 @@ def _openai_stop_reason(reason: Any, *, has_tool_calls: bool) -> ToolStopReason:
     # The output cap ends a turn whatever it holds; the runtime runs none of its calls.
     if reason == "length":
         return "length"
-    if has_tool_calls or reason in {"tool_calls", "function_call"}:
+    if has_tool_calls:
         return "tool_use"
+    if reason in {"tool_calls", "function_call"}:
+        logger.warning(
+            "OpenAI-compatible provider returned finish_reason=%r with no tool calls; "
+            "normalizing to 'stop'",
+            reason,
+        )
     return "stop"

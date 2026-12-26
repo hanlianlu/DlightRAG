@@ -75,6 +75,7 @@ from .models import (
     PresetView,
     RefreshClaim,
     RemoteTool,
+    RemoteToolError,
     StoredConnection,
     StoredGrant,
     UnsupportedResultError,
@@ -198,7 +199,9 @@ class Connections:
         )
         return BoundRunConnections(
             tools=tuple(
-                _catalogue_declaration(tool) for catalogue in catalogues for tool in catalogue.tools
+                _catalogue_declaration(tool)
+                for catalogue in catalogues
+                for tool in _exposed_tools(catalogue.tools, read_only=catalogue.read_only)
             ),
             bindings=tuple(catalogue.binding for catalogue in catalogues),
             surface=surface,
@@ -369,6 +372,12 @@ class Connections:
                     self._calls.pop(key, None)
         except asyncio.CancelledError:
             raise
+        except RemoteToolError as exc:
+            # The server answered cleanly and reported a tool-level error (e.g. invalid
+            # parameters or missing record), so the Connection remains healthy and the
+            # sanitized remote message reaches the model.
+            error = None
+            return _remote_tool_failure(tool, exc.detail)
         except UnsupportedResultError as exc:
             # The call completed and only its result cannot be shown, so the Connection is
             # still observed as degraded (`error` stays "transport") but nothing is unknown.
@@ -648,13 +657,14 @@ class Connections:
         None, and the card says so instead of showing a blank that looks unconfigured.
         """
         transport = self._credential_transport_of(item)
+        exposed = _exposed_tools(item.catalogue, read_only=item.read_only)
         declarations = tuple(
             ToolDefinition(
                 name=tool.local_name,
                 description=tool.description,
                 parameters=tool.told_schema,
             )
-            for tool in item.catalogue
+            for tool in exposed
         )
         return ConnectionView(
             connection_id=item.connection_id,
@@ -669,14 +679,15 @@ class Connections:
             credential_header=transport.header if transport is not None else None,
             credential_prefix=transport.prefix if transport is not None else None,
             status=item.status,
-            tool_count=len(item.catalogue) if item.catalogue_created_at is not None else None,
+            tool_count=len(exposed) if item.catalogue_created_at is not None else None,
             declaration_tokens=(
                 declaration_tokens(declarations)
-                if item.catalogue_created_at is not None and item.catalogue
+                if item.catalogue_created_at is not None and exposed
                 else 0
                 if item.catalogue_created_at is not None
                 else None
             ),
+            read_only=item.read_only,
         )
 
     async def change(
@@ -1207,8 +1218,19 @@ class Connections:
             if len(json.dumps(schema).encode()) > self._policy.max_schema_bytes:
                 raise ConnectionsError(f"catalogue: a schema is too large; {shape}")
             names.add(name)
+            raw_hint = item.get("read_only_hint")
+            if raw_hint is None and isinstance(item.get("annotations"), Mapping):
+                annotations = item["annotations"]
+                raw_hint = annotations.get("readOnlyHint")
+                if raw_hint is None:
+                    raw_hint = annotations.get("read_only_hint")
+            read_only_hint = raw_hint if isinstance(raw_hint, bool) else None
             try:
-                tools.append(RemoteTool(name, description, read_schema(schema)))
+                tools.append(
+                    RemoteTool(
+                        name, description, read_schema(schema), read_only_hint=read_only_hint
+                    )
+                )
             except UnusableSchema as error:
                 left_out.append(f"{name}, whose input schema {error}")
         if left_out:
@@ -1485,6 +1507,27 @@ def _tool_label(fact: PinnedToolFact) -> str:
         return label[:_MAX_TOOL_LABEL_CHARS]
     text = f"{label} · {remote}"
     return text[:_MAX_TOOL_LABEL_CHARS]
+
+
+def _exposed_tools(
+    tools: tuple[CatalogueTool, ...], *, read_only: bool
+) -> tuple[CatalogueTool, ...]:
+    """Filter a Connection's catalogue to read-only tools when ``read_only`` mode is active."""
+    if not read_only:
+        return tools
+    return tuple(tool for tool in tools if tool.read_only_hint is True)
+
+
+def _remote_tool_failure(tool: CatalogueTool, detail: str) -> ToolResult:
+    if detail:
+        return ToolResult.text(
+            f"Connection tool {tool.local_name} returned an error: {detail}",
+            is_error=True,
+        )
+    return ToolResult.text(
+        f"Connection tool {tool.local_name} returned an error.",
+        is_error=True,
+    )
 
 
 def _call_failure(tool: CatalogueTool, *, unknown: bool) -> ToolResult:

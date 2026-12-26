@@ -88,6 +88,11 @@ class GoalBlockedParams(NoticeParams):
     max_rounds: int = Field(ge=1)
 
 
+class GoalCompletedParams(NoticeParams):
+    rounds: int = Field(ge=0)
+    max_rounds: int = Field(ge=1)
+
+
 class ConversationTurnParams(NoticeParams):
     """A turn that did not start names the conversation it is in by the Notice's target, and carries nothing."""
 
@@ -283,6 +288,29 @@ GOAL_BLOCKED = NoticeType(
     },
 )
 
+GOAL_COMPLETED = NoticeType(
+    name="goal.completed",
+    params=GoalCompletedParams,
+    # A finished autonomous goal waits on its owner to review the result; ``action`` delivers
+    # Web Push when configured, while ``info`` would never reach a device.
+    severities=(Severity.ACTION,),
+    resolution=Resolution.READER,
+    ends_when_read=True,
+    audiences=_OWNER,
+    target=TargetKind.CONVERSATION,
+    words={
+        "en": Words(
+            "A goal finished",
+            "It completed after {rounds} of {max_rounds} rounds. "
+            "Open the conversation to review the result.",
+        ),
+        "zh": Words(
+            "目标已完成",
+            "目标在第 {rounds}/{max_rounds} 轮完成。打开对话查看结果。",
+        ),
+    },
+)
+
 CONVERSATION_TURN_REFUSED = NoticeType(
     name="conversation.turn_refused",
     params=ConversationTurnParams,
@@ -413,6 +441,7 @@ CORE_TYPES = (
     SCHEDULE_FIRE_FAILED,
     SCHEDULE_FLAGGED,
     GOAL_BLOCKED,
+    GOAL_COMPLETED,
     CONVERSATION_TURN_REFUSED,
     CONNECTION_NEEDS_AUTHORIZATION,
     MODELS_UNAVAILABLE,
@@ -432,6 +461,7 @@ __all__ = [
     "CONVERSATION_TURN_REFUSED",
     "CORE_TYPES",
     "GOAL_BLOCKED",
+    "GOAL_COMPLETED",
     "MODELS_EMBEDDING_MISMATCH",
     "MODELS_UNAVAILABLE",
     "NOTICES_OVERFLOW",
@@ -448,6 +478,7 @@ __all__ = [
     "ConversationTurnParams",
     "EmbeddingMismatchParams",
     "GoalBlockedParams",
+    "GoalCompletedParams",
     "ModelsParams",
     "OperatorNoteParams",
     "OverflowParams",

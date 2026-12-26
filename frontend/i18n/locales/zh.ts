@@ -1736,6 +1736,8 @@ export const templates: Record<
 
   'errors.kind.active_run_limit':
     '你同时进行的回答已达到上限。请等其中一个完成，或停止一个，然后重试。',
+  'errors.kind.owner_daily_token_limit':
+    '你的回答已达到 24 小时滚动 token 上限。请等待额度恢复后再试。',
   'errors.kind.session_busy':
     '同一会话里另一个答案正在占用 agent，这条消息没有运行。可以重试；如果那个答案还在进行，再发一次就会排在它之后。',
   'errors.kind.answer_context_overflow':
@@ -1779,4 +1781,32 @@ export const templates: Record<
   'noticesDialog.pushDenied': '浏览器设置已阻止通知。',
   'noticesDialog.pushFailed': '无法更新此设备的推送通知。',
   'noticesDialog.close': '关闭',
+
+  // Copy answer & code blocks
+  'chatMessageList.copyAnswer': '复制',
+  'chatMessageList.copiedAnswer': '已复制',
+  'chatMessageList.copyAnswerAria': '复制回答',
+  'chatMessageList.copiedAnswerAria': '已复制回答',
+  'chatMessageList.copyFailed': '无法复制回答。',
+  'answerPresentation.copyCode': '复制',
+  'answerPresentation.copiedCode': '已复制',
+  'answerPresentation.copyCodeAria': '复制代码',
+  'answerPresentation.copiedCodeAria': '代码已复制',
+  'answerPresentation.copyCodeFailed': '无法复制代码。',
+
+  // Retry failed turn attachments
+  'chatFeature.retryAttachmentsFailed': '无法重新加载原附件以重试该轮对话。',
+
+  // Conversation sidebar search
+  'conversationSidebar.searchAria': '搜索对话',
+  'conversationSidebar.searchPlaceholder': '搜索对话…',
+  'conversationSidebar.clearSearch': '清除搜索',
+  'conversationList.noSearchMatch': '没有匹配的对话。',
+
+  // Per-connection read-only switch
+  'connections.readOnlyLabel': '只读模式',
+  'connections.readOnlyHint': '仅开放标记为只读的工具',
+  'connections.readOnlyOn': str`为 ${0} 启用只读模式`,
+  'connections.readOnlyOff': str`为 ${0} 关闭只读模式`,
+  'connections.metaReadOnly': '只读',
 };

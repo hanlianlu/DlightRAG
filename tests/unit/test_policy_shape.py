@@ -225,8 +225,12 @@ def test_only_the_policy_that_has_a_word_for_nothing_says_one() -> None:
         if policy.words["en"].nothing
     }
 
-    assert worded == {"active_answer_runs": "no limit"}
+    assert worded == {
+        "active_answer_runs": "no limit",
+        "owner_daily_token_limit": "no limit",
+    }
     assert POLICIES["active_answer_runs"].words["zh"].nothing == "不限"
+    assert POLICIES["owner_daily_token_limit"].words["zh"].nothing == "不限"
 
 
 # ---------------------------------------------------------------------------

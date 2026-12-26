@@ -456,7 +456,8 @@ export class DlApp extends LightElement {
                   @dl-chat-independence-change=${this.#chatIndependenceChanged}
                   @dl-chat-background-click=${this.#chatBackgroundClick}
                   @dl-chat-run-action=${this.#chatRunAction}
-                  @dl-run-activity=${this.#runActivity}></dl-chat-feature>
+                  @dl-run-activity=${this.#runActivity}
+                  @dl-run-settled=${this.#runSettled}></dl-chat-feature>
               </div>
             </div>
             <dl-artifact-canvas id="artifact-canvas" class="panel" slot="end"
@@ -807,6 +808,10 @@ export class DlApp extends LightElement {
 
   #runActivity(event: CustomEvent<ChatRunActivityDetail>): void {
     this.#inspector()?.applyTracesEvents(event.detail.runId, event.detail.events);
+  }
+
+  #runSettled(): void {
+    this.#inspector()?.refreshAgentspace();
   }
 
   #continuationResult(event: CustomEvent<ContinuationResult>): void {

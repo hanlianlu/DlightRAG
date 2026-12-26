@@ -68,6 +68,7 @@ class PinnedCatalogue:
     tools: tuple[CatalogueTool, ...]
     label: str
     instructions: str = ""
+    read_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +107,19 @@ class UnsupportedResultError(ConnectionsError):
         self.kinds = kinds
 
 
+class RemoteToolError(ConnectionsError):
+    """A remote MCP tool call completed and reported ``isError=true``.
+
+    ``detail`` is the bounded, token-redacted, control-character-sanitized text returned by the
+    server so the model can see why the call failed (e.g. invalid parameters or missing ID)
+    instead of treating it as an unknown transport failure.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__("MCP remote tool failed")
+        self.detail = detail
+
+
 class ConnectionCommand(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     kind: Literal["create", "edit", "enable", "disable", "delete", "probe", "revoke"]
@@ -116,6 +130,7 @@ class ConnectionCommand(BaseModel):
     #: a credential travels in its own sealed Grant, and policy refuses to overlap the two.
     endpoint_headers: StatedHeaders | None = None
     consent_version: Literal[1] | None = None
+    read_only: bool | None = None
 
     @model_validator(mode="after")
     def _label_is_stated_text(self) -> ConnectionCommand:
@@ -138,6 +153,7 @@ class RemoteTool:
     remote_name: str
     description: str
     input_schema: dict[str, Any]
+    read_only_hint: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -186,6 +202,7 @@ class ConnectionView:
     #: catalogue is published; a disabled Connection's cost is hypothetical and still shown.
     tool_count: int | None = None
     declaration_tokens: int | None = None
+    read_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,6 +266,7 @@ class StoredConnection:
     secret_version: int = 0
     grant_refresh_epoch: int = 0
     envelope: str | None = field(default=None, repr=False)
+    read_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -26,10 +26,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, NoReturn
 from uuid import uuid4
 
+from dlightrag.engine.agent.environment.confined_fs import (
+    ConfinedFile,
+    ConfinedSpecialEntryError,
+    read_confined_file,
+    walk_confined_files,
+)
 from dlightrag.engine.agent.environment.errors import (
     TOOL_RESULT_MAX_BYTES,
     TOOL_RESULT_MAX_LINES,
     WORKSPACE_MAX_BYTES,
+    PathRejected,
 )
 from dlightrag.engine.agent.environment.execution import (
     ExecutionEnvironment,
@@ -464,22 +471,14 @@ def read_head_file(
     below = (
         session_heads_root(workspace_root, owner_id, session_id).relative_to(workspace_root).parts
     )
-    walked = workspace_root
-    for part in (*below, head_run_id, _HEAD_TREE_DIRECTORY, *parts[:-1]):
-        walked = walked / part
-        mode = walked.lstat().st_mode
-        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-            raise AgentspaceIntegrityError("a head path crosses a link or a non-directory")
-    descriptor = os.open(walked / parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise AgentspaceIntegrityError("a head file is not a regular file")
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = -1
-            data = handle.read()
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        data, _st = read_confined_file(
+            workspace_root, (*below, head_run_id, _HEAD_TREE_DIRECTORY, *parts)
+        )
+    except FileNotFoundError:
+        raise
+    except (PathRejected, OSError) as exc:
+        raise AgentspaceIntegrityError("a head path crosses a link or a non-directory") from exc
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise AgentspaceIntegrityError("a head file is not what its manifest names")
     return data
@@ -717,12 +716,7 @@ def _inventory_observation(
 
 
 def _tree_bytes(root: Path) -> int:
-    total = 0
-    for directory, files in _carried_tree(root):
-        del directory
-        for path in files:
-            total += path.stat().st_size
-    return total
+    return sum(item.size for item in _carried_files(root, read_data=False))
 
 
 def active_epoch_agentspace(root: Path) -> Path | None:
@@ -1024,73 +1018,47 @@ def _discard_notes_staging(workspace: Path) -> None:
             logger.warning("Failed to discard notes staging %s", entry, exc_info=True)
 
 
-def _agentspace_tree(root: Path) -> Iterator[tuple[Path, tuple[Path, ...]]]:
-    """Yield every directory under ``root`` with the regular files directly in it.
-
-    Strict: ``os.walk`` skips a directory it cannot list and ``Path`` predicates read
-    an error as "no", so either lets an unreadable subtree verify as a smaller tree
-    whose source the handoff then retires. Here a failed listing or lstat raises, and
-    an entry is only ever what lstat says it is.
-    """
-    pending = [root]
-    while pending:
-        directory = pending.pop()
-        files: list[Path] = []
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                mode = entry.stat(follow_symlinks=False).st_mode
-                if stat.S_ISDIR(mode):
-                    pending.append(Path(entry.path))
-                elif stat.S_ISREG(mode):
-                    files.append(Path(entry.path))
-                else:
-                    raise AgentspaceIntegrityError("workspace contains a special or linked file")
-        yield directory, tuple(files)
+def _confined_files(
+    root: Path, *, exclude_top_level: tuple[str, ...] = (), read_data: bool = True
+) -> Iterator[ConfinedFile]:
+    """Yield every regular file under ``root`` via ``dir_fd + O_NOFOLLOW``."""
+    try:
+        yield from walk_confined_files(
+            root,
+            exclude_top_level=exclude_top_level,
+            strict=True,
+            read_data=read_data,
+        )
+    except ConfinedSpecialEntryError as exc:
+        raise AgentspaceIntegrityError(str(exc)) from exc
 
 
 def _agentspace_manifest(root: Path) -> dict[str, tuple[str, int, str]]:
     manifest: dict[str, tuple[str, int, str]] = {}
-    for _, files in _agentspace_tree(root):
-        for path in files:
-            rel = str(path.relative_to(root))
-            data = path.read_bytes()
-            manifest[rel] = ("file", len(data), hashlib.sha256(data).hexdigest())
+    for item in _confined_files(root, read_data=True):
+        manifest[item.relative_path] = (
+            "file",
+            len(item.data),
+            hashlib.sha256(item.data).hexdigest(),
+        )
     return manifest
 
 
 def _copy_tree_regular_files(source: Path, dest: Path) -> None:
-    for directory, files in _agentspace_tree(source):
-        target_dir = dest / directory.relative_to(source)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for path in files:
-            shutil.copy2(path, target_dir / path.name)
+    for item in _confined_files(source, read_data=True):
+        target = dest / item.relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(item.data)
+        with contextlib.suppress(OSError):
+            os.chmod(target, stat.S_IMODE(item.mode))
 
 
-def _carried_tree(root: Path, *, whole: bool = False) -> Iterator[tuple[Path, tuple[Path, ...]]]:
-    """Yield the head content of one tree: everything but top-level scratch and notes.
-
-    Strict like ``_agentspace_tree``: an unreadable directory or a linked/special entry
-    refuses rather than verifying as a smaller tree, because a head that silently lost
-    a subtree would be carried as if it were complete. ``whole`` yields the excluded
-    directories too: a head a revision staged when ``skills/`` was still carried holds it, and
-    its digest is over everything it holds.
-    """
-    pending = [root]
-    while pending:
-        directory = pending.pop()
-        files: list[Path] = []
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                mode = entry.stat(follow_symlinks=False).st_mode
-                if stat.S_ISDIR(mode):
-                    if not whole and directory == root and entry.name in HEAD_EXCLUDED_TOP_LEVEL:
-                        continue
-                    pending.append(Path(entry.path))
-                elif stat.S_ISREG(mode):
-                    files.append(Path(entry.path))
-                else:
-                    raise AgentspaceIntegrityError("workspace contains a special or linked file")
-        yield directory, tuple(files)
+def _carried_files(
+    root: Path, *, whole: bool = False, read_data: bool = True
+) -> Iterator[ConfinedFile]:
+    """Yield the head content of one tree via ``dir_fd + O_NOFOLLOW``."""
+    excluded = () if whole else tuple(HEAD_EXCLUDED_TOP_LEVEL)
+    yield from _confined_files(root, exclude_top_level=excluded, read_data=read_data)
 
 
 def _manifest_digest(manifest: Mapping[str, tuple[str, int, str]]) -> str:
@@ -1128,29 +1096,29 @@ def _copy_head(
         raise AgentspaceIntegrityError("Session workspace head is missing")
     manifest: dict[str, tuple[str, int, str]] = {}
     inventory: list[InventoryPathRecord] = []
-    for directory, files in _carried_tree(source, whole=True):
-        below = directory.relative_to(source)
+    for item in _carried_files(source, whole=True, read_data=True):
+        relative = item.relative_path
+        top_part = relative.split("/", 1)[0] if "/" in relative else ""
         # Verified with the rest and not carried: a Run lays its own ``skills/`` down.
-        left_out = bool(below.parts) and below.parts[0] in HEAD_EXCLUDED_TOP_LEVEL
-        target_dir = destination_workspace / below
-        if not left_out:
-            target_dir.mkdir(parents=True, exist_ok=True)
-        for path in files:
-            data = path.read_bytes()
-            relative = str(path.relative_to(source))
-            digest = hashlib.sha256(data).hexdigest()
-            manifest[relative] = ("file", len(data), digest)
-            if left_out:
-                continue
-            shutil.copy2(path, target_dir / path.name)
-            inventory.append(
-                InventoryPathRecord(
-                    relative_path=relative,
-                    entry_type="file",
-                    size_bytes=len(data),
-                    content_digest=digest,
-                )
+        left_out = bool(top_part) and top_part in HEAD_EXCLUDED_TOP_LEVEL
+        data = item.data
+        digest = hashlib.sha256(data).hexdigest()
+        manifest[relative] = ("file", len(data), digest)
+        if left_out:
+            continue
+        target = destination_workspace / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        with contextlib.suppress(OSError):
+            os.chmod(target, stat.S_IMODE(item.mode))
+        inventory.append(
+            InventoryPathRecord(
+                relative_path=relative,
+                entry_type="file",
+                size_bytes=len(data),
+                content_digest=digest,
             )
+        )
     if _manifest_digest(manifest) != seed.manifest_digest:
         raise AgentspaceIntegrityError("Session workspace head does not match its digest")
     return manifest, inventory
@@ -1230,13 +1198,12 @@ def archive_carried_agentspace(
     """
     entries: list[tuple[str, bytes]] = []
     left_out: list[str] = []
-    for _directory, files in _carried_tree(workspace):
-        for path in files:
-            relative, data = str(path.relative_to(workspace)), path.read_bytes()
-            if withheld is not None and withheld(relative, data):
-                left_out.append(relative)
-            else:
-                entries.append((relative, data))
+    for item in _carried_files(workspace, read_data=True):
+        relative, data = item.relative_path, item.data
+        if withheld is not None and withheld(relative, data):
+            left_out.append(relative)
+        else:
+            entries.append((relative, data))
     if left_out:
         left_out.sort()
         note = (
@@ -1266,14 +1233,13 @@ def archive_carried_agentspace(
 def carried_manifest(workspace: Path) -> dict[str, tuple[str, int, str]]:
     """What a tree would commit as a head, file by file: its kind, size and digest, by relative path."""
     manifest: dict[str, tuple[str, int, str]] = {}
-    for _, files in _carried_tree(workspace):
-        for path in files:
-            data = path.read_bytes()
-            manifest[str(path.relative_to(workspace))] = (
-                "file",
-                len(data),
-                hashlib.sha256(data).hexdigest(),
-            )
+    for item in _carried_files(workspace, read_data=True):
+        data = item.data
+        manifest[item.relative_path] = (
+            "file",
+            len(data),
+            hashlib.sha256(data).hexdigest(),
+        )
     return manifest
 
 
@@ -1369,14 +1335,13 @@ def stage_session_head(*, workspace: Path, heads_root: Path, run_id: str) -> Sta
     try:
         staged_workspace = staging / _HEAD_TREE_DIRECTORY
         staged_workspace.mkdir(parents=True)
-        for directory, files in _carried_tree(workspace):
-            target_dir = staged_workspace / directory.relative_to(workspace)
-            target_dir.mkdir(parents=True, exist_ok=True)
-            for path in files:
-                data = path.read_bytes()
-                digest = hashlib.sha256(data).hexdigest()
-                _link_snapshot_blob(heads_root, digest, data, target_dir / path.name)
-                manifest[str(path.relative_to(workspace))] = ("file", len(data), digest)
+        for item in _carried_files(workspace, read_data=True):
+            target = staged_workspace / item.relative_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = item.data
+            digest = hashlib.sha256(data).hexdigest()
+            _link_snapshot_blob(heads_root, digest, data, target)
+            manifest[item.relative_path] = ("file", len(data), digest)
         (staging / _SNAPSHOT_MANIFEST_FILE).write_text(
             json.dumps(
                 [
@@ -1431,14 +1396,10 @@ async def _committed_spills(store: AgentspaceStore) -> tuple[CommittedSpillRecor
 
 def _copy_committed_spill(source_dir: Path, dest_dir: Path, spill: CommittedSpillRecord) -> None:
     name = f"{spill.resource_id}.txt"
-    src = source_dir / name
     try:
-        mode = src.lstat().st_mode
-    except FileNotFoundError:
-        mode = 0
-    if not stat.S_ISREG(mode):
-        raise AgentspaceIntegrityError(f"committed spill {spill.resource_id} is missing")
-    data = src.read_bytes()
+        data, _st = read_confined_file(source_dir, (name,))
+    except (FileNotFoundError, PathRejected, OSError) as exc:
+        raise AgentspaceIntegrityError(f"committed spill {spill.resource_id} is missing") from exc
     digest = hashlib.sha256(data).hexdigest()
     if digest != spill.content_digest or len(data) != spill.size_bytes:
         raise AgentspaceIntegrityError(f"committed spill {spill.resource_id} failed digest check")

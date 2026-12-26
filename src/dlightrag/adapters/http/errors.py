@@ -24,7 +24,10 @@ from starlette.exceptions import HTTPException
 from dlightrag.adapters.http.rest.models import ErrorDetail
 from dlightrag.adapters.validation_errors import describe_invalid_fields, invalid_fields
 from dlightrag.application.access.control import AccessDeniedError
-from dlightrag.application.answer.service.contracts import ActiveRunLimitError
+from dlightrag.application.answer.service.contracts import (
+    ActiveRunLimitError,
+    DailyTokenLimitError,
+)
 from dlightrag.application.corpus_admin.errors import MetadataValidationError
 from dlightrag.application.errors import (
     ApplicationConflictError,
@@ -166,14 +169,15 @@ def install_error_handlers(app: FastAPI) -> None:
         return error_response(503, str(exc))
 
     @app.exception_handler(ActiveRunLimitError)
+    @app.exception_handler(DailyTokenLimitError)
     async def active_run_limit(
         request: Request,  # noqa: ARG001
-        exc: ActiveRunLimitError,
+        exc: ActiveRunLimitError | DailyTokenLimitError,
     ) -> JSONResponse:
-        """The caller's own limit of Answers in progress -> 429, under a kind of its own.
+        """The caller's own limit of Answers in progress or daily tokens -> 429, under its kind.
 
         It is the caller who is over a limit, not the deployment that is out of capacity, so
-        it is not the 503 an outage answers; a client retries once one of its Answers has ended.
+        it is not the 503 an outage answers.
         """
         return error_response(429, str(exc), error_kind=exc.error_kind)
 

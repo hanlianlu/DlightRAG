@@ -128,3 +128,75 @@ async def test_metadata_size_mismatch_raises_the_module_conflict_before_chunks()
         )
 
     assert [kind for kind, _sql, _args in conn.calls] == ["execute", "fetchval"]
+
+
+async def test_pg_blob_stream_releases_connection_between_batches_and_seeks_range_offset() -> None:
+    """Streaming never holds a pool connection across yields and seeks directly to range chunks."""
+    from dlightrag.adapters.postgres.runtime.run_blob_store import PGRunBlobStore
+    from dlightrag.engine.runtime.blob_chunks import BLOB_CHUNK_BYTES
+
+    chunks = {
+        0: b"a" * BLOB_CHUNK_BYTES,
+        1: b"b" * BLOB_CHUNK_BYTES,
+        2: b"c" * BLOB_CHUNK_BYTES,
+        3: b"d" * 128,
+    }
+    total_size = sum(len(c) for c in chunks.values())
+    queried_start_indices: list[int] = []
+
+    class _StreamConn:
+        async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+            assert "dlightrag_blobs" in sql
+            return {"byte_size": total_size, "first_chunk_bytes": BLOB_CHUNK_BYTES}
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            assert "chunk_index >= $3" in sql
+            start_idx, limit = int(args[2]), int(args[3])
+            queried_start_indices.append(start_idx)
+            return [
+                {"chunk_index": idx, "content": chunks[idx]}
+                for idx in sorted(chunks)
+                if idx >= start_idx
+            ][:limit]
+
+    class _TrackingPool:
+        def __init__(self) -> None:
+            self.in_use = 0
+            self.conn = _StreamConn()
+
+        def acquire(self) -> Any:
+            pool = self
+
+            class _Ctx:
+                async def __aenter__(self) -> _StreamConn:
+                    pool.in_use += 1
+                    return pool.conn
+
+                async def __aexit__(self, *_exc: object) -> None:
+                    pool.in_use -= 1
+
+            return _Ctx()
+
+    pool = _TrackingPool()
+    store = PGRunBlobStore(pool=pool)  # type: ignore[arg-type]
+
+    # Full stream: connection must be released (in_use == 0) at every single yield.
+    collected = bytearray()
+    async for piece in store.stream(owner_id="owner-a", digest="d" * 64):
+        assert pool.in_use == 0
+        collected.extend(piece)
+    assert len(collected) == total_size
+    assert queried_start_indices == [0, 2]
+
+    # Range request starting inside chunk 2 seeks straight to chunk_index >= 2 (never 0!).
+    queried_start_indices.clear()
+    range_offset = 2 * BLOB_CHUNK_BYTES + 10
+    range_len = BLOB_CHUNK_BYTES + 5
+    ranged = bytearray()
+    async for piece in store.stream(
+        owner_id="owner-a", digest="d" * 64, offset=range_offset, length=range_len
+    ):
+        assert pool.in_use == 0
+        ranged.extend(piece)
+    assert queried_start_indices == [2]
+    assert bytes(ranged) == b"c" * (BLOB_CHUNK_BYTES - 10) + b"d" * 15

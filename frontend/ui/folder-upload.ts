@@ -100,6 +100,12 @@ async function traverseFileSystemDirectory(
     return files;
 }
 
+interface CapturedDropItem {
+    handlePromise: Promise<FileSystemFileHandle | FileSystemDirectoryHandle | null> | null;
+    entry: WebkitFileSystemEntry | null;
+    file: File | null;
+}
+
 /**
  * Detect if drop contains folders using progressive enhancement.
  * imageHandler(file) is called for image files that should go to composer thumbnails.
@@ -112,17 +118,49 @@ export async function detectDropItems(
     const allFiles: RelativeFile[] = [];
     let folderName: string | null = null;
 
-    const supportsFileSystemHandle = 'getAsFileSystemHandle' in DataTransferItem.prototype;
-    const supportsWebkitGetAsEntry = 'webkitGetAsEntry' in DataTransferItem.prototype;
-
+    // Browsers clear DataTransferItemList after the current event turn yields to a microtask.
+    // Snapshot every item's handle promise, webkit entry, and plain File synchronously BEFORE
+    // the first `await` so multi-file drops never lose items #2..N.
+    const captured: CapturedDropItem[] = [];
     for (let i = 0; i < items.length; i++) {
         const item = items[i] as DragItemWithHandles;
         if (item.kind !== 'file') continue;
 
-        // Tier 1: File System Access API
-        if (supportsFileSystemHandle && item.getAsFileSystemHandle) {
+        let handlePromise: Promise<FileSystemFileHandle | FileSystemDirectoryHandle | null> | null = null;
+        if (typeof item.getAsFileSystemHandle === 'function') {
             try {
-                const handle = await item.getAsFileSystemHandle();
+                handlePromise = item.getAsFileSystemHandle();
+                // Prevent unhandled rejections if a later fallback resolves before this settles.
+                void handlePromise.catch(() => null);
+            } catch (_) {
+                handlePromise = null;
+            }
+        }
+
+        let entry: WebkitFileSystemEntry | null = null;
+        if (typeof item.webkitGetAsEntry === 'function') {
+            try {
+                entry = item.webkitGetAsEntry() as WebkitFileSystemEntry | null;
+            } catch (_) {
+                entry = null;
+            }
+        }
+
+        let file: File | null = null;
+        try {
+            file = item.getAsFile();
+        } catch (_) {
+            file = null;
+        }
+
+        captured.push({handlePromise, entry, file});
+    }
+
+    for (const snapshot of captured) {
+        // Tier 1: File System Access API
+        if (snapshot.handlePromise !== null) {
+            try {
+                const handle = await snapshot.handlePromise;
                 if (handle && handle.kind === 'directory') {
                     folderName = folderName || handle.name;
                     const dirFiles = await traverseFileSystemDirectory(handle, handle.name);
@@ -148,41 +186,38 @@ export async function detectDropItems(
         }
 
         // Tier 2: webkitGetAsEntry
-        if (supportsWebkitGetAsEntry && item.webkitGetAsEntry) {
-            const entry = item.webkitGetAsEntry() as WebkitFileSystemEntry | null;
-            if (entry) {
-                if (entry.isDirectory) {
-                    folderName = folderName || entry.name;
-                    const dirFiles2 = await traverseDirectory(entry, '');
-                    for (let j = dirFiles2.length - 1; j >= 0; j--) {
-                        if (dirFiles2[j].type.startsWith('image/') && imageHandler) {
-                            imageHandler(dirFiles2[j]);
-                            dirFiles2.splice(j, 1);
-                        }
+        if (snapshot.entry !== null) {
+            const entry = snapshot.entry;
+            if (entry.isDirectory) {
+                folderName = folderName || entry.name;
+                const dirFiles2 = await traverseDirectory(entry, '');
+                for (let j = dirFiles2.length - 1; j >= 0; j--) {
+                    if (dirFiles2[j].type.startsWith('image/') && imageHandler) {
+                        imageHandler(dirFiles2[j]);
+                        dirFiles2.splice(j, 1);
                     }
-                    allFiles.push.apply(allFiles, dirFiles2);
-                    continue;
                 }
-                if (entry.isFile) {
-                    const file2 = await readEntryFile(entry);
-                    if (!file2) continue;
-                    const f2 = withRelativePath(file2, file2.name);
-                    if (f2.type.startsWith('image/') && imageHandler) {
-                        imageHandler(f2);
-                    } else {
-                        allFiles.push(f2);
-                    }
-                    continue;
+                allFiles.push.apply(allFiles, dirFiles2);
+                continue;
+            }
+            if (entry.isFile) {
+                const file2 = await readEntryFile(entry);
+                if (!file2) continue;
+                const f2 = withRelativePath(file2, file2.name);
+                if (f2.type.startsWith('image/') && imageHandler) {
+                    imageHandler(f2);
+                } else {
+                    allFiles.push(f2);
                 }
+                continue;
             }
         }
 
         // Tier 3: Plain file
-        const file = item.getAsFile();
-        if (file) {
-            const relativeFile = withRelativePath(file, file.name);
-            if (file.type.startsWith('image/') && imageHandler) {
-                imageHandler(file);
+        if (snapshot.file !== null) {
+            const relativeFile = withRelativePath(snapshot.file, snapshot.file.name);
+            if (snapshot.file.type.startsWith('image/') && imageHandler) {
+                imageHandler(snapshot.file);
             } else {
                 allFiles.push(relativeFile);
             }

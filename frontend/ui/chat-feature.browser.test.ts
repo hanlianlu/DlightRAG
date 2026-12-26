@@ -199,8 +199,8 @@ it('offers Fork and Agent traces on every settled turn, and no per-turn Follow-U
   // Follow-Up appends to the Lane tip, which the composer already owns, so the
   // Web offers no per-turn control for it.
   // Agent traces holds the main agent beside any children, so every turn with a Run has it, first.
-  expect(labels('turn-1')).to.deep.equal(['Agent traces', 'Fork']);
-  expect(labels('turn-2')).to.deep.equal(['Agent traces', 'Fork']);
+  expect(labels('turn-1')).to.deep.equal(['Agent traces', 'Fork', 'Copy']);
+  expect(labels('turn-2')).to.deep.equal(['Agent traces', 'Fork', 'Copy']);
 
   const actions: ChatRunActionDetail[] = [];
   feature.addEventListener('dl-chat-run-action', (event) => {
@@ -249,9 +249,9 @@ it('offers the thumbs after Fork on a settled answer the server has named, when 
   const labels = (turnId: string): (string | undefined)[] => Array.from(
     feature.querySelectorAll<HTMLButtonElement>(`[data-turn-id="${turnId}"] button`),
   ).map((button) => button.getAttribute('aria-label') ?? button.textContent?.trim());
-  // Fork branches the Run, the thumbs judge its answer, and the tokens say what it spent.
-  expect(labels('turn-1')).to.deep.equal(['Agent traces', 'Fork', 'Good answer', 'Bad answer']);
-  expect(labels('turn-2')).to.deep.equal(['Agent traces', 'Fork']);
+  // Fork branches the Run, Copy copies the answer, the thumbs judge it, and the tokens say what it spent.
+  expect(labels('turn-1')).to.deep.equal(['Agent traces', 'Fork', 'Copy answer', 'Good answer', 'Bad answer']);
+  expect(labels('turn-2')).to.deep.equal(['Agent traces', 'Fork', 'Copy answer']);
   expect(labels('turn-3')).to.deep.equal(['Retry this message', 'Agent traces', 'Fork']);
   const element = feature.querySelector<DlAnswerFeedback>('[data-turn-id="turn-1"] dl-answer-feedback')!;
   expect([element.runId, element.agent, element.sequence, element.layout, element.judgement])
@@ -263,7 +263,7 @@ it('offers the thumbs after Fork on a settled answer the server has named, when 
   // A reader the operator has switched feedback off for is offered no thumbs, however the page drew the turn.
   feature.answerFeedbackEnabled = false;
   await settle(feature);
-  expect(labels('turn-1')).to.deep.equal(['Agent traces', 'Fork']);
+  expect(labels('turn-1')).to.deep.equal(['Agent traces', 'Fork', 'Copy answer']);
 });
 
 it('redraws a settled turn\'s Run actions and token total in the language the reader switches to', async () => {

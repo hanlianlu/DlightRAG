@@ -108,6 +108,15 @@ class ActiveRunLimitExceededError(RuntimeError):
         self.limit = limit
 
 
+class OwnerDailyTokenLimitExceededError(RuntimeError):
+    """The submitter's rolling 24-hour token spend reached an envelope's daily limit."""
+
+    def __init__(self, limit: int, *, spent: int | None = None) -> None:
+        super().__init__(f"Owner daily token limit of {limit} reached")
+        self.limit = limit
+        self.spent = spent
+
+
 @dataclass(frozen=True, slots=True)
 class RunAccessScope:
     """The authorization scope required to observe or cancel one run."""
@@ -143,6 +152,7 @@ class PreparedRunEnvelope:
     retention_seconds: int
     supersedes_run_id: str | None = None
     active_run_limit: int | None = None
+    owner_daily_token_limit: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -535,6 +545,7 @@ __all__ = [
     "RunEventType",
     "RunRecord",
     "ActiveRunLimitExceededError",
+    "OwnerDailyTokenLimitExceededError",
     "ArtifactReferenceKind",
     "CancellationOutcome",
     "ClaimedRun",

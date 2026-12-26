@@ -594,15 +594,19 @@ export class DlInspectorTraces extends LightElement {
     this.#setPicked(agentIdOf(event.detail.agent));
   };
 
-  /** A finding was picked: open its agent's page and send the page the step to ring. */
-  #findingSelected = (event: CustomEvent<{agent: string; sequence: number}>): void => {
-    const agent = agentIdOf(event.detail.agent);
+  /** Open an agent's page and focus a specific step sequence inside it. */
+  #focusStep(agent: AgentId, sequence: number): void {
     this.picked = sameAgent(agent, RUN_AGENT) ? null : agent;
     this.#restoredPick = false;
     this.#rememberSelected(agent);
     this.#focusNonce += 1;
-    this.#focus = {agent, sequence: event.detail.sequence, nonce: this.#focusNonce};
+    this.#focus = {agent, sequence, nonce: this.#focusNonce};
     this.requestUpdate();
+  }
+
+  /** A finding was picked: open its agent's page and send the page the step to ring. */
+  #findingSelected = (event: CustomEvent<{agent: string; sequence: number}>): void => {
+    this.#focusStep(agentIdOf(event.detail.agent), event.detail.sequence);
   };
 
   /** What the agent page is told to ring, in the wire's spelling; null when nothing is focused. */
@@ -741,9 +745,9 @@ export class DlInspectorTraces extends LightElement {
     this.#restartSearch();
   };
 
-  /** A step a search found: open the agent that stated it. */
+  /** A step a search found: open the agent that stated it and ring that step. */
   #searchStepSelected(row: RunStep): void {
-    this.#setPicked(agentIdOf(row.agent));
+    this.#focusStep(agentIdOf(row.agent), row.sequence);
   }
 
   #toggledOverview = (event: Event): void => {

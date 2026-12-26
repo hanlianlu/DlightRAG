@@ -61,6 +61,7 @@ from dlightrag.application.answer.service.contracts import (
     AnswerRunAcceptor,
     AnswerRunRepository,
     Caller,
+    DailyTokenLimitError,
     QueryImageRuntime,
     RetrievalPlanning,
     RunAccess,
@@ -100,6 +101,7 @@ from dlightrag.engine.rag.workspace.workspaces import require_canonical_workspac
 from dlightrag.engine.runtime.records import (
     ActiveRunLimitExceededError,
     ArtifactReferenceKind,
+    OwnerDailyTokenLimitExceededError,
     PendingArtifact,
     PendingArtifactReference,
     RunAccessScope,
@@ -407,6 +409,7 @@ class AnswerRuns:
         accepted_policies = policies or await self.read_policies(caller, confirmed_at)
         effort_ceiling = accepted_policies.effort_ceiling
         active_run_limit = accepted_policies.active_run_limit
+        owner_daily_token_limit = accepted_policies.owner_daily_token_limit
         async with self._prepare_input(
             bindings,
             run_request,
@@ -452,9 +455,12 @@ class AnswerRuns:
                         payload=prepared_input,
                         accepted_input=accepted_input_envelope(prepared_input),
                         active_run_limit=active_run_limit,
+                        owner_daily_token_limit=owner_daily_token_limit,
                     )
                 except ActiveRunLimitExceededError as exc:
                     raise ActiveRunLimitError(exc.limit) from exc
+                except OwnerDailyTokenLimitExceededError as exc:
+                    raise DailyTokenLimitError(exc.limit, spent=exc.spent) from exc
                 except StaleConnectionBindingError as exc:
                     replay = await self._admission.replay(
                         acceptor,
@@ -497,6 +503,7 @@ class AnswerRuns:
             standing={}
             if self._access is None
             else dict(await self._access.standing(caller, confirmed_at=confirmed_at)),
+            owner_daily_token_limit=await self._policies.owner_daily_token_limit(caller),
         )
 
     async def _still_readable(

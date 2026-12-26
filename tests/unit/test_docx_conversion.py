@@ -136,7 +136,6 @@ async def test_single_ordinary_or_init_fallback(fixtures, monkeypatch, error):
 @pytest.mark.parametrize(
     "error",
     [
-        anydoc.NeedsOcrError,
         anydoc.ResourceLimitError,
         anydoc.UnsupportedError,
         anydoc.EncryptedError,
@@ -147,12 +146,9 @@ async def test_single_ordinary_or_init_fallback(fixtures, monkeypatch, error):
 )
 async def test_candidate_typed_terminals_never_fallback(fixtures, monkeypatch, error):
     root, _ = fixtures
-    exc = error("synthetic")
-    if isinstance(exc, anydoc.NeedsOcrError):
-        exc.pages, exc.page_count = [2], 3
 
     def fail(*args, **kwargs):
-        raise exc
+        raise error("synthetic")
 
     def forbidden(*args):
         pytest.fail("terminal must not invoke incumbent")
@@ -162,16 +158,12 @@ async def test_candidate_typed_terminals_never_fallback(fixtures, monkeypatch, e
     source = ResourceInput(filename="a.docx", content=(root / "docx-text.docx").read_bytes())
     async with ResourceRegistry() as registry:
         resource = registry.register(source)
-        if error in {anydoc.NeedsOcrError, anydoc.UnsupportedError, anydoc.EncryptedError}:
+        if error in {anydoc.UnsupportedError, anydoc.EncryptedError}:
             result = await registry.read(resource, max_window_tokens=1000)
             assert result.content == ""
             raw = json.loads(registry.conversion_effects(resource)[-1].content)
             assert raw["converter"] == "firecrawl-anydoc"
             assert raw["fallback_reason"] is None
-            if error == anydoc.NeedsOcrError:
-                assert raw["known_ocr_pages"] == [2] and raw["known_page_count"] == 3
-                assert "Known OCR pages: [2] of 3" in (result.note or "")
-                assert result.extraction_status == "known_incomplete"
         else:
             with pytest.raises(
                 (ResourceConversionRefusedError, MemoryError, RuntimeError, ValueError)

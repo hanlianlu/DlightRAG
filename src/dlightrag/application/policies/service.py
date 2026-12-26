@@ -46,12 +46,18 @@ AGENT_EFFORT_CEILING = "agent_effort_ceiling"
 #: How many Answers one owner may have queued or running at once; no value is no limit.
 ACTIVE_ANSWER_RUNS = "active_answer_runs"
 
+#: How many tokens one owner's Answer Runs may spend in a rolling 24-hour window; no value is no limit.
+OWNER_DAILY_TOKEN_LIMIT = "owner_daily_token_limit"  # noqa: S105 - LLM token budget policy key, not a secret
+
 #: How far the processes of an Answer's Agent may reach out: ``open`` allows the public network,
 #: ``allowlist`` only the operator's domains. Both always deny the non-public ranges (ADR 0122).
 SANDBOX_EGRESS = "sandbox_egress"
 
 #: A limit is a whole number of Answers, one or more. A JSON ``true`` or ``2.0`` is no count.
 type ActiveRunLimit = Annotated[int, Field(strict=True, ge=1)] | None
+
+#: A daily token cap is a whole number of tokens, one or more. A JSON ``true`` or ``2.0`` is no count.
+type OwnerDailyTokenLimit = Annotated[int, Field(strict=True, ge=1)] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +201,28 @@ POLICIES: Mapping[str, Policy[Any]] = MappingProxyType(
                         "nothing; queued messages and goal rounds of such an owner wait for a place.",
                         "调低后，已达到上限的用户新提交的回答会被拒绝，已有的不会被取消；这类用户的排队消息和 "
                         "goal 轮次会等待名额。",
+                    ),
+                    nothing=("no limit", "不限"),
+                ),
+            ),
+            targeted(
+                OWNER_DAILY_TOKEN_LIMIT,
+                Targeted[OwnerDailyTokenLimit],
+                None,
+                _words(
+                    (
+                        "Daily token limit per owner",
+                        "How many tokens one owner's Answer Runs may spend over the last 24 hours.",
+                    ),
+                    (
+                        "每位用户每日令牌上限",
+                        "一位用户的回答运行在过去 24 小时内最多可以消耗多少令牌。",
+                    ),
+                    consequence=(
+                        "A lower cap refuses new Answers and blocks goal rounds once the owner's "
+                        "rolling 24-hour spend reaches it, and cancels nothing already in progress.",
+                        "调低后，当用户在过去 24 小时内的令牌消耗达到上限时，新提交的回答会被拒绝且 "
+                        "goal 轮次会被阻塞，正在运行的不会被取消。",
                     ),
                     nothing=("no limit", "不限"),
                 ),
@@ -619,6 +647,10 @@ class RuntimePolicies:
     async def active_run_limit(self, subject: AccessSubject) -> int | None:
         """How many Answers this caller's owner may have queued or running; None is no limit."""
         return cast("int | None", await self.value_for(ACTIVE_ANSWER_RUNS, subject))
+
+    async def owner_daily_token_limit(self, subject: AccessSubject) -> int | None:
+        """How many tokens this caller's owner may spend over the last 24 hours; None is no limit."""
+        return cast("int | None", await self.value_for(OWNER_DAILY_TOKEN_LIMIT, subject))
 
     async def sandbox_egress(self, subject: AccessSubject) -> EgressProfile:
         """How far this caller's Answers may reach out from their sandbox; ``open`` until written."""

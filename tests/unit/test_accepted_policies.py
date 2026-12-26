@@ -603,3 +603,56 @@ def test_what_nothing_triggers_is_the_record_and_what_has_no_record_is_the_trigg
     assert accepted_under(None) is None
     assert accepted_under(None, None) is None
     assert accepted_under(recorded, trigger).effort_ceiling == "low"  # type: ignore[union-attr]
+
+
+async def test_owner_daily_token_limit_policy_narrows_and_propagates_to_envelope() -> None:
+    from dlightrag.application.answer.service.contracts import DailyTokenLimitError
+    from dlightrag.application.policies.service import OWNER_DAILY_TOKEN_LIMIT
+    from dlightrag.engine.runtime.records import OwnerDailyTokenLimitExceededError
+
+    service, store, policies = accepting()
+    await policies.write(
+        OWNER_DAILY_TOKEN_LIMIT,
+        {"default": None, "rules": [rule(250_000)]},
+        "admin",
+    )
+
+    await service.runs.create(
+        request=answer_run_request(), owner_id=ANSWER_OWNER, caller=RESTRICTED
+    )
+    await service.runs.create(request=answer_run_request(), owner_id=ANSWER_OWNER, caller=None)
+
+    restricted, anyone = store.created
+    assert restricted["envelope"].owner_daily_token_limit == 250_000
+    assert anyone["envelope"].owner_daily_token_limit is None
+    kept = values_of(restricted)
+    assert kept is not None and kept.owner_daily_token_limit == 250_000
+
+    # Narrowing keeps the smaller finite daily token cap.
+    narrowed = narrowest(
+        AcceptedPolicies("max", None, "open", owner_daily_token_limit=500_000),
+        AcceptedPolicies("max", None, "open", owner_daily_token_limit=100_000),
+    )
+    assert narrowed.owner_daily_token_limit == 100_000
+
+    # Backwards-compatible decoding of records written before owner_daily_token_limit existed.
+    legacy_payload = {
+        "effort_ceiling": "low",
+        "active_run_limit": 1,
+        "sandbox_egress": "allowlist",
+        "standing": {},
+    }
+    decoded_legacy = AcceptedPolicies.from_json(legacy_payload)
+    assert decoded_legacy is not None and decoded_legacy.owner_daily_token_limit is None
+
+    # Exceeding the store cap translates cleanly to DailyTokenLimitError.
+    async def fail_cap(*_args: Any, **_kwargs: Any) -> Any:
+        raise OwnerDailyTokenLimitExceededError(250_000, spent=260_000)
+
+    store.accept_run = fail_cap  # type: ignore[method-assign]
+    with pytest.raises(DailyTokenLimitError) as exc_info:
+        await service.runs.create(
+            request=answer_run_request(), owner_id=ANSWER_OWNER, caller=RESTRICTED
+        )
+    assert exc_info.value.limit == 250_000
+    assert exc_info.value.spent == 260_000

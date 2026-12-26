@@ -128,3 +128,13 @@ it('reorders held messages and drops one', async () => {
   await waitFor(() => strip.querySelectorAll('.row').length === 1);
   expect(requests).to.contain('DELETE /web/api/conversations/c-1/queue/message-b');
 });
+
+it('clears the rendered strip immediately when moving to a new chat (conversationId = null)', async () => {
+  const {strip} = await mount([wire('message-a', 1, 'held message')]);
+  expect(strip.querySelector('.summary')?.textContent).to.contain('1 queued after this run');
+
+  strip.conversationId = null;
+  await settle(strip);
+
+  expect(strip.querySelector('.region') === null, 'stale queue strip must disappear on new chat').to.equal(true);
+});

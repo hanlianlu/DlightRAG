@@ -87,21 +87,57 @@ def test_view_rejects_ambiguous_or_legacy_arguments(args):
 
 
 @pytest.mark.parametrize(
-    ("arguments", "named"),
-    [
-        ({"offset": 3, "find": "x"}, "offset/limit and find"),
-        ({"limit": 3, "find": "x"}, "offset/limit and find"),
-        ({"offset": 3, "cursor": "c"}, "offset/limit and cursor"),
-        ({"limit": 3, "cursor": "c"}, "offset/limit and cursor"),
-        ({"find": "x", "cursor": "c"}, "find and cursor"),
-        ({"offset": 3, "find": "x", "cursor": "c"}, "offset/limit and find and cursor"),
-    ],
+    "arguments",
+    [{"offset": 3, "cursor": "c"}, {"limit": 3, "cursor": "c"}, {"find": "x", "cursor": "c"}],
 )
-def test_offset_limit_find_and_cursor_are_mutually_exclusive_and_the_error_says_so(
-    arguments, named
-) -> None:
-    with pytest.raises(ValidationError, match=f"{named} are mutually exclusive.*continues a read"):
+def test_cursor_goes_with_no_other_place_to_read_and_the_error_says_so(arguments) -> None:
+    with pytest.raises(ValidationError, match="cursor continues a read.*without offset"):
         ReadResourceArgs.model_validate({"resource_id": "res-a", **arguments})
+
+
+def test_offset_and_limit_go_with_find() -> None:
+    args = ReadResourceArgs.model_validate(
+        {"resource_id": "res-a", "offset": 3, "limit": 4, "find": "x"}
+    )
+
+    assert (args.offset, args.limit, args.find) == (3, 4, "x")
+
+
+@pytest.mark.parametrize("extra", [{}, {"cursor": "c"}])
+def test_a_resource_id_names_the_resource_when_a_url_is_given_with_it(extra) -> None:
+    args = ReadResourceArgs.model_validate(
+        {"resource_id": "res-a", "url": "https://example.com/a", **extra}
+    )
+
+    assert (args.resource_id, args.url) == ("res-a", None)
+
+
+async def test_find_looks_at_the_lines_offset_and_limit_name() -> None:
+    text = "".join(f"row {n}{' needle' if n in (2, 5, 9) else ''}\n" for n in range(1, 11))
+    async with ResourceRegistry() as registry:
+        handle = registry.register(ResourceInput(content=text.encode()))
+        read, _ = tools(registry)
+
+        within = await call(read, resource_id=handle, find="needle", offset=4, limit=3)
+        onward = await call(read, resource_id=handle, find="needle", offset=4)
+        first = await call(read, resource_id=handle, find="needle", limit=2)
+        none = await call(read, resource_id=handle, find="needle", offset=3, limit=2)
+        nowhere = await call(read, resource_id=handle, find="absent", offset=3)
+        past = await call(read, resource_id=handle, find="needle", offset=11)
+
+    assert within.text_content.splitlines()[:2] == [
+        f"[resource: {handle} | find 'needle' | 1 matching line | lines 4-6 of 10]",
+        "5:row 5 needle",
+    ]
+    assert "9:row 9 needle" in onward.text_content and "lines 4-10 of 10" in onward.text_content
+    assert first.text_content.splitlines()[1] == "2:row 2 needle"
+    assert "9:row 9" not in first.text_content
+    assert none.text_content.splitlines() == [
+        f"[resource: {handle} | find 'needle' | no matching lines | lines 3-4 of 10]",
+        "[3 lines elsewhere hold it: widen offset and limit]",
+    ]
+    assert "[no line elsewhere holds it]" in nowhere.text_content
+    assert past.is_error is True and "past the end" in past.text_content
 
 
 @pytest.mark.parametrize("arguments", [{"find": ""}, {"find": "a\nb"}, {"find": "x" * 257}])
@@ -607,7 +643,7 @@ def test_read_and_read_resource_each_take_only_their_own_targets_arguments() -> 
         ({"url": _APP, "locator": "1"}, "Extra inputs"),
         ({"url": _APP, "rendered": True, "http": {"accept": "text/html"}}, "direct acquisition"),
         ({"url": _APP, "rendered": True, "cursor": "r.x"}, "returned resource_id"),
-        ({"rendered": True}, "exactly one of"),
+        ({"rendered": True}, "requires a resource_id or a url"),
     ],
 )
 def test_a_read_resource_call_outside_its_contract_is_a_validation_error(

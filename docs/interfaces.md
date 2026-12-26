@@ -595,7 +595,7 @@ public text (an invalid argument is named with the reason, never echoed); a Run 
 see is not found; other failures report only an internal tool failure. Protocol failures are
 JSON-RPC errors.
 
-The 18 public tools are a fixed task interface: `answer` runs the agent with its internal tools,
+The public tools are a fixed task interface: `answer` runs the agent with its internal tools,
 children and Memory under the owner's policy; steering, continuation, branching, transcript,
 cancellation and Artifact reads direct and receive the work without taking over child agents. A
 tool refuses an argument it does not declare; `idempotency_key` is an optional replay key of at
@@ -1458,6 +1458,7 @@ longer holds, or by its reader where stated:
 | `schedule.fire_failed` | owner | `info`; `action` for one-time | a Fire ends `failed` or `refused` without pausing (parameters: `error_kind`, never its message) | owner marks Done, a later Fire succeeds, or deleted or paused | Schedule |
 | `schedule.flagged` | owner | `action` | a Fire's Run calls `flag_for_owner` with a line of at most 200 characters (the only text of a Run's a Notice carries besides the command; never a link); one open per Schedule | owner opens or marks Done | Run's conversation |
 | `goal.blocked` | owner | `action` | a write leaves a goal `blocked` | resumed, cleared or replaced | goal's conversation |
+| `goal.completed` | owner | `action` | a goal transitions into `complete` | owner opens or marks Done | goal's conversation |
 | `conversation.turn_refused` | owner | `action` | queued words or a wake message were not started for lack of access or an identity past `standing`; once while refused | owner opens or marks Done | conversation |
 | `connection.needs_authorization` | owner | `action` | an enabled Personal Connection's refresh records `needs-auth` | works again, authorized, disabled, revoked or deleted | Settings, Connections |
 | `models.unavailable` | deployment | `alert`; `action` if `unconfigured` | the Bindings head cannot serve (`/health` `models.state` `unconfigured`, `unreadable`, `sealed_unreadable`) | it can | Settings, Models |
@@ -1542,6 +1543,7 @@ that ends an accepted Run is its `error_kind` in `GET /runs/{run_id}` and MCP `g
 | `no_model_configured` | Acceptance refusal with no readable Bindings: 503 `no model is configured; an administrator sets one in Settings` (REST `detail`, Web envelope adds `error_kind`, no Retry) for Answer, Retrieval, ingest, replace, retry and delete. Keyed replays still work; `reset` and `delete_workspace` are accepted |
 | `answer_stream_failed` | An Answer failure no other kind names |
 | `active_run_limit` | Acceptance refusal only (429 on REST and Web, MCP `Error [active_run_limit]: …`): the caller is at its [`active_answer_runs`](#runtime-policies) limit |
+| `owner_daily_token_limit` | Acceptance refusal only (429 on REST and Web, MCP `Error [owner_daily_token_limit]: …`): the caller reached its rolling 24-hour [`owner_daily_token_limit`](#runtime-policies) token budget |
 
 Retrieval's terminal kinds are `retrieval_timeout`, `retrieval_failed`,
 `retrieval_context_policy_changed`, `retrieval_input_incompatible`, `model_connection_revoked`

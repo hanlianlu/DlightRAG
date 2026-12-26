@@ -73,6 +73,7 @@ from dlightrag.application.answer.service.contracts import (
     ACTIVITY_PAGE_MAX_LIMIT,
     ActiveRunLimitError,
     ActivityFilter,
+    DailyTokenLimitError,
     child_control_receipt_payload,
     child_control_succeeded,
 )
@@ -856,33 +857,32 @@ async def answer_run_events(
     # pinned Connection tool keeps a human name even after the Connection later
     # changes, and the durable event keeps transport-neutral identity.
     tool_labels = await application.connections.pinned_tool_labels(owner_id=owner, run_id=run_id)
-    # The finished answer must show the same stored images a reload would, so the
-    # frame resolver reads the run's own recorded sources once per subscription.
-    image_sources = image_rewrites(
-        run_id,
-        await conversation_service.run_external_sources(user, run_id),
-    )
     events = application.runs.subscribe(
         owner_id=owner,
         run_id=run_id,
         after_sequence=resume_cursor(request),
     )
     pruned = turn.run.events_trimmed_at is not None
-    publishes = bool((turn.run.result or {}).get("artifacts"))
 
     async def _attestation() -> ArtifactAttestation | None:
         """The Artifact record this subscription's terminal frame carries.
 
-        Read at the moment the frame is rendered rather than when the subscription opened: the Run
-        is only settled by then, and this is the same entry point the turn's status read and the
-        conversation history stamp through. A Run that published nothing is not read at all, which
-        is the rule the history route already applies and what keeps a terminal frame as cheap as
-        it was before any record existed -- and what keeps a records read from being able to fail a
-        frame that used to be a pure function of the event.
+        Resolved dynamically when the terminal ``done`` frame renders (and only when that
+        terminal result actually carries Artifacts), rather than latching ``turn.run.result``
+        when a live subscription opens on an in-flight Run whose result is still ``None``.
         """
-        if not publishes:
-            return None
         return await _answer_attestation(request, run_id=run_id, records_pruned=pruned)
+
+    async def _image_rewrites() -> Mapping[str, str]:
+        """Resolve stored external image URLs when the terminal ``done`` frame renders.
+
+        Fetching external sources at terminal frame time ensures a live SSE subscriber sees
+        images fetched while the Run was in progress, matching a reloaded conversation.
+        """
+        return image_rewrites(
+            run_id,
+            await conversation_service.run_external_sources(user, run_id),
+        )
 
     return StreamingResponse(
         follow_frames(
@@ -896,7 +896,7 @@ async def answer_run_events(
                 live_after=turn.run.next_event_sequence - 1,
                 run_id=run_id,
                 tool_labels=tool_labels,
-                image_rewrites=image_sources,
+                image_rewrites=_image_rewrites,
                 attestation=_attestation,
             ),
         ),
@@ -1010,7 +1010,7 @@ def _answer_command(*, unavailable: str, reuse: str = "request") -> Iterator[Non
         ) from None
     except ApplicationConflictError as exc:
         raise _command_error(409, "submission_conflict", str(exc)) from None
-    except ActiveRunLimitError as exc:
+    except (ActiveRunLimitError, DailyTokenLimitError) as exc:
         # The reader's own limit, not an outage: the status and the error kind say so, while the
         # command kind stays the retryable one, so the draft is kept and Retry stays offered.
         raise _command_error(

@@ -790,7 +790,7 @@ it('cancels a pending draft dialog on disconnect without wedging later navigatio
     }
     return response({detail: 'not found'}, 404);
   };
-  const chat = chatStub({hasDraft: true});
+  const chat = chatStub({hasDraft: true, hasStagedAttachments: true});
   const sidebar = document.createElement('dl-conversation-sidebar') as DlConversationSidebar;
   const routes = followConversationView(chat, {
     ui: {confirmDiscardDraft: (next) => sidebar.confirmDiscardDraft(next)},
@@ -811,6 +811,7 @@ it('cancels a pending draft dialog on disconnect without wedging later navigatio
 
   // Once the reader has nothing unsent, the same move goes through.
   chat.hasDraft = false;
+  chat.hasStagedAttachments = false;
   expect(await webRouter.navigate(conversationRoute(first.conversationId))).to.equal(true);
   await waitFor(() => chat.view.kind === 'ready');
 });

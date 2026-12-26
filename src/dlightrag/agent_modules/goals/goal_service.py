@@ -362,6 +362,26 @@ class GoalService:
             transition=lambda goal, fresh: goal.block(revision=fresh, reason=reason),
         )
 
+    async def block_budget_limit(
+        self,
+        *,
+        owner_id: str,
+        session_id: str,
+        run_id: str,
+        goal_id: str,
+        revision: int,
+        reason: str,
+    ) -> Goal | None:
+        """Block an active goal whose token budget (Schedule or per-owner daily cap) is exhausted."""
+        return await self._stop_active(
+            owner_id=owner_id,
+            session_id=session_id,
+            run_id=run_id,
+            goal_id=goal_id,
+            revision=revision,
+            transition=lambda goal, fresh: goal.block(revision=fresh, reason=reason),
+        )
+
     async def stop_round_failed(
         self,
         *,

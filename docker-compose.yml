@@ -197,6 +197,10 @@ services:
       # A Schedule's fire becomes a Web conversation turn; this service hosts none, so it does not
       # look for due Schedules (the Web/API process does).
       DLIGHTRAG_DEPLOYMENT__SCHEDULES: "false"
+      # Answer Runs execute on dlightrag-api (which owns Web SSE, live browser preview, goal
+      # continuation, and Schedules); this service still accepts and observes MCP Answer Runs
+      # without stealing browser users' Answer Runs.
+      DLIGHTRAG_DEPLOYMENT__CLAIM_ANSWER_RUNS: "false"
     command: ["dlightrag-mcp"]
 
   # A second, corpus-read-only process over the same database. It serves every

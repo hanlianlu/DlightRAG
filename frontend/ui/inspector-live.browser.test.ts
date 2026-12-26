@@ -697,6 +697,67 @@ it('keeps a text-only stage when the last screenshot cannot be loaded', async ()
   expect(dock.textContent).to.contain('No page is open right now');
 });
 
+it('avoids WCAG keyboard trap on Tab and double-Escape, filters IME keys, and forwards right/middle clicks and chords', async () => {
+  const dock = await mounted();
+  const socket = await live(dock);
+  socket.text(update({}));
+  await waitFor(() => liveState(dock) === 'live');
+
+  dock.querySelector<HTMLButtonElement>('[data-live-control]')!.click();
+  await waitFor(() => liveState(dock) === 'taken');
+  socket.text(update({control: 'human', driver: SEAT_LABEL}));
+  socket.frame(await jpeg(), 1);
+  await waitFor(() => painted(dock) !== null);
+
+  const stage = dock.querySelector<HTMLElement>('[tabindex="0"]')!;
+  const canvas = dock.querySelector('canvas')!;
+  const handBack = dock.querySelector<HTMLButtonElement>('[data-live-control]')!;
+  stage.focus();
+
+  const inputs = () => writes
+    .filter((write) => write.url.endsWith('/input'))
+    .map((write) => JSON.parse(write.body ?? '{}') as Record<string, unknown>);
+
+  // Tab must NOT be trapped by preventDefault().
+  const tabEvent = new KeyboardEvent('keydown', {key: 'Tab', bubbles: true, cancelable: true});
+  stage.dispatchEvent(tabEvent);
+  expect(tabEvent.defaultPrevented).to.equal(false);
+  expect(inputs()).to.have.length(0);
+
+  // IME composition keys must never send raw 'Process'.
+  const imeEvent = new KeyboardEvent('keydown', {key: 'Process', isComposing: true, bubbles: true, cancelable: true});
+  stage.dispatchEvent(imeEvent);
+  expect(imeEvent.defaultPrevented).to.equal(false);
+  expect(inputs()).to.have.length(0);
+
+  // Modifier chords forward in Playwright format.
+  stage.dispatchEvent(new KeyboardEvent('keydown', {key: 'a', ctrlKey: true, bubbles: true, cancelable: true}));
+  await waitFor(() => inputs().length === 1);
+  expect(inputs()[0]!.key).to.equal('Control+a');
+
+  // First Escape forwards to the page; second consecutive Escape exits to the hand-back button.
+  const firstEsc = new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true});
+  stage.dispatchEvent(firstEsc);
+  expect(firstEsc.defaultPrevented).to.equal(true);
+  await waitFor(() => inputs().length === 2);
+  expect(inputs()[1]!.key).to.equal('Escape');
+
+  const secondEsc = new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true});
+  stage.dispatchEvent(secondEsc);
+  expect(secondEsc.defaultPrevented).to.equal(false);
+  expect(document.activeElement === handBack).to.equal(true);
+
+  // Right-click via contextmenu and middle-click via auxclick both forward their button.
+  const ctxEvent = new MouseEvent('contextmenu', {bubbles: true, cancelable: true, button: 2, clientX: 2, clientY: 2});
+  canvas.dispatchEvent(ctxEvent);
+  expect(ctxEvent.defaultPrevented).to.equal(true);
+  const auxEvent = new MouseEvent('auxclick', {bubbles: true, cancelable: true, button: 1, clientX: 2, clientY: 2});
+  canvas.dispatchEvent(auxEvent);
+  await waitFor(() => inputs().length === 4);
+  expect(inputs()[2]!.button).to.equal('right');
+  expect(inputs()[3]!.button).to.equal('middle');
+});
+
 /** Every stage picture the dock draws, recorded as it is drawn.
  *
  * The screenshot URL is answered by the test server itself — an image load never goes

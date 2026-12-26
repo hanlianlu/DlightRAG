@@ -36,6 +36,11 @@ import {
 import {toolVerbText} from '../lib/tool-display.ts';
 import {answerPhaseLabel} from '../lib/turn-projection.ts';
 import {TURN_PLACEHOLDER_MIN_PX, visibleTurnWindow} from '../lib/turn-window.ts';
+import {
+  parseStreamingMarkdown,
+  type StreamingBlock,
+  type StreamingInline,
+} from '../lib/streaming-markdown.ts';
 import {safeImageSrc, safeSameOriginHref} from '../lib/urls.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import chatStyles from '../styles/chat.module.css';
@@ -43,6 +48,7 @@ import './answer-feedback.ts';
 import './answer-presentation.ts';
 import './memory-notice.ts';
 import {loadOlderControl} from './load-older.ts';
+import {requestToast} from './toast-request.ts';
 import {tokenCountLabel} from './token-count.ts';
 
 const NO_OLDER_PAGES: KeysetPagerStatus = {state: 'idle', starting: false, hasOlder: false, outcome: null};
@@ -86,6 +92,7 @@ export interface ChatViewActionDetail {
 
 export const MAX_STEERING_MESSAGES = 50;
 const STICK_TO_BOTTOM_PX = 160;
+const COPY_FEEDBACK_MS = 2000;
 
 type AnswerReconnectState = 'running' | 'stopping';
 
@@ -242,6 +249,8 @@ export class DlChatMessageList extends LightElement {
   #range = {start: 0, end: -1};
   readonly #heights = new Map<string, number>();
   #scrollArea: HTMLElement | null = null;
+  #copiedTurnId: string | null = null;
+  #copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     super();
@@ -258,6 +267,8 @@ export class DlChatMessageList extends LightElement {
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     if (this.#scrollFrame) cancelAnimationFrame(this.#scrollFrame);
+    if (this.#copyResetTimer !== null) clearTimeout(this.#copyResetTimer);
+    this.#copyResetTimer = null;
     this.#stopElapsedTimer();
     this.#unbindScroll();
     for (const url of liveObjectUrls(this.turns)) URL.revokeObjectURL(url);
@@ -639,6 +650,7 @@ export class DlChatMessageList extends LightElement {
             this.#imageRevision,
             this.#elapsedDependency(turn),
             this.#processOpen.get(turn.id),
+            this.#copiedTurnId === turn.id,
             getLocale(),
             this.answerFeedbackEnabled,
           ],
@@ -791,6 +803,66 @@ export class DlChatMessageList extends LightElement {
     `;
   }
 
+  #renderStreamingInlines(inlines: readonly StreamingInline[]): (string | TemplateResult)[] {
+    return inlines.map((token) => {
+      switch (token.kind) {
+        case 'text':
+          return token.text;
+        case 'code':
+          return html`<code>${token.text}</code>`;
+        case 'strong':
+          return html`<strong>${this.#renderStreamingInlines(token.children)}</strong>`;
+        case 'em':
+          return html`<em>${this.#renderStreamingInlines(token.children)}</em>`;
+        case 'link':
+          return html`<a href=${token.href} target="_blank" rel="noopener noreferrer">${token.label}</a>`;
+        default:
+          return '';
+      }
+    });
+  }
+
+  #renderStreamingLines(lines: readonly (readonly StreamingInline[])[]): (string | TemplateResult)[] {
+    const out: (string | TemplateResult)[] = [];
+    for (let index = 0; index < lines.length; index += 1) {
+      if (index > 0) out.push(html`<br>`);
+      out.push(...this.#renderStreamingInlines(lines[index]));
+    }
+    return out;
+  }
+
+  #renderStreamingBlock(block: StreamingBlock): TemplateResult {
+    switch (block.kind) {
+      case 'heading': {
+        const content = this.#renderStreamingInlines(block.inlines);
+        if (block.level === 1) return html`<h1>${content}</h1>`;
+        if (block.level === 2) return html`<h2>${content}</h2>`;
+        if (block.level === 3) return html`<h3>${content}</h3>`;
+        return html`<h4>${content}</h4>`;
+      }
+      case 'code':
+        return html`<pre><code>${block.code}</code></pre>`;
+      case 'blockquote':
+        return html`<blockquote><p>${this.#renderStreamingLines(block.lines)}</p></blockquote>`;
+      case 'ul':
+        return html`<ul role="list">${block.items.map((item) => html`<li>${this.#renderStreamingInlines(item)}</li>`)}</ul>`;
+      case 'ol':
+        return html`<ol role="list">${block.items.map((item) => html`<li>${this.#renderStreamingInlines(item)}</li>`)}</ol>`;
+      case 'hr':
+        return html`<hr>`;
+      case 'paragraph':
+        return html`<p>${this.#renderStreamingLines(block.lines)}</p>`;
+    }
+  }
+
+  #renderStreamTail(text: string): TemplateResult {
+    const blocks = parseStreamingMarkdown(text);
+    if (blocks.length === 0) {
+      return html`<span class="stream-tail" aria-live="off">${text}</span>`;
+    }
+    return html`<div class="stream-tail ${chatStyles.markdownContent}" aria-live="off">${blocks.map((block) => this.#renderStreamingBlock(block))}</div>`;
+  }
+
   #answer(turn: ChatTurnView): TemplateResult | typeof nothing {
     if (turn.state === 'succeeded' && turn.presentation) {
       return html`<dl-answer-presentation .presentation=${turn.presentation}
@@ -804,12 +876,24 @@ export class DlChatMessageList extends LightElement {
     // place. A failed turn keeps its words only, and a succeeded one keeps its answer only.
     const summary = this.#processSummary(turn);
     const showsProcess = turn.processEntries.length > 0 || (summary !== null && summary.count > 0);
+    if (turn.state === 'cancelled') {
+      return html`
+        ${turn.presentation
+          ? html`<dl-answer-presentation .presentation=${turn.presentation}
+                                         .runId=${turn.runId ?? null}></dl-answer-presentation>`
+          : turn.streamText
+            ? this.#renderStreamTail(turn.streamText)
+            : nothing}
+        ${showsProcess ? this.#processGroup(turn, summary) : nothing}
+        <div class=${chatStyles.stoppedNote}>${msg('Stopped', {id: 'chatMessageList.stopped'})}</div>
+      `;
+    }
     const activity = showsProcess ? '' : this.#activity(turn);
     // The log around the turns is polite, and text that grows every frame must not be read out as it
     // grows: the tail and the dots opt out, and the status under the answer says how the turn ended.
     // The Thinking folds opt out too, for the same reason.
     return html`
-      ${turn.streamText ? html`<span class="stream-tail" aria-live="off">${turn.streamText}</span>` : nothing}
+      ${turn.streamText ? this.#renderStreamTail(turn.streamText) : nothing}
       ${activity ? html`
         <span class="${chatStyles.streamingDot} ${chatStyles.progressPhase}" aria-live="off"
               data-phase=${activity}></span>
@@ -820,9 +904,6 @@ export class DlChatMessageList extends LightElement {
       ` : nothing}
       ${showsProcess ? this.#processGroup(turn, summary) : nothing}
       ${turn.state === 'retryable' ? this.#reconnectNotice(turn) : nothing}
-      ${turn.state === 'cancelled' ? html`
-        <div class=${chatStyles.stoppedNote}>${msg('Stopped', {id: 'chatMessageList.stopped'})}</div>
-      ` : nothing}
     `;
   }
 
@@ -914,6 +995,7 @@ export class DlChatMessageList extends LightElement {
         ` : nothing}
         ${traces}
         <button type="button" @click=${() => this.#runAction('fork', turn.runId)}>${msg('Fork', {id: 'chatMessageList.fork'})}</button>
+        ${this.#copyAnswerButton(turn)}
         ${this.#feedback(turn)}
         ${tokenCount > 0 ? html`
           <span class="dl-note" data-run-usage>${tokenCountLabel(tokenCount)}</span>
@@ -921,6 +1003,49 @@ export class DlChatMessageList extends LightElement {
         ${this.#memoryNotice(turn)}
       </div>
     `;
+  }
+
+  /** Copyable plain/Markdown answer text for a settled turn, or empty when none exists. */
+  #answerCopyText(turn: ChatTurnView): string {
+    if (turn.state !== 'succeeded' && turn.state !== 'cancelled') return '';
+    return turn.presentation?.answerText || turn.streamText || '';
+  }
+
+  #copyAnswerButton(turn: ChatTurnView): TemplateResult | typeof nothing {
+    const text = this.#answerCopyText(turn);
+    if (!text) return nothing;
+    const copied = this.#copiedTurnId === turn.id;
+    return html`
+      <button type="button" class=${chatStyles.copyButton} data-copy-answer
+              aria-label=${copied
+                ? msg('Copied answer', {id: 'chatMessageList.copiedAnswerAria'})
+                : msg('Copy answer', {id: 'chatMessageList.copyAnswerAria'})}
+              @click=${() => void this.#copyAnswer(turn.id, text)}>
+        ${icon(copied ? 'check' : 'copy', {size: 'xs'})}
+        ${copied
+          ? msg('Copied', {id: 'chatMessageList.copiedAnswer'})
+          : msg('Copy', {id: 'chatMessageList.copyAnswer'})}
+      </button>
+    `;
+  }
+
+  async #copyAnswer(turnId: string, text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      this.#copiedTurnId = turnId;
+      if (this.#copyResetTimer !== null) clearTimeout(this.#copyResetTimer);
+      this.#copyResetTimer = setTimeout(() => {
+        this.#copyResetTimer = null;
+        this.#copiedTurnId = null;
+        this.requestUpdate();
+      }, COPY_FEEDBACK_MS);
+      this.requestUpdate();
+    } catch {
+      requestToast(this, {
+        tone: 'error',
+        message: msg('Could not copy answer.', {id: 'chatMessageList.copyFailed'}),
+      });
+    }
   }
 
   /** What the Run left in Profile Memory, once it has succeeded: the last part of the row, drawn only when the
@@ -1098,9 +1223,14 @@ export class DlChatMessageList extends LightElement {
     raise(this, 'dl-chat-reconnect', {runId});
   }
 
-  /** A failed Run kept the reader's words but not their work: offer them again as a new send. */
+  /** A failed Run kept the reader's words and attachments: offer them again as a new send. */
   #retryFailedTurn(turn: ChatTurnView): void {
-    raise(this, 'dl-chat-retry-turn', {query: turn.userText});
+    raise(this, 'dl-chat-retry-turn', {
+      query: turn.userText,
+      turnId: turn.id,
+      runId: turn.runId,
+      attachments: turn.userAttachments,
+    });
   }
 
   #viewAction(action: ChatViewActionDetail['action']): void {
@@ -1185,6 +1315,9 @@ customElements.define('dl-chat-message-list', DlChatMessageList);
 
 export interface ChatRetryTurnDetail {
   query: string;
+  turnId?: string;
+  runId?: string;
+  attachments?: readonly ConversationAttachmentReference[];
 }
 
 declare global {
@@ -1227,7 +1360,7 @@ export function storedTurnView(stored: ConversationTurn): ChatTurnView {
     runId: stored.answerRunId,
     lastEventSequence: 0,
     state,
-    streamText: '',
+    streamText: stored.status === 'cancelled' ? stored.assistantText : '',
     processEntries: [],
     presentation: stored.presentation,
     usage: stored.usage ?? {},

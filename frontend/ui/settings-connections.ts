@@ -402,6 +402,7 @@ class DlSettingsConnections extends LightElement {
   #meta(connection: Connection): string {
     if (this.pending === connection.connectionId) return msg('Connecting…', {id: 'connections.connecting'});
     const parts = [this.#credentialSentence(connection)];
+    if (connection.readOnly) parts.push(msg('Read-only', {id: 'connections.metaReadOnly'}));
     const authorization = this.#authorizationOf(connection);
     if (authorization) {
       parts.push(AUTHORIZATION_LABEL[authorization]());
@@ -459,19 +460,19 @@ class DlSettingsConnections extends LightElement {
     const tokensLabel = tokenCountLabel(tokens);
     const tools = connection.toolCount;
     if (tools === null || tools === undefined) {
-      return html`<span class="dl-note">${msg(
+      return html`<span class="dl-note" data-declaration-cost>${msg(
         str`≈ ${tokensLabel} per request`,
         {id: 'connections.declarationCostTokens'},
       )}</span>`;
     }
     if (tools === 1) {
-      return html`<span class="dl-note">${msg(
+      return html`<span class="dl-note" data-declaration-cost>${msg(
         str`≈ ${tokensLabel} per request · 1 tool`,
         {id: 'connections.declarationCostOne'},
       )}</span>`;
     }
     const toolCount = formatCompactCount(tools, getLocale());
-    return html`<span class="dl-note">${msg(
+    return html`<span class="dl-note" data-declaration-cost>${msg(
       str`≈ ${tokensLabel} per request · ${toolCount} tools`,
       {id: 'connections.declarationCostMany'},
     )}</span>`;
@@ -1046,6 +1047,35 @@ class DlSettingsConnections extends LightElement {
     }
   }
 
+  #readOnlyRow(connection: Connection): TemplateResult {
+    const pending = this.pending === connection.connectionId;
+    const readOnly = Boolean(connection.readOnly);
+    return html`<div class=${styles.readOnlyRow}>
+      <div class=${styles.rowText}>
+        <span class="dl-field-label">${msg('Read-only mode', {id: 'connections.readOnlyLabel'})}</span>
+        <span class="dl-note">${msg(
+          'Only expose tools marked read-only',
+          {id: 'connections.readOnlyHint'},
+        )}</span>
+      </div>
+      <button class="dl-switch dl-switch--dense" type="button" role="switch"
+        data-read-only-switch=${connection.connectionId}
+        aria-checked=${String(readOnly)} ?disabled=${this.busy || pending}
+        aria-label=${readOnly
+          ? msg(str`Disable read-only mode for ${connection.label}`, {id: 'connections.readOnlyOff'})
+          : msg(str`Enable read-only mode for ${connection.label}`, {id: 'connections.readOnlyOn'})}
+        @click=${(event: Event) => {
+          void this.#command({
+            kind: 'edit',
+            connectionId: connection.connectionId,
+            label: connection.label,
+            endpoint: connection.endpoint,
+            readOnly: !readOnly,
+          }, event.currentTarget as HTMLElement);
+        }}></button>
+    </div>`;
+  }
+
   #card(connection: Connection): TemplateResult {
     const auth = this.#authOf(connection);
     const expanded = this.openCard === connection.connectionId;
@@ -1074,6 +1104,7 @@ class DlSettingsConnections extends LightElement {
         </div>
         ${this.#declarationCost(connection)}
         ${this.#probeRow(connection)}
+        ${this.#readOnlyRow(connection)}
         <div class=${styles.stackTight}>
           <fieldset class="dl-field">
             <legend class="dl-field-label">${msg('Credential', {id: 'connections.credential'})}</legend>

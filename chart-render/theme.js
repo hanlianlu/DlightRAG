@@ -75,10 +75,10 @@ function pick(option) {
  */
 function decorate(option, name = 'categorical') {
   const series = asList(option.series);
-  const lines = series.filter((s) => isObject(s) && s.type === 'line');
+  const lines = series.filter((s) => isObject(s) && s.type === 'line' && !s.context);
   if (lines.length < (name === 'highlight' ? 2 : 4)) return option;
   const decorated = series.map((s) => {
-    if (!isObject(s) || s.type !== 'line') return s;
+    if (!lines.includes(s)) return s;
     const at = lines.indexOf(s);
     const out = {...s, lineStyle: {...s.lineStyle}};
     if (lines.length >= 4) {

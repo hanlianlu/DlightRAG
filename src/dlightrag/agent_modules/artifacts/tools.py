@@ -21,6 +21,10 @@ from dlightrag.engine.agent.environment.access import (
     AgentspaceAccess,
     PathAccess,
 )
+from dlightrag.engine.agent.environment.confined_fs import (
+    parse_relative_parts,
+    read_confined_file,
+)
 from dlightrag.engine.agent.environment.errors import PathRejected
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
 from dlightrag.engine.agent.run.published_artifacts import (
@@ -349,8 +353,10 @@ def attach_artifact_tool(
                     if PurePosixPath(relative).name.casefold() not in names and suffix != ".zip":
                         continue
                     try:
-                        data = (artifacts_root / relative).read_bytes()
-                    except OSError:
+                        data, _st = read_confined_file(
+                            artifacts_root, parse_relative_parts(relative)
+                        )
+                    except OSError, PathRejected:
                         unjudged = unjudged or attest_refused(
                             relative, sealed_artifacts, UNREADABLE
                         )
@@ -476,8 +482,8 @@ def _page_provenance(artifacts_root: Path, relative_path: str) -> PageProvenance
     if not relative_path.lower().endswith((".html", ".htm")):
         return None
     try:
-        data = (artifacts_root / relative_path).read_bytes()
-    except OSError:
+        data, _st = read_confined_file(artifacts_root, parse_relative_parts(relative_path))
+    except OSError, PathRejected:
         return None
     return PageProvenance(
         file=relative_path,

@@ -17,7 +17,12 @@ from typing import Protocol
 
 from dlightrag.agent_modules.goals.goal import Goal, GoalPhase
 from dlightrag.agent_modules.goals.goal_service import ActiveGoal, GoalStore
-from dlightrag.application.notices.core_types import GOAL_BLOCKED, GoalBlockedParams
+from dlightrag.application.notices.core_types import (
+    GOAL_BLOCKED,
+    GOAL_COMPLETED,
+    GoalBlockedParams,
+    GoalCompletedParams,
+)
 from dlightrag.application.notices.model import Audience, NoticeDraft, Target
 from dlightrag.application.notices.sink import NoticeSink
 
@@ -145,6 +150,18 @@ class NoticingGoalStore:
                 draft = await self._draft(owner_id, session_id, current)
                 if draft is not None:
                     await self._notices.raise_notice(draft)
+            elif (
+                current is not None
+                and current.phase is GoalPhase.COMPLETE
+                and (
+                    previous is None
+                    or previous.id != current.id
+                    or previous.phase is not GoalPhase.COMPLETE
+                )
+            ):
+                draft = await self._completed_draft(owner_id, session_id, current)
+                if draft is not None:
+                    await self._notices.raise_notice(draft)
         except Exception:
             logger.warning("Could not tell the owner about goal %s", session_id, exc_info=True)
 
@@ -156,6 +173,19 @@ class NoticingGoalStore:
             Audience.owned_by(owner_id),
             goal.id,
             GoalBlockedParams(rounds=goal.rounds_started, max_rounds=goal.max_rounds),
+            target=Target.conversation(conversation_id),
+        )
+
+    async def _completed_draft(
+        self, owner_id: str, session_id: str, goal: Goal
+    ) -> NoticeDraft | None:
+        conversation_id = await self._conversation_of(owner_id, session_id)
+        if conversation_id is None:
+            return None
+        return GOAL_COMPLETED.draft(
+            Audience.owned_by(owner_id),
+            goal.id,
+            GoalCompletedParams(rounds=goal.rounds_started, max_rounds=goal.max_rounds),
             target=Target.conversation(conversation_id),
         )
 

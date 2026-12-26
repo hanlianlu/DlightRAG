@@ -279,7 +279,15 @@ def project_conversation_turn(
     request = AnswerRunRequest.from_request(run.request_input())
     answer = ""
     presentation = None
-    if run.status == "succeeded" and run.result is not None:
+    has_answer = run.result is not None and (
+        run.status == "succeeded"
+        or (
+            run.status == "cancelled"
+            and isinstance(run.result.get("answer"), str)
+            and bool(run.result.get("answer"))
+        )
+    )
+    if has_answer and run.result is not None:
         projected = project_answer_result(
             run.result,
             source_link_builder=SourceDownloadLinkBuilder(base_url=WEB_SOURCE_DOWNLOAD_BASE),

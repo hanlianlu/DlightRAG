@@ -46,6 +46,7 @@ export class DlConversationList extends LightElement {
     busy: {attribute: false},
     selectMode: {attribute: false},
     selectedIds: {attribute: false},
+    filterQuery: {attribute: false},
     openMenuId: {state: true},
     renameId: {state: true},
   };
@@ -54,6 +55,7 @@ export class DlConversationList extends LightElement {
   declare busy: boolean;
   declare selectMode: boolean;
   declare selectedIds: ReadonlySet<string>;
+  declare filterQuery: string;
   declare openMenuId: string | null;
   declare renameId: string | null;
 
@@ -63,6 +65,7 @@ export class DlConversationList extends LightElement {
     this.busy = false;
     this.selectMode = false;
     this.selectedIds = new Set();
+    this.filterQuery = '';
     this.openMenuId = null;
     this.renameId = null;
     /** Store reads: conversations, listState, olderConversations, activeConversationId, and the
@@ -413,6 +416,12 @@ export class DlConversationList extends LightElement {
         <span class="dl-sr-only">${msg('Loading conversations', {id: 'conversationList.loadingConversations'})}</span>
       `;
     }
+    const needle = this.filterQuery.trim().toLowerCase();
+    const visible = needle === ''
+      ? conversations
+      : conversations.filter((conversation) => (
+        (conversation.title ?? '').toLowerCase().includes(needle)
+      ));
     return html`
       ${listState === 'error'
         ? this.#renderStatus(
@@ -428,15 +437,23 @@ export class DlConversationList extends LightElement {
             'new',
           )
         : nothing}
-      <div class="conversation-items" role="list"
-           @click=${this.#selectFromPointer}
-           @dblclick=${this.#renameFromPointer}>
-        ${repeat(
-          conversations,
-          (conversation) => conversation.conversationId,
-          (conversation) => this.#renderRow(conversation),
-        )}
-      </div>
+      ${needle !== '' && visible.length === 0
+        ? html`
+          <div class="conversation-list-status" role="status" data-search-empty>
+            <span>${msg('No matching conversations.', {id: 'conversationList.noSearchMatch'})}</span>
+          </div>
+        `
+        : html`
+          <div class="conversation-items" role="list"
+               @click=${this.#selectFromPointer}
+               @dblclick=${this.#renameFromPointer}>
+            ${repeat(
+              visible,
+              (conversation) => conversation.conversationId,
+              (conversation) => this.#renderRow(conversation),
+            )}
+          </div>
+        `}
       ${loadOlderControl({
         list: 'conversations',
         pages: this.handles.conversations.olderConversations,

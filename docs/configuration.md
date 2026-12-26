@@ -867,6 +867,7 @@ storage:
 | `deployment.working_dir` | `./dlightrag_storage` | Corpus/input/artifact root; resolved absolute. Operators place local sources in `inputs/<workspace>`, which DlightRAG only reads; `corpus/` is DlightRAG's own |
 | `deployment.goal_recovery` | `true` | Whether this process runs Goal recovery — the startup scan and a scan about once a minute. Each pass continues every active Goal whose Session is idle, delivers a continuation a previous process left pending, and takes up a Goal with no answer Run to continue from through its Web conversation. It also starts the turns an owner's `active_answer_runs` limit held back (queued messages, a goal's round, a message's wake) once the owner has a place free. The Web/API process keeps it on; a second process such as the MCP service sets `DLIGHTRAG_DEPLOYMENT__GOAL_RECOVERY=false` so only one process scans. Rounds stay fenced by the durable goal's compare-and-set revision and the pending-round row either way ([ADR 0007](adr/0007-unified-durable-runs-and-execution-lanes.md)) |
 | `deployment.schedules` | `true` | Whether this process looks for due Schedules about every `schedules.look_interval_seconds` and starts their Runs. It does not decide whether the Agent holds the Schedule tools: a Run is accepted with them or without them, whichever process accepts it, and any process executes it as accepted. A fire becomes a Web conversation turn, so only a process that hosts Web conversations looks even when this is on; the MCP-only service sets `DLIGHTRAG_DEPLOYMENT__SCHEDULES=false`, as it does for goal recovery. Any number of processes may look: the database gives each slot to one of them ([ADR 0007](adr/0007-unified-durable-runs-and-execution-lanes.md)) |
+| `deployment.claim_answer_runs` | `true` | Whether this process's Query Lane claims queued Answer Runs. The Web/API process keeps it on; dedicated non-Web services such as `dlightrag-mcp` set `DLIGHTRAG_DEPLOYMENT__CLAIM_ANSWER_RUNS=false` so they do not claim browser users' Answer Runs away from the API process that hosts Live Browser and in-process SSE delivery |
 | `storage.postgres.host` | `localhost` | PostgreSQL host |
 | `storage.postgres.port` | `5432` | PostgreSQL port |
 | `storage.postgres.user` | `dlightrag` | Login role |
@@ -1139,7 +1140,7 @@ Session notes. Reclamation follows a configured root rather than the execution
 environment, so a deployment that turns execution off still deletes trees earlier Runs left.
 
 A sandbox is the application's own image (`sandbox.image`), so the interpreter,
-the packages the built-in Skills call, `uv` and `rg`/`fd` are the application's: `grep` and
+the packages the built-in Skills call, `uv`, `curl` and `rg`/`fd` are the application's: `grep` and
 `find` run the `rg` and `fd` the image's `PATH` finds, and the Dockerfile pins them and
 fails the build below ripgrep 15.2.0 or fd 10.5.0
 ([Agent Sandbox Service](operations.md#agent-sandbox-service)). There are no

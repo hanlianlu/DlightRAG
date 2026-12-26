@@ -257,3 +257,94 @@ it('says a conversation is needed when none is open', async () => {
 
   expect(panel.textContent).to.contain('Open a conversation');
 });
+
+it('renders HTML previews inside DlActiveArtifactFrame with strict CSP and refreshes to newer settled snapshots', async () => {
+  const RUN_THREE = 'run-three-000000000000000000000000';
+  let settled = false;
+  window.fetch = async (input) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (url.pathname.endsWith('/file')) {
+      const htmlDoc = '<h1>Report</h1><script>window.__ran = true;</script>';
+      return new Response(htmlDoc, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Agentspace-Media-Type': 'text/html',
+          'X-Agentspace-Total-Bytes': String(htmlDoc.length),
+          'X-Agentspace-Truncated': '0',
+          'X-Agentspace-Is-Text': '1',
+        },
+      });
+    }
+    if (url.pathname.includes('/workspace/snapshots/')) {
+      const isThree = url.pathname.includes(RUN_THREE);
+      return Response.json({
+        snapshot: {
+          run_id: isThree ? RUN_THREE : RUN_TWO,
+          parent_run_id: isThree ? RUN_TWO : null,
+          manifest_digest: (isThree ? 'f' : 'b').repeat(64),
+          file_count: isThree ? 2 : 1,
+          created_at: isThree ? '2026-08-03T10:00:00Z' : '2026-08-02T10:00:00Z',
+          changes: {added: 1, changed: 0, removed: 0},
+        },
+        files: isThree
+          ? [
+              {relative_path: 'report.html', content_digest: 'd'.repeat(64), size_bytes: 52, change: 'unchanged'},
+              {relative_path: 'fresh.txt', content_digest: 'e'.repeat(64), size_bytes: 12, change: 'added'},
+            ]
+          : [
+              {relative_path: 'report.html', content_digest: 'd'.repeat(64), size_bytes: 52, change: 'added'},
+            ],
+      });
+    }
+    return Response.json({
+      heads: [{
+        lane_id: 'main',
+        head_run_id: settled ? RUN_THREE : RUN_TWO,
+        manifest_digest: (settled ? 'f' : 'b').repeat(64),
+        revision: settled ? 3 : 2,
+        committed_at: settled ? '2026-08-03T10:00:00Z' : '2026-08-02T10:00:00Z',
+      }],
+      snapshots: settled
+        ? [
+            {
+              run_id: RUN_THREE, parent_run_id: RUN_TWO, manifest_digest: 'f'.repeat(64),
+              file_count: 2, created_at: '2026-08-03T10:00:00Z', changes: {added: 1, changed: 0, removed: 0},
+            },
+            {
+              run_id: RUN_TWO, parent_run_id: null, manifest_digest: 'b'.repeat(64),
+              file_count: 1, created_at: '2026-08-02T10:00:00Z', changes: {added: 1, changed: 0, removed: 0},
+            },
+          ]
+        : [
+            {
+              run_id: RUN_TWO, parent_run_id: null, manifest_digest: 'b'.repeat(64),
+              file_count: 1, created_at: '2026-08-02T10:00:00Z', changes: {added: 1, changed: 0, removed: 0},
+            },
+          ],
+    });
+  };
+
+  const panel = document.createElement('dl-inspector-agentspace') as DlInspectorAgentspace;
+  panel.handles = handles();
+  panel.active = true;
+  document.body.append(panel);
+  await waitFor(() => panel.textContent?.includes('report.html') === true);
+
+  buttonWith(panel, 'report.html').click();
+  await waitFor(() => panel.querySelector('dl-active-artifact-frame') !== null);
+  const frame = panel.querySelector('dl-active-artifact-frame')!;
+  await (frame as HTMLElement & {updateComplete: Promise<boolean>}).updateComplete;
+  const iframe = frame.shadowRoot?.querySelector('iframe');
+  expect(iframe?.getAttribute('sandbox')).to.equal('');
+  expect(iframe?.getAttribute('referrerpolicy')).to.equal('no-referrer');
+  expect(iframe?.srcdoc).to.contain("default-src 'none'");
+  expect(iframe?.srcdoc).to.contain("script-src 'none'");
+
+  // Back to tree, then a new Run settles and refresh() advances directly to the new snapshot.
+  buttonWith(panel, 'Back to files').click();
+  await waitFor(() => panel.textContent?.includes('report.html') === true);
+  settled = true;
+  panel.refresh();
+  await waitFor(() => panel.textContent?.includes('fresh.txt') === true);
+});

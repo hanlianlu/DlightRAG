@@ -103,6 +103,7 @@ from dlightrag.adapters.postgres.runtime.schedules import (
     SCHEDULE_INDEXES,
     SCHEDULES_DDL,
     SCHEDULES_SCHEMA_TABLES,
+    usage_tokens,
 )
 from dlightrag.application.answer.records.routing import RoutingAcceptance, RoutingRecord
 from dlightrag.application.answer.service.contracts import TranscriptScope
@@ -131,6 +132,7 @@ from dlightrag.engine.runtime.records import (
     DeletedSession,
     IdempotencyKeyConflict,
     LeaseRenewal,
+    OwnerDailyTokenLimitExceededError,
     PendingArtifact,
     PendingArtifactReference,
     PreparedRunEnvelope,
@@ -1976,6 +1978,37 @@ SELECT COUNT(*) FROM dlightrag_runs
 WHERE owner_id = $1 AND run_kind = 'answer' AND status IN ('queued', 'running')
 """
 
+# An owner's 24-hour Answer token spend mirrors schedule token accounting: settled Run totals
+# when present, and otherwise the usage of assistant_message entries recorded so far.
+_OWNER_DAILY_RUN_USAGE = """
+SELECT run_id, result_json -> 'usage' AS usage
+FROM dlightrag_runs
+WHERE owner_id = $1 AND run_kind = 'answer' AND created_at >= NOW() - INTERVAL '24 hours'
+"""
+
+_OWNER_DAILY_CALL_USAGE = """
+SELECT run_id, payload_json -> 'usage' AS usage
+FROM dlightrag_agent_session_entries
+WHERE owner_id = $1 AND run_id = ANY($2::uuid[]) AND entry_type = 'assistant_message'
+  AND payload_json ? 'usage'
+"""
+
+
+async def _owner_daily_tokens_spent(conn: Any, owner_id: str) -> int:
+    total = 0
+    unstated: list[Any] = []
+    for row in await conn.fetch(_OWNER_DAILY_RUN_USAGE, owner_id):
+        tokens = usage_tokens(row["usage"])
+        if tokens is None:
+            unstated.append(row["run_id"])
+        else:
+            total += tokens
+    if unstated:
+        for row in await conn.fetch(_OWNER_DAILY_CALL_USAGE, owner_id, unstated):
+            total += usage_tokens(row["usage"]) or 0
+    return total
+
+
 _SELECT_RUN = f"""
 SELECT {_RUN_COLUMNS}
 FROM dlightrag_runs
@@ -2872,6 +2905,10 @@ def _validate_acceptance(
         envelope.run_kind != "answer" or envelope.active_run_limit < 1
     ):
         raise ValueError("an active run limit is one or more Answer runs")
+    if envelope.owner_daily_token_limit is not None and (
+        envelope.run_kind != "answer" or envelope.owner_daily_token_limit < 1
+    ):
+        raise ValueError("an owner daily token limit is one or more tokens for Answer runs")
     superseded_uuid = (
         parse_run_id(envelope.supersedes_run_id) if envelope.supersedes_run_id is not None else None
     )
@@ -3385,6 +3422,12 @@ class PGRunStore(
             active = int(await conn.fetchval(_COUNT_OWNER_ACTIVE_ANSWERS, owner) or 0)
             if active >= envelope.active_run_limit:
                 raise ActiveRunLimitExceededError(envelope.active_run_limit)
+        if envelope.owner_daily_token_limit is not None:
+            spent = await _owner_daily_tokens_spent(conn, owner)
+            if spent >= envelope.owner_daily_token_limit:
+                raise OwnerDailyTokenLimitExceededError(
+                    envelope.owner_daily_token_limit, spent=spent
+                )
         if envelope.run_kind == "answer":
             await PGConnectionPinWriter.validate_in(
                 conn, owner_id=owner, payload=envelope.payload, bindings=connection_bindings

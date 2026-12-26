@@ -53,6 +53,10 @@ from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilde
 #: record existed.
 type AttestationResolver = Callable[[], Awaitable[ArtifactAttestation | None]]
 
+#: Resolves the Run's external-image URL rewrite map when the terminal ``done`` frame renders,
+#: so a live SSE subscription opened while the Run was still in progress sees images stored later.
+type ImageRewritesResolver = Callable[[], Awaitable[Mapping[str, str]]]
+
 #: Longest Tool Subject line this edge renders. The Engine owns the reported bound
 #: (``TOOL_SUBJECT_MAX_CHARS``); the edge deliberately names its own so the browser
 #: projection does not depend on an Engine internal, and a test pins the two equal
@@ -234,18 +238,27 @@ async def browser_frame(
     live_after: int | None = None,
     run_id: str | None = None,
     tool_labels: Mapping[str, str] | None = None,
-    image_rewrites: Mapping[str, str] | None = None,
+    image_rewrites: Mapping[str, str] | ImageRewritesResolver | None = None,
     attestation: AttestationResolver | None = None,
     reader: ReaderView,
 ) -> str:
     """Render one durable event as the frame this browser session reads.
 
-    Async because a finished frame carries the same Artifact attestation the stored conversation
-    does, and deriving it replays the Run's records. Nothing else here waits on anything.
+    Async because a finished frame carries the same Artifact attestation and external image
+    rewrites the stored conversation does, resolved dynamically when the terminal ``done`` event
+    arrives rather than latched when a live subscription opened. Nothing else here waits on I/O.
     """
-    resolved = (
-        await attestation() if attestation is not None and event.event_type == "done" else None
-    )
+    resolved_attestation: ArtifactAttestation | None = None
+    resolved_rewrites: Mapping[str, str] | None = None
+    if event.event_type == "done" and str(event.payload.get("status")) != "cancelled":
+        result = event.payload.get("result")
+        has_artifacts = isinstance(result, Mapping) and bool(result.get("artifacts"))
+        if attestation is not None and has_artifacts:
+            resolved_attestation = await attestation()
+        if callable(image_rewrites):
+            resolved_rewrites = await image_rewrites()
+        else:
+            resolved_rewrites = image_rewrites
     return sse_frame(
         sequence=event.sequence,
         event_type=event.event_type,
@@ -256,8 +269,8 @@ async def browser_frame(
             live_after=live_after,
             run_id=run_id,
             tool_labels=tool_labels,
-            image_rewrites=image_rewrites,
-            attestation=resolved,
+            image_rewrites=resolved_rewrites,
+            attestation=resolved_attestation,
             reader=reader,
         ),
     )
@@ -299,7 +312,7 @@ class ReaderFrameRenderer:
         live_after: int | None = None,
         run_id: str | None = None,
         tool_labels: Mapping[str, str] | None = None,
-        image_rewrites: Mapping[str, str] | None = None,
+        image_rewrites: Mapping[str, str] | ImageRewritesResolver | None = None,
         attestation: AttestationResolver | None = None,
     ) -> None:
         self._masker = TokenFrameMasker(reader.index)
@@ -342,6 +355,7 @@ class ReaderFrameRenderer:
 
 __all__ = [
     "AttestationResolver",
+    "ImageRewritesResolver",
     "ReaderFrameRenderer",
     "STREAM_HOLD_VISIBLE_CHARS",
     "browser_frame",

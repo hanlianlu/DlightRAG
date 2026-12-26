@@ -1580,10 +1580,13 @@ def _ended_badly(fire: Fire) -> bool:
     )
 
 
+usage_tokens = _usage_tokens
+
 __all__ = [
     "SCHEDULES_DDL",
     "SCHEDULES_SCHEMA_TABLES",
     "SCHEDULE_INDEXES",
     "PGScheduleStore",
     "PGSessionWork",
+    "usage_tokens",
 ]

@@ -155,10 +155,14 @@ def _default_page_end(text: str, start: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class LineMatches:
-    """The first lines of a text that hold a literal, cut around the match, and how many there are."""
+    """The first lines of a text that hold a literal, cut around the match, and how many there are.
+
+    ``total`` counts the matching lines of the range searched, ``elsewhere`` those outside it.
+    """
 
     shown: tuple[tuple[int, str], ...]
     total: int
+    elsewhere: int = 0
 
 
 def _fold(text: str) -> str:
@@ -210,6 +214,7 @@ def find_lines(
     text: str,
     needle: str,
     *,
+    within: tuple[int, int] | None = None,
     limit: int = FIND_MAX_LINES,
     context: int = FIND_CONTEXT_CHARS,
 ) -> LineMatches:
@@ -221,7 +226,8 @@ def find_lines(
     or in a line standing for one space, since extracted text holds spaces that print as plain
     ones. The line is shown as written. A line longer than the match and ``context`` characters
     either side of it is cut there, an ellipsis on each cut side, and a line holds the match once
-    however many times it occurs. ``total`` counts every matching line.
+    however many times it occurs. ``within`` is the first and last line number searched, both
+    included; matching lines outside it are only counted.
     """
     wanted = _folded_needle(needle)
     if not needle or not wanted:
@@ -230,6 +236,7 @@ def find_lines(
     folded = _fold(text)
     shown: list[tuple[int, str]] = []
     total = 0
+    elsewhere = 0
     line_start = 0
     line_number = 1
     original_start = 0
@@ -241,6 +248,10 @@ def find_lines(
         line_start = start
         end = folded.find("\n", hit)
         end = len(folded) if end < 0 else end
+        position = end + 1
+        if within and not within[0] <= line_number <= within[1]:
+            elsewhere += 1
+            continue
         total += 1
         if len(shown) < limit:
             while original_number < line_number:
@@ -257,8 +268,7 @@ def find_lines(
                     ("…" if low else "") + line[low:high] + ("…" if high < len(line) else ""),
                 )
             )
-        position = end + 1
-    return LineMatches(tuple(shown), total)
+    return LineMatches(tuple(shown), total, elsewhere)
 
 
 def build_text_windows(text: str, *, max_window_tokens: int) -> list[str]:

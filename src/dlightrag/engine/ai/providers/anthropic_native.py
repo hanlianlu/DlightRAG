@@ -29,9 +29,17 @@ from dlightrag.engine.ai.providers.base import (
 )
 from dlightrag.engine.ai.replay import requires_thinking_prefix_integrity
 from dlightrag.engine.ai.structured import json_schema_from_response_format
-from dlightrag.engine.dependencies import ProviderUnavailableError
+from dlightrag.engine.dependencies import ProviderUnavailableError, TransientDependencyError
 
 logger = logging.getLogger(__name__)
+
+
+class IncompleteStreamError(ProviderUnavailableError):
+    """An Anthropic SSE stream ended before a terminal event arrived."""
+
+    def __init__(self, message: str = "Anthropic stream ended without a terminal event") -> None:
+        TransientDependencyError.__init__(self, "providers", message)
+
 
 _ANTHROPIC_TOP_LEVEL_KEYS = frozenset({"thinking", "output_config", "metadata"})
 _DATA_URI_RE = re.compile(r"^data:(image/[^;]+);base64,(.+)$", re.DOTALL)
@@ -786,11 +794,15 @@ class AnthropicProvider(CompletionProvider):
         block_parts: dict[int, dict[str, Any]] = {}
         usage_parts: list[Any] = []
         stop_reason: Any = None
+        saw_message_stop = False
         served: Any = None
         input_transformations: Any = None
         async with closing_stream(response):
             async for event in response:
                 event_type = getattr(event, "type", None)
+                if event_type == "message_stop":
+                    saw_message_stop = True
+                    continue
                 if event_type == "message_start":
                     started = getattr(event, "message", None)
                     usage_parts.append(getattr(started, "usage", None))
@@ -897,6 +909,8 @@ class AnthropicProvider(CompletionProvider):
                 )
 
         _log_input_transformations(model, input_transformations)
+        if not saw_message_stop and stop_reason is None:
+            raise IncompleteStreamError("Anthropic stream ended without a terminal event")
         _discard_unenforced_reply(model, stop_reason)
         reasoning = "".join(reasoning_parts)
         self.last_reasoning = reasoning
@@ -979,12 +993,15 @@ class AnthropicProvider(CompletionProvider):
         usage_start: Any = None
         usage_delta: Any = None
         stop_reason: Any = None
+        saw_message_stop = False
         served: Any = None
         input_transformations: Any = None
         async with closing_stream(response):
             async for event in response:
                 etype = getattr(event, "type", None)
-                if etype == "message_start":
+                if etype == "message_stop":
+                    saw_message_stop = True
+                elif etype == "message_start":
                     started = getattr(event, "message", None)
                     usage_start = getattr(started, "usage", None)
                     served = getattr(started, "model", None)
@@ -1024,7 +1041,9 @@ class AnthropicProvider(CompletionProvider):
                     merged.update(part)
             if merged:
                 usage_holder["usage_details"] = merged
-        # Last, so that a discarded reply still reports the usage it was billed for.
+        # Last, so that a truncated or discarded reply still reports the usage it was billed for.
+        if not saw_message_stop and stop_reason is None:
+            raise IncompleteStreamError("Anthropic stream ended without a terminal event")
         _discard_unenforced_reply(model, stop_reason)
 
 
@@ -1033,6 +1052,10 @@ def _anthropic_stop_reason(reason: Any, *, has_tool_calls: bool) -> ToolStopReas
     # runtime runs none of its calls.
     if reason in {"max_tokens", "model_context_window_exceeded"}:
         return "length"
-    if has_tool_calls or reason == "tool_use":
+    if has_tool_calls:
         return "tool_use"
+    if reason == "tool_use":
+        logger.warning(
+            "Anthropic returned stop_reason='tool_use' with no tool calls; normalizing to 'stop'"
+        )
     return "stop"

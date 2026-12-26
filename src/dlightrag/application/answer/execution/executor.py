@@ -274,7 +274,9 @@ class AnswerExecutor:
                         # asked for, not a failure: name it instead of letting
                         # the generic exception mapping mark the trace ERROR.
                         if session.cancel_requested:
-                            await self._record_partial_usage(session, run_trace, attempt)
+                            await self._record_partial_usage(
+                                session, run_trace, attempt, include_answer=True
+                            )
                         run_trace.update(
                             level="DEFAULT",
                             output={
@@ -284,6 +286,15 @@ class AnswerExecutor:
                         await self._record_fork_point(session, run_trace, attempt)
                         raise
                     except asyncio.CancelledError:
+                        if session.cancel_requested:
+                            # ``cancel_local`` marks the session before interrupting the task;
+                            # settle as user cancellation rather than process shutdown requeue.
+                            await self._record_partial_usage(
+                                session, run_trace, attempt, include_answer=True
+                            )
+                            run_trace.update(level="DEFAULT", output={"outcome": "cancelled"})
+                            await self._record_fork_point(session, run_trace, attempt)
+                            raise RunCancellationObserved from None
                         # Shutdown cancels the task and *requeues* the Run, so this exit
                         # is not a settlement: a point recorded here would outlive the
                         # attempt that never ended, and the requeue clears it anyway.
@@ -312,22 +323,34 @@ class AnswerExecutor:
                     return outcome
 
     async def _record_partial_usage(
-        self, session: RunSession, run_trace: Observation, attempt: _Attempt
+        self,
+        session: RunSession,
+        run_trace: Observation,
+        attempt: _Attempt,
+        *,
+        include_answer: bool = False,
     ) -> None:
-        """Persist cumulative usage onto ``session`` before failure/cancellation settlement."""
-        if attempt.driver is None or session.lease_lost:
+        """Persist cumulative usage (and streamed partial answer text on cancel) onto ``session``."""
+        if session.lease_lost:
             return
-        try:
-            usage = await attempt.driver.partial_usage()
-        except Exception:  # noqa: BLE001 - best-effort accounting never masks the Run's outcome
-            logger.debug(
-                "Could not collect partial usage for run %s", session.run_id, exc_info=True
-            )
-            return
-        if usage is None:
-            return
-        session.record_partial_result({"usage": usage})
-        run_trace.update(usage_details=usage["inclusive_usage_details"])
+        partial: dict[str, Any] = {}
+        if attempt.driver is not None:
+            try:
+                usage = await attempt.driver.partial_usage()
+            except Exception:  # noqa: BLE001 - best-effort accounting never masks the Run's outcome
+                logger.debug(
+                    "Could not collect partial usage for run %s", session.run_id, exc_info=True
+                )
+                usage = None
+            if usage is not None:
+                partial["usage"] = usage
+                run_trace.update(usage_details=usage["inclusive_usage_details"])
+        if include_answer:
+            raw_text = getattr(session, "streamed_text", "")
+            if isinstance(raw_text, str) and raw_text:
+                partial["answer"] = raw_text
+        if partial:
+            session.record_partial_result(partial)
 
     async def _record_fork_point(
         self, session: RunSession, run_trace: Observation, attempt: _Attempt

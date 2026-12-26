@@ -52,11 +52,14 @@ class AcceptedPolicies:
     #: What the access rules looked at of whoever the Run was accepted for (``RunAccess.standing``): plain
     #: data, empty where no rule looks at anyone.
     standing: Mapping[str, Any] = field(default_factory=dict)
+    #: How many tokens the owner may spend over the last 24 hours; ``None`` is no limit.
+    owner_daily_token_limit: int | None = None
 
     def as_json(self) -> dict[str, Any]:
         return {
             "effort_ceiling": self.effort_ceiling,
             "active_run_limit": self.active_run_limit,
+            "owner_daily_token_limit": self.owner_daily_token_limit,
             "sandbox_egress": self.sandbox_egress,
             "standing": dict(self.standing),
         }
@@ -84,11 +87,19 @@ class AcceptedPolicies:
             isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
         ):
             return None
+        daily_token_limit = raw.get("owner_daily_token_limit")
+        if daily_token_limit is not None and (
+            isinstance(daily_token_limit, bool)
+            or not isinstance(daily_token_limit, int)
+            or daily_token_limit < 1
+        ):
+            return None
         return cls(
             effort_ceiling=effort,
             active_run_limit=limit,
             sandbox_egress=egress,
             standing=dict(standing),
+            owner_daily_token_limit=daily_token_limit,
         )
 
 
@@ -108,6 +119,11 @@ def narrowest(first: AcceptedPolicies, *others: AcceptedPolicies) -> AcceptedPol
             for limit in (result.active_run_limit, other.active_run_limit)
             if limit is not None
         ]
+        token_limits = [
+            limit
+            for limit in (result.owner_daily_token_limit, other.owner_daily_token_limit)
+            if limit is not None
+        ]
         result = AcceptedPolicies(
             effort_ceiling=ANSWER_EFFORT_LEVELS[
                 min(
@@ -120,6 +136,7 @@ def narrowest(first: AcceptedPolicies, *others: AcceptedPolicies) -> AcceptedPol
             if "allowlist" in (result.sandbox_egress, other.sandbox_egress)
             else "open",
             standing=other.standing if _confirmed_not_before(other, result) else result.standing,
+            owner_daily_token_limit=min(token_limits) if token_limits else None,
         )
     return result
 

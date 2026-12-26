@@ -427,6 +427,23 @@ def test_on_a_wider_screen_the_same_table_is_a_table_and_when_printed_too(
     assert facts["rowDisplay"] == "table-row"
 
 
+def test_the_head_of_a_column_of_figures_stands_over_them(report: Path, open_report) -> None:
+    ends = open_report(report, 1280).eval(
+        """() => {
+          const table = document.querySelector('[data-page=memo] table');
+          const right = (el) => {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            return Math.round(range.getBoundingClientRect().right);
+          };
+          return [...table.tHead.rows[0].cells].map((head, at) => [right(head), right(table.tBodies[0].rows[0].cells[at])]);
+        }"""
+    )
+
+    # the first column holds names and starts at the left; the other three hold figures and end where their heads do
+    assert all(abs(head - figure) <= 1 for head, figure in ends[1:])
+
+
 def test_a_table_of_two_columns_stays_a_table_and_a_merged_cell_keeps_its_table(
     report: Path, open_report
 ) -> None:
@@ -912,39 +929,21 @@ def test_the_slider_moves_a_stop_at_a_time_by_the_arrow_keys_and_to_its_ends_by_
     ) == (page.eval("() => document.querySelector('.whatif .slicer-label').id"))
 
 
-def test_the_readings_under_the_slider_are_the_report_readings_in_the_same_type(
+def test_the_readings_under_the_slider_stand_on_one_line_each_name_beside_its_figure(
     whatif: Path, open_report
 ) -> None:
-    page = open_report(whatif, 1280)
+    lines = """() => {
+      const box = (el) => el.getBoundingClientRect();
+      const cards = [...document.querySelectorAll('.whatif-readout .kpi')];
+      return {
+        rows: new Set(cards.map((c) => Math.round(box(c).top))).size,
+        beside: cards.every((c) => box(c.querySelector('span')).right <= box(c.querySelector('b')).left),
+        count: cards.length,
+        height: Math.round(box(document.querySelector('.whatif-readout')).height),
+      };
+    }"""
+    desktop = open_report(whatif, 1280).eval(lines)
 
-    facts = page.eval(
-        """() => {
-          const read = (el, name) => getComputedStyle(el)[name];
-          const card = document.querySelector('.whatif-readout .kpi');
-          return {
-            strip: document.querySelector('.whatif-readout').classList.contains('kpis'),
-            size: [read(card.querySelector('b'), 'fontSize'), read(card.querySelector('b'), 'fontWeight')],
-            label: [read(card.querySelector('span'), 'fontSize'), read(card.querySelector('span'), 'fontWeight')],
-            cards: document.querySelectorAll('.whatif-readout .kpi').length,
-            across: new Set([...document.querySelectorAll('.whatif-readout .kpi')].map((c) => Math.round(c.getBoundingClientRect().top))).size,
-          };
-        }"""
-    )
-    reference = open_report(whatif, 1280).eval(
-        """() => {
-          const probe = document.createElement('div');
-          probe.className = 'kpi';
-          probe.innerHTML = '<b>1</b><span>x</span>';
-          document.querySelector('main').append(probe);
-          const b = getComputedStyle(probe.querySelector('b')), s = getComputedStyle(probe.querySelector('span'));
-          return {size: [b.fontSize, b.fontWeight], label: [s.fontSize, s.fontWeight]};
-        }"""
-    )
-
-    assert facts["strip"] and facts["cards"] == 2
-    assert facts["size"] == reference["size"] and facts["label"] == reference["label"]
-    assert facts["across"] == 1  # side by side on a desktop
-    phone = open_report(whatif, 390).eval(
-        "() => new Set([...document.querySelectorAll('.whatif-readout .kpi')].map((c) => Math.round(c.getBoundingClientRect().top))).size"
-    )
-    assert phone == 2  # stacked on a phone
+    assert desktop["count"] == 2 and desktop["rows"] == 1 and desktop["beside"]
+    assert desktop["height"] <= 32  # a line of text, not a strip of cards
+    assert open_report(whatif, 390).eval(lines)["beside"]

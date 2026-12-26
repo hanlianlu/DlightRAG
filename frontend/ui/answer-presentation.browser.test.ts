@@ -1081,3 +1081,40 @@ it('names the declaring Skill when a skipped read belongs to another loaded Skil
       + 'declared by interactive-html)',
   ]);
 });
+
+it('adds a Copy button to fenced code blocks and copies their text without adding one to Mermaid diagrams', async () => {
+  const copied: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {writeText: async (text: string) => { copied.push(text); }},
+  });
+  try {
+    const element = document.createElement('dl-answer-presentation') as AnswerPresentationElement;
+    element.presentation = {
+      ...presentation,
+      parts: [{
+        type: 'markdown',
+        text: '```js\nconsole.log(1);\n```',
+        html: '<pre><code>console.log(1);\n</code></pre><pre class="mermaid-source"><code>graph TD; A-->B;</code></pre>',
+        artifact: null,
+        evidenceImage: null,
+        inline: false,
+      }],
+    };
+    document.body.appendChild(element);
+    await element.updateComplete;
+
+    const buttons = [...element.querySelectorAll<HTMLButtonElement>('[data-code-copy]')];
+    expect(buttons.length, 'one copy button for the code block and none for Mermaid').to.equal(1);
+    expect(buttons[0]!.textContent?.trim()).to.equal('Copy');
+
+    buttons[0]!.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await element.updateComplete;
+    expect(copied).to.deep.equal(['console.log(1);\n']);
+    expect(buttons[0]!.textContent?.trim()).to.equal('Copied');
+  } finally {
+    Object.defineProperty(navigator, 'clipboard', {configurable: true, value: originalClipboard});
+  }
+});

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -25,6 +26,12 @@ from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
     AgentspaceAccess,
     PathAccess,
+)
+from dlightrag.engine.agent.environment.confined_fs import (
+    parts_under_root,
+    read_confined_file,
+    stat_confined,
+    walk_confined_files,
 )
 from dlightrag.engine.agent.environment.errors import (
     TOOL_RESULT_MAX_BYTES,
@@ -166,21 +173,23 @@ class ReadResourceArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    resource_id: str | None = Field(default=None, description="Opaque durable resource id.")
+    resource_id: str | None = Field(
+        default=None, description="Opaque durable resource id; it wins over a url given with it."
+    )
     url: str | None = Field(default=None, description="Anonymous public HTTP(S) URL to read.")
     http: HttpReadOptions | None = None
-    offset: int | None = _line_offset("1-based line offset in the Resource's extracted text.")
+    offset: int | None = _line_offset("First line of the extracted text to look at, 1-based.")
     limit: int | None = _line_limit(
-        "Maximum lines of the extracted text to return. From an offset without a limit, one page "
-        "of up to "
-        f"{TOOL_RESULT_MAX_LINES} lines or {TOOL_RESULT_MAX_BYTES // 1024} KiB, as read returns."
+        "Lines to look at from offset. A read without it returns one page of up to "
+        f"{TOOL_RESULT_MAX_LINES} lines or {TOOL_RESULT_MAX_BYTES // 1024} KiB, as read returns; "
+        "find without it looks to the end."
     )
     find: str | None = Field(
         default=None,
         min_length=1,
         max_length=_FIND_MAX_CHARS,
         description=(
-            "Literal text, in any case, to locate: returns the lines that hold it. A full-width "
+            "Literal text, in any case: returns the looked-at lines that hold it. A full-width "
             "form matches its plain one (２０２４ is 2024), and any run of white space matches any "
             "run, so a no-break space matches a space."
         ),
@@ -188,34 +197,31 @@ class ReadResourceArgs(BaseModel):
     cursor: str | None = Field(
         default=None,
         max_length=_CURSOR_MAX_CHARS,
-        description="Continuation cursor a page of this resource_id printed.",
+        description=(
+            "Continuation cursor a page of this resource_id printed; without offset, limit or find."
+        ),
     )
 
     @model_validator(mode="after")
-    def _exactly_one_target(self) -> ReadResourceArgs:
-        if (self.resource_id is None) == (self.url is None):
-            raise ValueError("read_resource requires exactly one of resource_id or url")
+    def _one_target(self) -> ReadResourceArgs:
+        if self.resource_id:
+            # The id is exact; a url beside it is the address it was printed with.
+            self.url = None
+        else:
+            self.resource_id = None
+            if self.url is None:
+                raise ValueError("read_resource requires a resource_id or a url")
         if self.url is not None and self.cursor is not None:
             raise ValueError("continue a URL read with its returned resource_id")
         if self.url is None and self.http is not None:
-            raise ValueError("read_resource http options are available only for url")
+            raise ValueError("read_resource http options apply only to a url without a resource_id")
         return self
 
     @model_validator(mode="after")
     def _one_place_to_read(self) -> ReadResourceArgs:
-        modes = [
-            name
-            for name, given in (
-                ("offset/limit", self.offset is not None or self.limit is not None),
-                ("find", self.find is not None),
-                ("cursor", self.cursor is not None),
-            )
-            if given
-        ]
-        if len(modes) > 1:
+        if self.cursor is not None and (self.offset, self.limit, self.find) != (None, None, None):
             raise ValueError(
-                f"{' and '.join(modes)} are mutually exclusive: offset/limit reads from a line, "
-                "find lists the lines that hold a text, cursor continues a read"
+                "cursor continues a read where it stopped: give it without offset, limit or find"
             )
         if self.find is not None and ("\n" in self.find or "\r" in self.find):
             raise ValueError("find matches within one line: give text without a line break")
@@ -434,11 +440,11 @@ def read_resource_declaration(*, rendered: bool = False) -> ToolDeclaration:
     description = (
         "Open a resource_id (search hit, upload, tool output or product) or a public HTTP(S) "
         "url, which registers the page as a Resource, and read its text in order, one bounded "
-        "window at a time; continue with its resource_id and cursor alone. find='text' lists the "
-        "lines that hold that text (literal, any case, full-width and plain forms alike, any white "
-        "space as one space) with their "
-        "line numbers and cites nothing: read what it found with offset (a line number) and "
-        "limit. For a regex, many "
+        "window at a time; continue with its resource_id and cursor alone. offset and limit say "
+        "which lines to look at; find='text' lists those that hold that text (literal, any case, "
+        "full-width and plain forms alike, any white space as one space) with their line numbers "
+        "and cites nothing: read what it found with offset (a line number) and limit. For a regex, "
+        "many "
         "lookups or a very large text, copy it with materialize(format='markdown') and grep the "
         "copy; the copy's line numbers are the same. Use read for workspace files."
     )
@@ -450,7 +456,7 @@ def read_resource_declaration(*, rendered: bool = False) -> ToolDeclaration:
         input_model=RenderedReadResourceArgs if rendered else ReadResourceArgs,
         replay_policy="replayable",
         read_only=True,
-        contract_version=4,
+        contract_version=5,
     )
 
 
@@ -478,24 +484,29 @@ def read_tool(
         async with scheduler.hold(PathAccess(path=str(path), kind="read")):
             if blocked := agentspace_integrity_refusal(environment):
                 return blocked
-            kind = environment.stat_kind(path)
-            if kind == "directory":
-                if args.offset is not None:
-                    return ToolResult.text(
-                        "read directory pages use cursor, not offset",
-                        is_error=True,
+            try:
+                kind = environment.stat_kind(path)
+                if kind == "directory":
+                    if args.offset is not None:
+                        return ToolResult.text(
+                            "read directory pages use cursor, not offset",
+                            is_error=True,
+                        )
+                    return _directory_page(
+                        environment.list_directory(path),
+                        path=canonical_path,
+                        cursor=args.cursor,
+                        limit=args.limit or 500,
                     )
-                return _directory_page(
-                    environment.list_directory(path),
-                    path=canonical_path,
-                    cursor=args.cursor,
-                    limit=args.limit or 500,
-                )
-            if kind == "missing":
-                return ToolResult.text(f"file not found: {_escape_path(args.path)}", is_error=True)
-            if args.cursor is not None:
-                return ToolResult.text("read path cursor requires a directory", is_error=True)
-            raw = environment.read_bytes(path)
+                if kind == "missing":
+                    return ToolResult.text(
+                        f"file not found: {_escape_path(args.path)}", is_error=True
+                    )
+                if args.cursor is not None:
+                    return ToolResult.text("read path cursor requires a directory", is_error=True)
+                raw = environment.read_bytes(path)
+            except (PathRejected, OSError) as exc:
+                return ToolResult.text(str(exc), is_error=True)
             media_type = _sniff_image_media_type(raw)
             if media_type is not None:
                 return ToolResult.text(
@@ -684,7 +695,7 @@ def view_tool(
                 return _image_attachment_result(
                     content, source_media_type=media, prepared=prepared, path=canonical
                 )
-        except PathRejected as exc:
+        except (PathRejected, OSError) as exc:
             return ToolResult.text(str(exc), is_error=True)
 
     return view_declaration().bind(execute)
@@ -704,9 +715,9 @@ async def replace_agentspace_file(
             return blocked
         try:
             environment.write_bytes(path, data)
-        except (AgentspaceQuotaExceeded, PathRejected) as exc:
+        except (AgentspaceQuotaExceeded, PathRejected, OSError) as exc:
             return ToolResult.text(str(exc), is_error=True)
-        return _inventory_facts(environment.root, path)
+        return _inventory_facts(environment.root, path, data=data)
 
 
 _SKILLS_DIRECTORY_REFUSAL = ToolResult.text(
@@ -835,7 +846,8 @@ def materialize_tool(
             )
         return ToolResult.text(
             f"materialized {admitted.resource_id} to {destination} "
-            f"({admitted.media_type}, {len(admitted.content)} bytes)",
+            f"({admitted.media_type}, {len(admitted.content)} bytes)"
+            + (f". {admitted.note}" if admitted.note else ""),
             effects=ToolEffects(
                 workspace_inventory=inventory,
                 attached_resources=admitted.attachments,
@@ -884,25 +896,26 @@ def edit_tool(
         async with scheduler.hold(PathAccess(path=str(path), kind="readwrite")):
             if blocked := agentspace_integrity_refusal(environment):
                 return blocked
-            if environment.stat_kind(path) != "file":
-                return ToolResult.text(
-                    f"file not found: {_escape_path(edit_args.path)}",
-                    is_error=True,
-                )
             try:
+                if environment.stat_kind(path) != "file":
+                    return ToolResult.text(
+                        f"file not found: {_escape_path(edit_args.path)}",
+                        is_error=True,
+                    )
                 decoded = decode_agentspace_text(environment.read_bytes(path))
-            except ValueError as exc:
+            except (ValueError, PathRejected, OSError) as exc:
                 return ToolResult.text(str(exc), is_error=True)
             try:
                 resolved = resolve_edits(decoded.text, edit_args.edits, path=edit_args.path)
             except EditResolutionError as exc:
                 return ToolResult.text(str(exc), is_error=True)
             updated = apply_edits(decoded.text, resolved)
+            encoded = encode_agentspace_text(decoded, updated)
             try:
-                environment.write_bytes(path, encode_agentspace_text(decoded, updated))
-            except (AgentspaceQuotaExceeded, PathRejected) as exc:
+                environment.write_bytes(path, encoded)
+            except (AgentspaceQuotaExceeded, PathRejected, OSError) as exc:
                 return ToolResult.text(str(exc), is_error=True)
-            inventory = _inventory_facts(environment.root, path)
+            inventory = _inventory_facts(environment.root, path, data=encoded)
         first_change = min(resolved, key=lambda edit: edit.start)
         summary = "\n".join(edit_summary_lines(resolved))
         patch = render_hunks(decoded.text, updated, resolved, path=edit_args.path)
@@ -1078,9 +1091,48 @@ def bash_declaration() -> ToolDeclaration:
         "behind: the workspace latches until external cleanup.",
         input_model=BashArgs,
         replay_policy="never",
-        contract_version=4,
+        contract_version=5,
         repeat_guard="until_mutation",
     )
+
+
+#: Programs whose exit status 1 is their answer (nothing matched, the files differ, the condition
+#: is false) and not a failure.
+_ONE_IS_AN_ANSWER = frozenset({"grep", "egrep", "fgrep", "rg", "diff", "cmp", "test", "["})
+#: The operators after which another command than the last may have ended a line: a list, a subshell, a job.
+_ANOTHER_MAY_END = re.compile(r"&&|\|\||[()]|<<|(?<![<>])&(?!>)")
+
+
+def _exit_one_is_an_answer(script: str) -> bool:
+    """Whether status 1 is what the last program of *script* found, and not a failure.
+
+    It is where the script's last line ends in a command, or a pipeline, of ``_ONE_IS_AN_ANSWER`` with
+    nothing but the line's start or a ``;`` before it. Wherever another command may have ended the
+    script (one side of ``&&`` or ``||``, a ``set`` or ``exit``, a substitution), and where the line
+    cannot be read, status 1 stays a failure.
+    """
+    *earlier, last = script.replace("\\\n", " ").rstrip("; \t\r\n").split("\n")
+    if re.search(r"\b(?:set|exit)\b|`", script) or (
+        earlier and earlier[-1].rstrip().endswith(("&&", "||"))
+    ):
+        return False
+    lexer = shlex.shlex(last, posix=False, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    sure, command = True, list[str]()
+    try:
+        for part in lexer:
+            if part == ";":
+                sure, command = True, []
+            elif part == "|":
+                command = []
+            elif set(part) <= set("();<>|&"):
+                sure = sure and not _ANOTHER_MAY_END.search(part)
+            else:
+                command.append(part)
+    except ValueError:  # a quotation that began on an earlier line
+        return False
+    program = next((word for word in command if not re.match(r"\w+=", word)), "")
+    return sure and program in _ONE_IS_AN_ANSWER
 
 
 def bash_tool(
@@ -1164,11 +1216,11 @@ def bash_tool(
             output.abort()
             raise
         streamed = _stream_result("bash", final, notices=notices)
+        answered = completed.returncode == 0 or (
+            completed.returncode == 1 and _exit_one_is_an_answer(args.command)
+        )
         failed = (
-            completed.timed_out
-            or completed.returncode != 0
-            or bool(violations)
-            or quota_violation is not None
+            completed.timed_out or not answered or bool(violations) or quota_violation is not None
         )
         return ToolResult.text(
             streamed.text_content,
@@ -1762,18 +1814,27 @@ def _agentspace_relative_path(root: Path, path: Path) -> str:
     return relative or "."
 
 
-def _inventory_facts(root: object, path: object) -> AgentspaceInventoryFacts:
+def _inventory_facts(
+    root: object, path: object, *, data: bytes | None = None
+) -> AgentspaceInventoryFacts:
     from pathlib import Path
 
     file_path = Path(path)  # type: ignore[arg-type]
     root_path = Path(root)  # type: ignore[arg-type]
-    data = file_path.read_bytes()
+    parts = parts_under_root(root_path, file_path)
+    if data is None:
+        raw, st = read_confined_file(root_path, parts)
+        mode = st.st_mode
+    else:
+        raw = data
+        st = stat_confined(root_path, parts)
+        mode = st.st_mode if st is not None and stat.S_ISREG(st.st_mode) else 0o100644
     record = AgentspacePathFact(
         relative_path=str(file_path.relative_to(root_path)),
         entry_type="file",
-        size_bytes=len(data),
-        mode=file_path.stat().st_mode,
-        content_digest=hashlib.sha256(data).hexdigest(),
+        size_bytes=len(raw),
+        mode=mode,
+        content_digest=hashlib.sha256(raw).hexdigest(),
     )
     return AgentspaceInventoryFacts(upserts=(record,))
 
@@ -1782,27 +1843,15 @@ def _scan_inventory(root: object) -> AgentspaceInventoryFacts:
     from pathlib import Path
 
     root_path = Path(root)  # type: ignore[arg-type]
-    upserts: list[AgentspacePathFact] = []
-    for current, dirnames, filenames in os.walk(root_path):
-        dirnames[:] = [name for name in dirnames if not (Path(current) / name).is_symlink()]
-        for name in filenames:
-            file_path = Path(current) / name
-            if file_path.is_symlink():
-                continue
-            try:
-                metadata = file_path.stat()
-            except OSError:
-                continue
-            if not stat.S_ISREG(metadata.st_mode):
-                continue
-            upserts.append(
-                AgentspacePathFact(
-                    relative_path=str(file_path.relative_to(root_path)),
-                    entry_type="file",
-                    size_bytes=metadata.st_size,
-                    mode=metadata.st_mode,
-                )
-            )
+    upserts = [
+        AgentspacePathFact(
+            relative_path=entry.relative_path,
+            entry_type="file",
+            size_bytes=entry.size,
+            mode=entry.mode,
+        )
+        for entry in walk_confined_files(root_path, strict=False, read_data=False)
+    ]
     return AgentspaceInventoryFacts(upserts=tuple(upserts), replace_all=True)
 
 

@@ -39,7 +39,7 @@ from dlightrag.agent_modules.resources.module import ResourcesModule
 from dlightrag.agent_modules.schedules.flag import SCHEDULE_FLAG_PIN
 from dlightrag.agent_modules.schedules.module import SchedulePin, SchedulesModule
 from dlightrag.agent_modules.schedules.tools import SCHEDULE_TOOLS_PIN
-from dlightrag.agent_modules.skills.module import SkillsModule, SkillsPin
+from dlightrag.agent_modules.skills.module import SKILL_PUBLISH_PIN, SkillsModule, SkillsPin
 from dlightrag.agent_modules.web_search.module import WebSearchModule
 from dlightrag.application.answer.prompts.agent import agent_control_prompt
 from dlightrag.engine.agent.environment.access import AccessScheduler
@@ -202,7 +202,9 @@ def pins_of(shape: ToolShape) -> dict[str, object]:
     if shape.fire:
         pins["schedules"] = SchedulePin(flag=True)
     if shape.skills != "none":
-        pins["skills"] = SkillsPin(load=True, publish=shape.skills == "publish")
+        pins["skills"] = SkillsPin(
+            load=True, publish=(shape.skills == "publish" and shape.schedules)
+        )
     return pins
 
 
@@ -223,6 +225,8 @@ def accepted_of(shape: ToolShape, root: Path) -> Accepted:
     prepared[MESSAGE_LIMITS_PIN] = (
         {"chain": 20, "per_hour": 60, "per_conversation": 12} if shape.environment else None
     )
+    if shape.skills != "none":
+        prepared[SKILL_PUBLISH_PIN] = shape.skills == "publish" and shape.schedules
     return Accepted(
         prepared=prepared,
         plan=AgentRunPlan.from_tools(

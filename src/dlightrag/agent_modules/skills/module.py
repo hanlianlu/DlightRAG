@@ -27,6 +27,18 @@ from dlightrag.engine.agent.skills import (
     skill_declarations,
 )
 
+#: Prepared-input pin recording whether skill publishing tools were admitted at the door.
+SKILL_PUBLISH_PIN = "skill_publish_offered"
+
+_PUBLISH_TOOL_NAMES = frozenset(
+    declaration().name
+    for declaration in (
+        publish_skill_declaration,
+        delete_skill_declaration,
+        set_skill_enabled_declaration,
+    )
+)
+
 
 @dataclass(frozen=True, slots=True)
 class SkillsPin:
@@ -65,13 +77,27 @@ class SkillsModule:
         if self._factory is None:
             return Admission()
         load, publish = self._factory.offers()
-        return Admission(SkillsPin(load=load, publish=publish))
+        # Skill publishing mutates the owner's standing procedure library; gate it to
+        # person-started Runs so unattended Schedule/Goal Runs can load but never publish.
+        admitted_publish = publish and door.person_started
+        return Admission(
+            SkillsPin(load=load, publish=admitted_publish),
+            {SKILL_PUBLISH_PIN: admitted_publish},
+        )
 
     def restore(self, accepted: Accepted, run: RunServices) -> SkillsPin | None:
-        """What the Run's own bundle offers, which is what the process was configured with."""
+        """What the Run was accepted with: load from process config, publish from the accepted pin."""
         if run.skills is None:
             return None
-        load, publish = run.skills.offers()
+        load, configured_publish = run.skills.offers()
+        pinned = accepted.prepared.get(SKILL_PUBLISH_PIN)
+        if isinstance(pinned, bool):
+            publish = configured_publish and pinned
+        else:
+            # Legacy or fixture Accepted records without the explicit pin follow the accepted plan.
+            publish = configured_publish and any(
+                tool.name in _PUBLISH_TOOL_NAMES for tool in accepted.plan.tools
+            )
         return SkillsPin(load=load, publish=publish)
 
     def declare(self, pin: SkillsPin, shape: Shape) -> Declared:
@@ -106,4 +132,6 @@ class SkillsModule:
             subject_preparers=None if shape.child else dict(run.subject_preparers),
             recall_skill=run.recall_skill,
         )
+        if not pin.publish:
+            tools = tuple(tool for tool in tools if tool.name not in _PUBLISH_TOOL_NAMES)
         return Bound({tool.name: lambda tool=tool: tool for tool in tools})

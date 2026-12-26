@@ -49,6 +49,7 @@ import {
 } from '../lib/text-diff.ts';
 import {productionHandles, type AppHandles} from '../stores/app-handles.ts';
 import styles from '../styles/inspector-agentspace.module.css';
+import './active-artifact-frame.ts';
 import {requestToast} from './toast-request.ts';
 
 const _NO_CONVERSATION = 'Open a conversation to see its Agentspace.';
@@ -284,6 +285,15 @@ export class DlInspectorAgentspace extends LightElement {
     }
   }
 
+  /** Re-read the Agentspace when a Run settles so newly saved files appear automatically. */
+  refresh(): void {
+    if (!this.active) {
+      this.#loadedConversationId = null;
+      return;
+    }
+    void this.#load();
+  }
+
   /** Jump straight to a specific file (and optional Run snapshot), e.g. from Agent Traces. */
   async openFileInRun(runId: string | null, relativePath: string): Promise<void> {
     const cleanPath = relativePath.replace(/^\.?\//, '');
@@ -351,6 +361,10 @@ export class DlInspectorAgentspace extends LightElement {
     try {
       const space = await readConversationAgentspace(conversationId, this.lifetime);
       if (!this.isConnected || this.#loadedConversationId !== conversationId) return;
+      const wasLatest =
+        this.#space === null
+        || this.#selectedRunId === null
+        || this.#space.snapshots[0]?.runId === this.#selectedRunId;
       this.#space = space;
       this.#failure = null;
       const firstSnapshot = space.snapshots[0];
@@ -358,11 +372,13 @@ export class DlInspectorAgentspace extends LightElement {
         this.#clearSnapshotState();
       } else {
         const keepCurrent =
-          this.#selectedRunId !== null
+          !wasLatest && this.#selectedRunId !== null
             ? space.snapshots.find((item) => item.runId === this.#selectedRunId)
             : undefined;
         const targetSnapshot = keepCurrent ?? firstSnapshot;
-        await this.#selectSnapshot(targetSnapshot, {preserveFile: keepCurrent !== undefined});
+        await this.#selectSnapshot(targetSnapshot, {
+          preserveFile: this.#selectedFile !== null,
+        });
         if (this.#pendingTarget !== null) {
           await this.#applyPendingTarget();
         }
@@ -1011,7 +1027,12 @@ export class DlInspectorAgentspace extends LightElement {
         </div>
         ${this.#rawSource
           ? this.#codeWithLineNumbers(text)
-          : html`<iframe class=${styles.htmlFrame} sandbox="" srcdoc=${text} title=${file.relativePath}></iframe>`}
+          : html`<dl-active-artifact-frame
+              class=${styles.htmlFrame}
+              .source=${text}
+              .active=${false}
+              .label=${file.relativePath}
+            ></dl-active-artifact-frame>`}
       `;
     }
     if (kind === 'csv' || kind === 'tsv') {

@@ -307,6 +307,7 @@ class RunAdmission:
         supersedes_run_id: str | None = None,
         run_id: str | None = None,
         active_run_limit: int | None = None,
+        owner_daily_token_limit: int | None = None,
     ) -> T:
         """Bound, admit, and accept one prepared submission, then wake the scheduler.
 
@@ -340,6 +341,7 @@ class RunAdmission:
                         retention_seconds=self.retention_seconds,
                         supersedes_run_id=supersedes_run_id,
                         active_run_limit=active_run_limit,
+                        owner_daily_token_limit=owner_daily_token_limit,
                     ),
                     run_id=run_id,
                 )

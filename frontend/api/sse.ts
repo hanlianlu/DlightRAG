@@ -52,11 +52,12 @@ export function createSSEParser(onEvent: SSEEventHandler): SSEParser {
       lines.forEach(processLine);
     },
     flush(): void {
-      if (buffer) {
-        processLine(buffer);
-        buffer = '';
-      }
-      dispatch();
+      // Per WHATWG EventSource, an event without a trailing blank line is incomplete on EOF
+      // and must be discarded rather than dispatched with truncated JSON or a partial event ID.
+      buffer = '';
+      eventType = '';
+      eventId = '';
+      dataParts.length = 0;
     },
   };
 }

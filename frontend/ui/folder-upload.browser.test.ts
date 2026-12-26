@@ -62,3 +62,30 @@ it('keeps what it read of a folder that has an unreadable file or stops answerin
 
   expect(result.files.map((file) => (file as {_relativePath?: string})._relativePath)).to.deep.equal(['docs/a.md']);
 });
+
+it('snapshots every dropped item synchronously before the first await so multi-file drops survive DataTransfer clearing', async () => {
+  const names = ['one.md', 'two.md', 'three.md'];
+  let cleared = false;
+  const rawItems = names.map((name) => ({
+    kind: 'file',
+    getAsFileSystemHandle: () => {
+      // Real browsers wipe DataTransferItemList once the drop turn yields to a microtask.
+      queueMicrotask(() => {
+        cleared = true;
+        rawItems.length = 0;
+      });
+      return Promise.resolve({
+        kind: 'file' as const,
+        name,
+        getFile: () => Promise.resolve(new File(['body'], name, {type: 'text/markdown'})),
+      });
+    },
+    webkitGetAsEntry: () => null,
+    getAsFile: () => null,
+  }));
+
+  const result = await detectDropItems(rawItems as unknown as DataTransferItemList);
+
+  expect(cleared).to.equal(true);
+  expect(result.files.map((file) => file.name)).to.deep.equal(['one.md', 'two.md', 'three.md']);
+});

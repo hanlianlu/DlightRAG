@@ -1151,9 +1151,13 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         scheduler=scheduler,
         telemetry=telemetry,
     )
+    claim_run_kinds: tuple[RunKind, ...] = tuple(
+        kind for kind in executors if kind != "answer" or config.deployment.claim_answer_runs
+    )
     coordinator = RunCoordinator(
         store=run_store,
         executors=executors,
+        claim_run_kinds=claim_run_kinds,
         query_worker_concurrency=config.runtime.query.worker_concurrency,
         corpus_mutation_worker_concurrency=(config.runtime.corpus_mutation.worker_concurrency),
         workspace_reclaimers=workspace_reclaimers,
@@ -1261,6 +1265,7 @@ def _compose(config: DlightragConfig) -> _ApplicationComponents:
         notices=notices,
     )
     coordinator.observe_settled(schedule_firer.run_settled)
+    goal_rounds.bind_schedule_budget_check(schedule_firer.check_goal_budget)
     schedule_checker = ScheduleChecker(
         store=schedule_store,
         firer=schedule_firer,

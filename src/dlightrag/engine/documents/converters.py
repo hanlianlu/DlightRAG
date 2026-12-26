@@ -2,7 +2,8 @@
 """Deterministic document conversion with OOXML preflight.
 
 Only HTML, CSV, PDF, DOCX, PPTX, and XLSX are admitted. PDF, DOCX and XLSX text
-use firecrawl-anydoc 0.2.5 with local OCR rejection. MarkItDown runs with
+use firecrawl-anydoc 0.2.5 with local OCR rejection; a PDF it refuses whole is read
+page by page (:func:`_convert_pdf_pages`). MarkItDown runs with
 plugins disabled and never fetches the network: DlightRAG hands it admitted bytes
 and explicit :class:`StreamInfo`. A fresh converter is built per call so no
 mutable state is shared between concurrent conversions. OOXML archives pass a
@@ -27,8 +28,10 @@ import os
 import re
 import time
 import zipfile
+from collections.abc import Container
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
+from itertools import groupby
 from pathlib import Path
 from threading import Event
 from types import ModuleType
@@ -42,6 +45,13 @@ from dlightrag.engine.documents.docx_assets import (
     AssetBindingError,
     bind_docx_fallback_images,
     docx_asset_occurrences,
+)
+from dlightrag.engine.documents.pdf import (
+    PageUnreadable,
+    PdfUnreadable,
+    count_pages,
+    cut_pages,
+    read_pages,
 )
 
 # Physical archive-safety limits. These are internal decompression bounds, not
@@ -58,6 +68,8 @@ _INLINE_XBRL_HEADER = re.compile(rb"<ix:header\b.*?</ix:header\s*>", re.DOTALL |
 #: fallback. It is an adoption/start-work deadline, not a native thread kill.
 MAX_CONVERSION_SECONDS = 120.0
 _ANYDOC_VERSION = "0.2.5"
+#: The converter a text names that was made page by page (:func:`_convert_pdf_pages`): its lines say which page they are of.
+PDF_PAGES = "pypdfium2"
 
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -273,6 +285,10 @@ def _convert_anydoc(
     engine = "firecrawl-anydoc"
     budget.check(converter=engine)
     reason: str | None = None
+    candidate: ModuleType | None = None
+    takes: Container[
+        int
+    ] = ()  # the pages of a refused PDF that the converter would take without the others
     try:
         candidate = _load_anydoc()
     except (ImportError, OSError) as exc:
@@ -313,18 +329,6 @@ def _convert_anydoc(
                     raise DocumentConversionError(
                         "XLSX source image extraction failed", converter=engine
                     ) from exc
-        except candidate.NeedsOcrError as exc:
-            budget.check(converter=engine)
-            return ConvertedResource(
-                text="",
-                visuals=(),
-                extraction_status="known_incomplete",
-                converter=engine,
-                converter_version=_ANYDOC_VERSION,
-                known_ocr_pages=tuple(exc.pages),
-                known_page_count=exc.page_count,
-                note="Known OCR requirement; no partial text supplied by converter.",
-            )
         except AssetBindingError as exc:
             raise ConversionLimitError(
                 "candidate asset verification refused", converter=engine
@@ -333,18 +337,25 @@ def _convert_anydoc(
             raise ConversionLimitError(
                 "native conversion resource limit", converter=engine
             ) from exc
-        except (candidate.MalformedError, candidate.MissingPartError) as exc:
+        except (
+            candidate.MalformedError,
+            candidate.MissingPartError,
+            candidate.NeedsOcrError,
+            candidate.UnsupportedError,
+        ) as exc:
+            if isinstance(exc, candidate.UnsupportedError) and route.extension != ".pdf":
+                budget.check(converter=engine)
+                return ConvertedResource(
+                    text="",
+                    visuals=(),
+                    extraction_status="known_incomplete",
+                    converter=engine,
+                    converter_version=_ANYDOC_VERSION,
+                    note="Candidate cannot represent this source; no partial output was adopted.",
+                )
             reason = f"firecrawl-anydoc@{_ANYDOC_VERSION}:parse:{type(exc).__name__}"
-        except candidate.UnsupportedError:
-            budget.check(converter=engine)
-            return ConvertedResource(
-                text="",
-                visuals=(),
-                extraction_status="known_incomplete",
-                converter=engine,
-                converter_version=_ANYDOC_VERSION,
-                note="Candidate cannot represent this source; no partial output was adopted.",
-            )
+            if isinstance(exc, candidate.NeedsOcrError):  # only a PDF's pages are ever asked for
+                takes = set(range(1, exc.page_count + 1)) - set(exc.pages)
         except candidate.EncryptedError as exc:
             raise DocumentConversionError("encrypted document", converter=engine) from exc
         else:
@@ -363,12 +374,74 @@ def _convert_anydoc(
     # reverse loop, speculative parse or renewed time allowance.
     budget.check(converter=engine)
     try:
-        result = _convert_markitdown(content, route, charset)
+        if route.extension == ".pdf":
+            result = _convert_pdf_pages(content, budget, candidate, takes)
+        else:
+            result = _convert_markitdown(content, route, charset)
     except DocumentConversionError as exc:
         exc.fallback_reason = reason
         raise
     budget.check()
     return replace(result, fallback_reason=reason)
+
+
+def _convert_pdf_pages(
+    content: bytes, budget: _ConversionBudget, candidate: ModuleType | None, takes: Container[int]
+) -> ConvertedResource:
+    """A PDF its converter refuses whole, made into text a part at a time.
+
+    One page it would rather recognise makes it refuse the document: a scanned signature page, or a font whose
+    characters it does not trust, as all the pages of a bank's annual report can have. The pages it ``takes`` go
+    back to it, each run of them as one PDF, and come out with their tables. Of every other page the text is the
+    words it holds, which are those a reader could copy out of it; a page that holds none is named.
+    """
+    try:
+        pages = count_pages(content)
+        words: list[str] = []
+        try:
+            for page in read_pages(content):
+                budget.check(converter=PDF_PAGES)
+                words.append(page.replace("\r\n", "\n").strip())
+        except PageUnreadable:
+            words += [""] * (pages - len(words))  # nor are the pages after it read
+        parts: list[str] = []
+        silent: list[int] = []
+        for taken, run in groupby(range(1, pages + 1), key=takes.__contains__):
+            numbers = list(run)
+            budget.check(converter=PDF_PAGES)
+            laid_out = _anydoc_pages(candidate, content, numbers) if candidate and taken else None
+            if laid_out is not None:
+                parts.append(f"<!-- pages {numbers[0]}-{numbers[-1]} -->\n{laid_out}")
+                continue
+            parts += [f"<!-- page {n} -->\n{words[n - 1]}" for n in numbers if words[n - 1]]
+            silent += [n for n in numbers if not words[n - 1]]
+    except PdfUnreadable as exc:
+        raise DocumentConversionError("the PDF cannot be opened", converter=PDF_PAGES) from exc
+    return ConvertedResource(
+        text="\n\n".join(parts),
+        visuals=(),
+        converter=PDF_PAGES,
+        converter_version=version(PDF_PAGES),
+        extraction_status="known_incomplete" if silent else "usable_text_unverified_coverage",
+        known_ocr_pages=tuple(silent),
+        known_page_count=pages,
+        note=(
+            "The converter refused this PDF whole, so it was read in parts: after `<!-- page N -->` "
+            "come the words that page holds, with no table laid out; after `<!-- pages N-M -->`, "
+            "those pages as converted. Where words are missing or garbled, view the page."
+            if parts
+            else "No page of this PDF holds words: it is a scan, or blank. View its pages."
+        ),
+    )
+
+
+def _anydoc_pages(candidate: ModuleType, content: bytes, numbers: list[int]) -> str | None:
+    """These pages of a PDF, counted from 1, as the converter lays them out; None where it refuses them too."""
+    part = cut_pages(content, [number - 1 for number in numbers])
+    try:
+        return candidate.to_markdown_bytes(part, format="pdf", ocr="reject").strip() or None
+    except candidate.ConvertError:
+        return None
 
 
 def disable_model_telemetry() -> None:

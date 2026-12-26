@@ -295,3 +295,46 @@ it('selects all, deletes all selected conversations, and navigates to new chat w
   expect(sidebar.querySelector('.dl-bulk-bar') === null).to.equal(true);
   expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(0);
 });
+
+it('filters conversations by title in real time, shows empty search state, and clears via button or Escape', async () => {
+  const handles = createAppHandles();
+  handles.conversations.upsertSummary(makeSummary('c-1', 'Quarterly Earnings Review', '2026-01-03T00:00:00Z'));
+  handles.conversations.upsertSummary(makeSummary('c-2', 'OAuth Live Browser Fix', '2026-01-02T00:00:00Z'));
+
+  const sidebar = document.createElement('dl-conversation-sidebar') as DlConversationSidebar;
+  sidebar.handles = handles;
+  sidebar.enabled = true;
+  document.body.appendChild(sidebar);
+  await sidebar.updateComplete;
+
+  const input = sidebar.querySelector<HTMLInputElement>('.conversation-search-input')!;
+  expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(2);
+  expect(sidebar.querySelector('[data-clear-conversation-search]') === null).to.equal(true);
+
+  input.value = 'earnings';
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  await sidebar.updateComplete;
+  await sidebar.querySelector('dl-conversation-list')?.updateComplete;
+  expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(1);
+  expect(sidebar.querySelector('[role="listitem"]')?.textContent).to.contain('Quarterly Earnings Review');
+
+  input.value = 'nonexistent-topic';
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  await sidebar.updateComplete;
+  await sidebar.querySelector('dl-conversation-list')?.updateComplete;
+  expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(0);
+  expect(sidebar.querySelector('[data-search-empty]')?.textContent).to.contain('No matching conversations.');
+
+  sidebar.querySelector<HTMLButtonElement>('[data-clear-conversation-search]')!.click();
+  await sidebar.updateComplete;
+  await sidebar.querySelector('dl-conversation-list')?.updateComplete;
+  expect(input.value).to.equal('');
+  expect(sidebar.querySelectorAll('[role="listitem"]').length).to.equal(2);
+
+  input.value = 'oauth';
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  await sidebar.updateComplete;
+  input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+  await sidebar.updateComplete;
+  expect(input.value).to.equal('');
+});

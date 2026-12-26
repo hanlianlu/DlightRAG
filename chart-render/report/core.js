@@ -614,6 +614,7 @@ function layout(option, ctx) {
         Object.assign(label, {width: bandWidth, overflow: 'break', lineHeight: profile.axis + 3, interval: 0});
       } else {
         label.interval ??= 'auto';
+        label.showMaxLabel ??= true; // the last period is what a series runs to, whichever labels are thinned out
       }
       out.axisTick = {show: false};
     }
@@ -688,6 +689,22 @@ function exemptNote(spec, defs, words) {
 }
 
 /**
+ * A series marked `context` is what the chart is read against, such as the range of a class behind a company's own line. It
+ * is drawn in the muted ink of the chart's words and takes no colour of the palette.
+ */
+function inkContext(series, ink) {
+  if (!isObject(series) || series.context !== true) return series;
+  const {context, ...rest} = series;
+  const inked = (style) => ({color: ink, ...style});
+  return {
+    ...rest,
+    itemStyle: inked(rest.itemStyle),
+    lineStyle: inked(rest.lineStyle),
+    ...(rest.areaStyle ? {areaStyle: inked(rest.areaStyle)} : {}),
+  };
+}
+
+/**
  * Build everything the runtime needs to draw one chart at one width:
  * `{option, height, theme, caption, empty, profile, horizontal}`.
  *
@@ -715,6 +732,8 @@ function prepare(spec, state = {}, width = 720, env = {}) {
   else if (option.dataset) asList(option.dataset).forEach((d, i) => i === 0 && (d.source = rows));
   // The palette's series rules come before the layout, which gives a line only what the theme left unsaid.
   option.series = Theme.decorate(option, paletteName).series;
+  const ink = env.themes?.[paletteName]?.textStyle?.color;
+  option.series = asList(option.series).map((s) => inkContext(s, ink));
 
   // Caption: the title leaves the chart and becomes HTML, so it wraps like text. A chart the slicer
   // does not drive says so under it, so a reader does not read a still chart as a broken one.
@@ -782,10 +801,13 @@ function filterValues(def, charts) {
   return values;
 }
 
-/** The report's chart themes for one palette mode: the house theme, minus what an embedded chart does not need. */
-function themes(structure, colors) {
+/**
+ * The report's chart themes for one palette mode: the house theme, minus what an embedded chart does not need. `font` is
+ * the family list the page sets its text in, so that ECharts measures a word in the font it is drawn in.
+ */
+function themes(structure, colors, font = structure.textStyle.fontFamily) {
   const roles = {...colors.roles, background: colors.roles.surface, gap: colors.roles.surface};
-  const built = Theme.build(structure, {...colors, roles});
+  const built = Theme.build(Theme.merge(structure, {textStyle: {fontFamily: font}}), {...colors, roles});
   const out = {};
   for (const [name, theme] of Object.entries(built)) {
     const {title, grid, ...rest} = theme;

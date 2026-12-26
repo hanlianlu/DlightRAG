@@ -29,18 +29,36 @@ def route_source(kind):
     return ResourceInput(filename="gold.pdf", content=pdf_fixture(kind))
 
 
+#: By page, the words of a PDF its converter refuses whole, and the pages that hold none.
+REFUSED = {
+    "scan": ("", (1, 2), 2),
+    "mixed": (
+        "<!-- page 1 -->\nPLAN total 52\nQ1 12\nQ2 40\nraster region below",
+        (),
+        1,
+    ),
+    "scanned page": (
+        "<!-- pages 1-1 -->\n## ALPHA total 52\n\n<!-- pages 3-3 -->\n## BETA total 40",
+        (2,),
+        3,
+    ),
+}
+
+
 def assert_route_gold(kind, snapshot):
+    if kind in REFUSED:
+        assert snapshot.converter == "pypdfium2" and snapshot.visuals == ()
+        assert snapshot.fallback_reason.startswith("firecrawl-anydoc@0.2.5:parse:")
+        assert (snapshot.text, snapshot.known_ocr_pages, snapshot.known_page_count) == REFUSED[kind]
+        assert snapshot.extraction_status == (
+            "known_incomplete" if snapshot.known_ocr_pages else "usable_text_unverified_coverage"
+        )
+        return
     assert snapshot.converter == "firecrawl-anydoc"
     assert snapshot.converter_version == "0.2.5" and snapshot.fallback_reason is None
-    if kind in {"scan", "mixed"}:
-        assert snapshot.extraction_status == "known_incomplete" and snapshot.text == ""
-        assert snapshot.known_ocr_pages == ((1, 2) if kind == "scan" else ())
-        assert snapshot.known_page_count == (2 if kind == "scan" else None)
-        assert snapshot.visuals == ()
-    else:
-        assert snapshot.extraction_status == "usable_text_unverified_coverage"
-        facts = XLSX_FACTS if kind == "xlsx" else PDF_FACTS
-        assert all(fact in snapshot.text for fact in facts)
+    assert snapshot.extraction_status == "usable_text_unverified_coverage"
+    facts = XLSX_FACTS if kind == "xlsx" else PDF_FACTS
+    assert all(fact in snapshot.text for fact in facts)
     if kind == "xlsx":
         assert "$1,234.50" in snapshot.text and "0007" in snapshot.text
         assert "| 28.5 |  | $1,234.50 | 0007 |" in snapshot.text
@@ -50,7 +68,7 @@ def assert_route_gold(kind, snapshot):
         assert all(v.data == xlsx_fixture()[1] for v in snapshot.visuals)
 
 
-@pytest.mark.parametrize("kind", ["multi", "scan", "mixed", "xlsx"])
+@pytest.mark.parametrize("kind", ["multi", "scan", "mixed", "scanned page", "xlsx"])
 async def test_format_routes_tool_snapshot_view_and_recovery(kind, monkeypatch):
     source = route_source(kind)
     assert source.content is not None
@@ -91,6 +109,8 @@ async def test_format_routes_tool_snapshot_view_and_recovery(kind, monkeypatch):
                 assert pixel.source.anchor == visual.anchor and pixel.source.page is None
         else:
             assert "Physical PDF page count:" in result.text_content
+            unmapped = "physical pages are not mapped to text lines" in result.text_content
+            assert unmapped == (kind not in REFUSED)
             assert "view(resource_id=" in result.text_content
             pixel_result = await call(view, resource_id=resource)
             pixels = tool_content_attachments(pixel_result.parts)
@@ -106,14 +126,16 @@ async def test_format_routes_tool_snapshot_view_and_recovery(kind, monkeypatch):
         assert (await restored.read(resource, max_window_tokens=1000)) == first
         for visual in snapshot.visuals:
             assert (await restored.visual_asset(resource, visual.handle_id)).data == visual.data
-    assert len(calls) == 1
+    # The whole document, and again each run of the pages it would have taken without the others.
+    assert len(calls) == (3 if kind == "scanned page" else 1)
 
 
 @pytest.mark.parametrize("suffix", ["pdf", "xlsx"])
 @pytest.mark.parametrize("error", [anydoc.MalformedError, anydoc.MissingPartError, ImportError])
 async def test_new_routes_single_ordinary_fallback(suffix, error, monkeypatch):
     calls = []
-    incumbent = converters._convert_markitdown
+    route = "_convert_pdf_pages" if suffix == "pdf" else "_convert_markitdown"
+    incumbent = getattr(converters, route)
 
     def fail(*args, **kwargs):
         calls.append("ended")
@@ -129,10 +151,11 @@ async def test_new_routes_single_ordinary_fallback(suffix, error, monkeypatch):
         "_load_anydoc" if error is ImportError else "to_markdown_bytes",
         fail,
     )
-    monkeypatch.setattr(converters, "_convert_markitdown", fallback)
+    monkeypatch.setattr(converters, route, fallback)
     data = pdf_fixture("multi") if suffix == "pdf" else xlsx_fixture()[0]
     result = await converters.convert_resource(data, filename=f"a.{suffix}", declared_mime=None)
-    assert result.converter == "markitdown" and result.fallback_reason
+    assert result.converter == ("pypdfium2" if suffix == "pdf" else "markitdown")
+    assert result.fallback_reason
     assert error.__name__ in result.fallback_reason
     assert calls == ["ended", "fallback"]
     if suffix == "xlsx":
@@ -152,8 +175,13 @@ async def test_new_routes_typed_terminals_never_fallback(suffix, error, monkeypa
     data = pdf_fixture("multi") if suffix == "pdf" else xlsx_fixture()[0]
     if error == anydoc.UnsupportedError:
         result = await converters.convert_resource(data, filename=f"a.{suffix}", declared_mime=None)
-        assert result.extraction_status == "known_incomplete" and not result.text
-        assert not result.known_ocr_pages and result.known_page_count is None
+        if suffix == "pdf":  # its own words, with every page's number
+            assert result.known_page_count == 3
+            assert all(
+                f"<!-- page {n} -->\n{fact}" in result.text for n, fact in enumerate(PDF_FACTS, 1)
+            )
+        else:
+            assert result.extraction_status == "known_incomplete" and not result.text
     else:
         with pytest.raises((converters.ConversionLimitError, MemoryError)):
             await converters.convert_resource(data, filename=f"a.{suffix}", declared_mime=None)

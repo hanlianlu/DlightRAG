@@ -68,6 +68,7 @@ CREATE TABLE dlightrag_connection_heads (
  -- Headers every request to this endpoint states, as [name, value] pairs. Never secrets: a
  -- credential travels in its own sealed Grant, and policy refuses to overlap the two.
  endpoint_headers JSONB NOT NULL DEFAULT '[]',
+ read_only BOOLEAN NOT NULL DEFAULT FALSE,
  last_error_kind TEXT, PRIMARY KEY(owner_id, connection_id)
 );
 CREATE TABLE dlightrag_connection_grants (
@@ -100,6 +101,7 @@ _PIN_SCHEMA = """
 CREATE TABLE dlightrag_answer_connection_pins (
  owner_id TEXT NOT NULL, run_id UUID NOT NULL, connection_id TEXT NOT NULL,
  generation BIGINT NOT NULL, activation_epoch BIGINT NOT NULL, catalogue_digest TEXT NOT NULL,
+ read_only BOOLEAN NOT NULL DEFAULT FALSE,
  PRIMARY KEY(owner_id,run_id,connection_id),
  FOREIGN KEY(owner_id,run_id) REFERENCES dlightrag_runs(owner_id,run_id) ON DELETE CASCADE,
  FOREIGN KEY(owner_id,connection_id,generation)
@@ -165,6 +167,7 @@ _TABLES = (
             "generation",
             "activation_epoch",
             "catalogue_digest",
+            "read_only",
         ),
         primary_key=("owner_id", "run_id", "connection_id"),
         indexes=("connection_generation_pins",),
@@ -196,6 +199,7 @@ _TABLES = (
             "last_error_kind",
             "refresh_failures",
             "endpoint_headers",
+            "read_only",
         ),
         primary_key=("owner_id", "connection_id"),
         indexes=("connection_refresh_due",),
@@ -317,6 +321,7 @@ def _stored(row: Any) -> StoredConnection:
         secret_version=row["secret_version"] or 0,
         grant_refresh_epoch=row["grant_refresh_epoch"] or 0,
         envelope=row["encrypted_envelope"],
+        read_only=bool(row["read_only"]),
     )
 
 
@@ -450,7 +455,7 @@ class PGConnectionsStore(PostgresOperationRunner):
     async def run_catalogues(self, owner_id: str) -> tuple[PinnedCatalogue, ...]:
         async def operation(conn: Any) -> tuple[PinnedCatalogue, ...]:
             rows = await conn.fetch(
-                """SELECT h.connection_id,h.head_generation,h.activation_epoch,h.label,
+                """SELECT h.connection_id,h.head_generation,h.activation_epoch,h.label,h.read_only,
                 g.catalogue_digest,g.catalogue_json,g.instructions
                 FROM dlightrag_connection_heads h
                 JOIN dlightrag_connection_generations g ON
@@ -473,6 +478,7 @@ class PGConnectionsStore(PostgresOperationRunner):
                     tools=tuple(CatalogueTool(**tool) for tool in _json(row["catalogue_json"])),
                     label=str(row["label"]),
                     instructions=str(row["instructions"] or ""),
+                    read_only=bool(row["read_only"]),
                 )
                 for row in rows
             )
@@ -510,7 +516,11 @@ class PGConnectionsStore(PostgresOperationRunner):
             ):
                 raise ValueError("Run Connection pins unavailable or mismatched")
             return tuple(
-                CatalogueTool(**tool) for row in rows for tool in _json(row["catalogue_json"])
+                tool
+                for row in rows
+                for raw in _json(row["catalogue_json"])
+                for tool in (CatalogueTool(**raw),)
+                if not row["read_only"] or tool.read_only_hint is True
             )
 
         return await self._run(operation)
@@ -642,6 +652,7 @@ class PGConnectionsStore(PostgresOperationRunner):
                     uuid.UUID(claim.run_id),
                 )
                 selected = None
+                selected_read_only = False
                 for row in rows:
                     binding = RunConnectionBinding(
                         claim.owner_id,
@@ -655,9 +666,12 @@ class PGConnectionsStore(PostgresOperationRunner):
                         for value in _json(row["catalogue_json"]) or []
                     ):
                         selected = binding
+                        selected_read_only = bool(row.get("read_only", False))
                         break
                 if selected is None or runtime.tool_name != tool.local_name:
                     raise ConnectionsError("Connection dispatch denied")
+                if selected_read_only and tool.read_only_hint is not True:
+                    raise ConnectionsError("Connection is read-only")
                 b = selected
                 dispatch = await self._authorized_generation(
                     conn, claim=claim, runtime=runtime, binding=b
@@ -891,11 +905,13 @@ class PGConnectionsStore(PostgresOperationRunner):
                     identity = uuid.uuid4().hex
                     await conn.execute(
                         "INSERT INTO dlightrag_connection_heads"
-                        "(owner_id,connection_id,label,endpoint_headers) VALUES($1,$2,$3,$4::jsonb)",
+                        "(owner_id,connection_id,label,endpoint_headers,read_only) "
+                        "VALUES($1,$2,$3,$4::jsonb,$5)",
                         owner_id,
                         identity,
                         command.label,
                         _headers_json(command.endpoint_headers or ()),
+                        bool(command.read_only),
                     )
                     await self._generation(
                         conn,
@@ -994,6 +1010,19 @@ class PGConnectionsStore(PostgresOperationRunner):
                                 owner_id,
                                 identity,
                                 _headers_json(command.endpoint_headers),
+                            )
+                        if command.read_only is not None and bool(command.read_only) != bool(
+                            row["read_only"]
+                        ):
+                            # Toggling read_only changes the authority boundary, so bump
+                            # activation_epoch to fence in-flight Runs and stale bindings.
+                            await conn.execute(
+                                "UPDATE dlightrag_connection_heads "
+                                "SET read_only=$3,activation_epoch=activation_epoch+1 "
+                                "WHERE owner_id=$1 AND connection_id=$2",
+                                owner_id,
+                                identity,
+                                bool(command.read_only),
                             )
                     await conn.execute(
                         "UPDATE dlightrag_connection_heads SET revision=revision+1,refresh_epoch=refresh_epoch+1,refresh_owner=NULL,refresh_expires_at=NULL,refresh_due_at=now() WHERE owner_id=$1 AND connection_id=$2",
@@ -2063,8 +2092,10 @@ class PGConnectionPinWriter:
         for binding in bindings:
             await conn.execute(
                 """INSERT INTO dlightrag_answer_connection_pins
-                (owner_id,run_id,connection_id,generation,activation_epoch,catalogue_digest)
-                VALUES($1,$2,$3,$4,$5,$6)""",
+                (owner_id,run_id,connection_id,generation,activation_epoch,catalogue_digest,read_only)
+                SELECT $1,$2,$3,$4,$5,$6,h.read_only
+                FROM dlightrag_connection_heads h
+                WHERE h.owner_id=$1 AND h.connection_id=$3""",
                 owner_id,
                 run_id,
                 binding.connection_id,

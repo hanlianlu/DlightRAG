@@ -53,7 +53,7 @@
                 }
               },
               {
-                "description": "Open a resource_id (search hit, upload, tool output or product) or a public HTTP(S) url, which registers the page as a Resource, and read its text in order, one bounded window at a time; continue with its resource_id and cursor alone. find='text' lists the lines that hold that text (literal, any case, full-width and plain forms alike, any white space as one space) with their line numbers and cites nothing: read what it found with offset (a line number) and limit. For a regex, many lookups or a very large text, copy it with materialize(format='markdown') and grep the copy; the copy's line numbers are the same. Use read for workspace files. An Artifact an earlier Run published is reopened by its resource_id, the `artifact-…` id in its `artifact:` link.",
+                "description": "Open a resource_id (search hit, upload, tool output or product) or a public HTTP(S) url, which registers the page as a Resource, and read its text in order, one bounded window at a time; continue with its resource_id and cursor alone. offset and limit say which lines to look at; find='text' lists those that hold that text (literal, any case, full-width and plain forms alike, any white space as one space) with their line numbers and cites nothing: read what it found with offset (a line number) and limit. For a regex, many lookups or a very large text, copy it with materialize(format='markdown') and grep the copy; the copy's line numbers are the same. Use read for workspace files. An Artifact an earlier Run published is reopened by its resource_id, the `artifact-…` id in its `artifact:` link.",
                 "name": "read_resource",
                 "parameters": {
                   "$defs": {
@@ -118,7 +118,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "Continuation cursor a page of this resource_id printed."
+                      "description": "Continuation cursor a page of this resource_id printed; without offset, limit or find."
                     },
                     "find": {
                       "anyOf": [
@@ -132,7 +132,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "Literal text, in any case, to locate: returns the lines that hold it. A full-width form matches its plain one (２０２４ is 2024), and any run of white space matches any run, so a no-break space matches a space."
+                      "description": "Literal text, in any case: returns the looked-at lines that hold it. A full-width form matches its plain one (２０２４ is 2024), and any run of white space matches any run, so a no-break space matches a space."
                     },
                     "http": {
                       "anyOf": [
@@ -157,7 +157,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "Maximum lines of the extracted text to return. From an offset without a limit, one page of up to 2000 lines or 50 KiB, as read returns."
+                      "description": "Lines to look at from offset. A read without it returns one page of up to 2000 lines or 50 KiB, as read returns; find without it looks to the end."
                     },
                     "offset": {
                       "anyOf": [
@@ -170,7 +170,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "1-based line offset in the Resource's extracted text."
+                      "description": "First line of the extracted text to look at, 1-based."
                     },
                     "resource_id": {
                       "anyOf": [
@@ -182,7 +182,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "Opaque durable resource id."
+                      "description": "Opaque durable resource id; it wins over a url given with it."
                     },
                     "url": {
                       "anyOf": [
@@ -1229,7 +1229,7 @@
                 }
               },
               {
-                "description": "Open a resource_id (search hit, upload, tool output or product) or a public HTTP(S) url, which registers the page as a Resource, and read its text in order, one bounded window at a time; continue with its resource_id and cursor alone. find='text' lists the lines that hold that text (literal, any case, full-width and plain forms alike, any white space as one space) with their line numbers and cites nothing: read what it found with offset (a line number) and limit. For a regex, many lookups or a very large text, copy it with materialize(format='markdown') and grep the copy; the copy's line numbers are the same. Use read for workspace files. An Artifact an earlier Run published is reopened by its resource_id, the `artifact-…` id in its `artifact:` link.",
+                "description": "Open a resource_id (search hit, upload, tool output or product) or a public HTTP(S) url, which registers the page as a Resource, and read its text in order, one bounded window at a time; continue with its resource_id and cursor alone. offset and limit say which lines to look at; find='text' lists those that hold that text (literal, any case, full-width and plain forms alike, any white space as one space) with their line numbers and cites nothing: read what it found with offset (a line number) and limit. For a regex, many lookups or a very large text, copy it with materialize(format='markdown') and grep the copy; the copy's line numbers are the same. Use read for workspace files. An Artifact an earlier Run published is reopened by its resource_id, the `artifact-…` id in its `artifact:` link.",
                 "name": "read_resource",
                 "parameters": {
                   "$defs": {
@@ -1294,7 +1294,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "Continuation cursor a page of this resource_id printed."
+                      "description": "Continuation cursor a page of this resource_id printed; without offset, limit or find."
                     },
                     "find": {
                       "anyOf": [
@@ -1308,7 +1308,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "Literal text, in any case, to locate: returns the lines that hold it. A full-width form matches its plain one (２０２４ is 2024), and any run of white space matches any run, so a no-break space matches a space."
+                      "description": "Literal text, in any case: returns the looked-at lines that hold it. A full-width form matches its plain one (２０２４ is 2024), and any run of white space matches any run, so a no-break space matches a space."
                     },
                     "http": {
                       "anyOf": [
@@ -1333,7 +1333,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "Maximum lines of the extracted text to return. From an offset without a limit, one page of up to 2000 lines or 50 KiB, as read returns."
+                      "description": "Lines to look at from offset. A read without it returns one page of up to 2000 lines or 50 KiB, as read returns; find without it looks to the end."
                     },
                     "offset": {
                       "anyOf": [
@@ -1346,7 +1346,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "1-based line offset in the Resource's extracted text."
+                      "description": "First line of the extracted text to look at, 1-based."
                     },
                     "resource_id": {
                       "anyOf": [
@@ -1358,7 +1358,7 @@
                         }
                       ],
                       "default": null,
-                      "description": "Opaque durable resource id."
+                      "description": "Opaque durable resource id; it wins over a url given with it."
                     },
                     "url": {
                       "anyOf": [

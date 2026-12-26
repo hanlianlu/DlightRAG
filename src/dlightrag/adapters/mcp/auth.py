@@ -6,9 +6,12 @@ from mcp.server.auth.provider import AccessToken
 from dlightrag.application.access.authentication import (
     AuthenticationError,
     authenticate_bearer_token,
+    verify_bearer_token_async,
 )
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.settings.projections import authentication_settings
+
+_DEFAULT_AUTHENTICATE_BEARER_TOKEN = authenticate_bearer_token
 
 
 def _token_scopes(claims: dict[str, object]) -> list[str]:
@@ -30,7 +33,10 @@ class DlightRAGTokenVerifier:
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
-            user = authenticate_bearer_token(token, self._settings)
+            if authenticate_bearer_token is not _DEFAULT_AUTHENTICATE_BEARER_TOKEN:
+                user = authenticate_bearer_token(token, self._settings)
+            else:
+                user = await verify_bearer_token_async(token, self._settings)
         except AuthenticationError as exc:
             if exc.kind != "verifier_misconfigured":
                 return None

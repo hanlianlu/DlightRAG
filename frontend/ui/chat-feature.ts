@@ -7,6 +7,7 @@ import type {AgentEffort} from '../api/agent-effort.ts';
 import type {AnswerDelivery} from '../api/answer-request.ts';
 import {BrowserAnswerSubmissionAdapter} from '../api/answer-submission.ts';
 import {
+  type ConversationAttachmentReference,
   type ConversationTurn,
   createConversation,
   forkAnswerRun,
@@ -39,7 +40,8 @@ import {
   answerSubmissionSnapshot,
 } from '../stores/answer-submission-machine.ts';
 import {type AppHandles, productionHandles } from '../stores/app-handles.ts';
-import type {PendingAttachment} from '../stores/attachment-store.ts';
+import type {AttachmentLease, PendingAttachment} from '../stores/attachment-store.ts';
+import {safeSameOriginHref} from '../lib/urls.ts';
 import {runTracesSource, type TracesSource} from '../stores/traces-source.ts';
 import type {
   ComposerSubmitDetail,
@@ -128,6 +130,10 @@ export interface ChatRunActivityDetail {
   runId: string;
   /** The Run's own events, as the batch they arrived in: an open dock reads its pages for these. */
   events: readonly AnswerRunEvent[];
+}
+
+export interface ChatRunSettledDetail {
+  runId: string;
 }
 
 /** A turn as history states it again. While neither has it finished, what its Run has shown on this page,
@@ -244,6 +250,8 @@ export class DlChatFeature extends LightElement {
   #stopRunActivity: (() => void) | null = null;
   #stopConnectivity: (() => void) | null = null;
   #attachRequested = false;
+  /** Per-turn skill and effort recorded at submission time so retrying a failed turn preserves them. */
+  readonly #turnMeta = new Map<string, {requestedSkill: string | null; effort: AgentEffort | null}>();
 
   constructor() {
     super();
@@ -533,6 +541,9 @@ export class DlChatFeature extends LightElement {
         .conversationId=${this.handles.conversations.activeConversationId}></dl-queue-strip>
       <dl-chat-composer
         .handles=${this.handles}
+        .conversationId=${this.view.kind === 'ready'
+          ? this.view.conversationId
+          : this.handles.conversations.activeConversationId}
         .agentEffortOffer=${this.agentEffortOffer}
         ?inert=${this.interactionLocked}
         .running=${this.#runController.active}
@@ -625,21 +636,113 @@ export class DlChatFeature extends LightElement {
     if (accepted) void this.#observeSubmission(accepted.actor, accepted.turnId, accepted.conversationId);
   };
 
-  /** A failed turn's words are sent again: as a queued message when a Run is live, otherwise as
-   *  an ordinary new turn. Nothing of the failed Run was kept but the words, and they are the
-   *  reader's. */
+  /** A standalone attachment lease that never touches `this.handles.attachments` (used for retrying
+   *  failed turns without stealing unrelated staged files from the composer). */
+  #standaloneLease(items: readonly PendingAttachment[] = []): AttachmentLease {
+    let settled = false;
+    const revokeAll = (): void => {
+      if (settled) return;
+      settled = true;
+      for (const item of items) URL.revokeObjectURL(item.objectUrl);
+    };
+    return {
+      items: [...items],
+      get settled() {
+        return settled;
+      },
+      accept: revokeAll,
+      restore: revokeAll,
+      discard: revokeAll,
+    };
+  }
+
+  /** Rehydrate a failed turn's previously uploaded attachments into an isolated lease. */
+  async #rehydrateTurnAttachments(
+    references: readonly ConversationAttachmentReference[],
+  ): Promise<PendingAttachment[] | null> {
+    const items: PendingAttachment[] = [];
+    try {
+      for (const ref of references) {
+        const href = safeSameOriginHref(ref.url);
+        if (!href) throw new Error('unsafe attachment url');
+        const response = await fetch(href, {signal: this.lifetime});
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const blob = await response.blob();
+        const file = new File([blob], ref.filename, {type: ref.mimeType || blob.type});
+        items.push({
+          id: crypto.randomUUID(),
+          file,
+          kind: ref.kind === 'image' ? 'image' : 'document',
+          objectUrl: URL.createObjectURL(file),
+        });
+      }
+      return items;
+    } catch {
+      for (const item of items) URL.revokeObjectURL(item.objectUrl);
+      return null;
+    }
+  }
+
+  /** A failed turn's words (plus its own original attachments and recorded effort/skill, if any)
+   *  are sent again without touching unrelated staged files in the composer. */
   #retryTurn = (event: CustomEvent<ChatRetryTurnDetail>): void => {
     event.stopPropagation();
+    const {query, turnId, runId, attachments} = event.detail;
+    const meta = (runId ? this.#turnMeta.get(runId) : undefined)
+      ?? (turnId ? this.#turnMeta.get(turnId) : undefined);
+    const requestedSkill = meta?.requestedSkill ?? null;
+    const effort = meta?.effort ?? null;
     const delivery = this.#conversationLive || this.#runController.active ? 'queue' : undefined;
-    let accepted: AcceptedSubmission | null = null;
-    try {
-      accepted = this.#acceptSubmission(event.detail.query, null, null, delivery);
-    } finally {
-      if (accepted !== null) {
-        void this.#observeSubmission(accepted.actor, accepted.turnId, accepted.conversationId);
+
+    if (!attachments || attachments.length === 0) {
+      let accepted: AcceptedSubmission | null = null;
+      try {
+        accepted = this.#acceptSubmission(
+          query,
+          requestedSkill,
+          effort,
+          delivery,
+          false,
+          this.#standaloneLease(),
+        );
+      } finally {
+        if (accepted !== null) {
+          void this.#observeSubmission(accepted.actor, accepted.turnId, accepted.conversationId);
+        }
       }
+      return;
     }
+
+    void this.#retryTurnWithAttachments(query, requestedSkill, effort, attachments);
   };
+
+  async #retryTurnWithAttachments(
+    query: string,
+    requestedSkill: string | null,
+    effort: AgentEffort | null,
+    references: readonly ConversationAttachmentReference[],
+  ): Promise<void> {
+    const items = await this.#rehydrateTurnAttachments(references);
+    if (!this.isConnected) {
+      if (items) for (const item of items) URL.revokeObjectURL(item.objectUrl);
+      return;
+    }
+    if (items === null) {
+      requestToast(this, {
+        tone: 'error',
+        message: msg('Could not reload the original attachments to retry this turn.', {
+          id: 'chatFeature.retryAttachmentsFailed',
+        }),
+      });
+      return;
+    }
+    const delivery = this.#conversationLive || this.#runController.active ? 'queue' : undefined;
+    const lease = this.#standaloneLease(items);
+    const accepted = this.#acceptSubmission(query, requestedSkill, effort, delivery, false, lease);
+    if (accepted !== null) {
+      void this.#observeSubmission(accepted.actor, accepted.turnId, accepted.conversationId);
+    }
+  }
 
   /** A resume may start the goal's next round server-side: re-read so that turn joins the view. */
   #goalResumed = (): void => {
@@ -811,6 +914,7 @@ export class DlChatFeature extends LightElement {
     effort: AgentEffort | null,
     delivery?: AnswerDelivery,
     independent = false,
+    leaseOverride?: AttachmentLease,
   ): AcceptedSubmission | null {
     // A send while a Run is live is delivered to it, not admitted as a competing Run; the composer
     // only offers that with a delivery. A send with none while a Run is active is a command or a
@@ -835,7 +939,7 @@ export class DlChatFeature extends LightElement {
       return null;
     }
     const conversationId = conversations.answerConversationId;
-    const lease = this.handles.attachments.leaseAll();
+    const lease = leaseOverride ?? this.handles.attachments.leaseAll();
     const submissionId = crypto.randomUUID();
     const turn = optimisticTurn(submissionId, query, lease.items);
     const actor = this.handles.submissions.start({
@@ -966,6 +1070,16 @@ export class DlChatFeature extends LightElement {
       this.handles.conversations.upsertSummary(accepted.conversation);
     }
     const stored = accepted.turn;
+    const intent = actor.getSnapshot().context.intent;
+    const meta = {
+      requestedSkill: intent.requestedSkill ?? null,
+      effort: intent.effort ?? null,
+    };
+    if (meta.requestedSkill !== null || meta.effort !== null) {
+      this.#turnMeta.set(stored.answerRunId, meta);
+      if (stored.turnId) this.#turnMeta.set(stored.turnId, meta);
+      this.#turnMeta.set(turnId, meta);
+    }
     this.#replaceStoredTurn(turnId, stored);
     const following = this.#runController.beginFollow(
       stored.answerRunId,
@@ -1121,6 +1235,7 @@ export class DlChatFeature extends LightElement {
     if (ended) {
       this.#goalBar()?.refresh();
       this.#queueStrip()?.refresh();
+      raise(this, 'dl-run-settled', {runId});
     }
     // Tokens are the chat's own words and draw here; what an open dock reads is what they state.
     if (!statesSomething(events) && !ended) return;
@@ -1164,5 +1279,6 @@ declare global {
     'dl-chat-running-change': CustomEvent<ChatRunningChangeDetail>;
     'dl-chat-memory-operation': CustomEvent<MemoryOperationEvent>;
     'dl-run-activity': CustomEvent<ChatRunActivityDetail>;
+    'dl-run-settled': CustomEvent<ChatRunSettledDetail>;
   }
 }

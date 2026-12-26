@@ -719,6 +719,12 @@ DROVE = (
     "[browser: a person drove this page since your last call | it may have moved, and a form "
     "may hold what they typed; snapshot before acting on what you remember]"
 )
+#: Progress message emitted while a ``browser`` call waits for a person to finish driving.
+WAITING_FOR_TAKEOVER = "Waiting for user takeover to finish..."
+#: How often a waiting ``browser`` call checks whether a person still holds the driving seat.
+_TAKEOVER_POLL_SECONDS = 0.5
+#: Longest a single ``browser`` call waits for human takeover release (aligned with live session cap).
+_TAKEOVER_WAIT_SECONDS = 900.0
 #: Said under the answer of a call that moved this Run's browser to one with a display.
 HEADED = "[browser: headed | this Run's browser moved to one with a display, on the session the last one held]"
 HEADED_CARRIED = (
@@ -812,9 +818,8 @@ class _Call:
 
     async def run(self) -> ToolResult:
         if self._host.browser.taken_over():
-            # A person is driving this Run's browser. The call is refused and the Run goes on:
-            # what they are doing on the page is not the agent's to interrupt (ADR 0032).
-            return ToolResult.text(page_failure("taken_over").public_message, is_error=True)
+            if refused := await self._wait_for_takeover():
+                return refused
         if subject := self._subject():
             await self._runtime.emit_update(ToolResult.text("", subject=subject))
         before = self._host.browser.headed
@@ -833,6 +838,24 @@ class _Call:
             # spent nothing, so the next one that reaches the page still carries the notice.
             result = self._noted(result, DROVE)
         return result
+
+    async def _wait_for_takeover(self) -> ToolResult | None:
+        """Pause while a person holds the browser's driving seat instead of burning LLM turns.
+
+        Emits a clear progress update and polls until takeover ends or the wait bound expires,
+        propagating ``asyncio.CancelledError`` immediately if the Run is cancelled.
+        """
+        await self._runtime.emit_update(
+            ToolResult.text(WAITING_FOR_TAKEOVER, subject=WAITING_FOR_TAKEOVER)
+        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _TAKEOVER_WAIT_SECONDS
+        while self._host.browser.taken_over():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return ToolResult.text(page_failure("taken_over").public_message, is_error=True)
+            await asyncio.sleep(min(_TAKEOVER_POLL_SECONDS, remaining))
+        return None
 
     def _noted(self, result: ToolResult, note: str) -> ToolResult:
         """The answer of a call with one more fact about the browser it was made on."""

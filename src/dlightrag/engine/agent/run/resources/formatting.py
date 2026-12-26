@@ -30,7 +30,11 @@ def format_resource_find(result: ResourceFindResult) -> str:
     if result.rendered:
         header.append("rendered")
     header.append(f"find {result.needle!r}")
-    header.append(f"{found} of {result.total_lines}")
+    if result.looked_at is None:
+        header.append(f"{found} of {result.total_lines}")
+    else:
+        first, last = result.looked_at
+        header.extend((found, f"lines {first}-{last} of {result.total_lines}"))
     if result.extraction_status != "text":
         header.append(f"extraction_status={result.extraction_status}")
     parts = ["[" + " | ".join(header) + "]"]
@@ -39,6 +43,14 @@ def format_resource_find(result: ResourceFindResult) -> str:
         parts.append("No extracted text is not proof that the document is blank.")
     if result.note:
         parts.append(f"[{result.note}]")
+    if result.looked_at and not count:
+        other = result.elsewhere
+        parts.append(
+            f"[{other} line{'s' if other != 1 else ''} elsewhere hold{'' if other != 1 else 's'} it: "
+            "widen offset and limit]"
+            if other
+            else "[no line elsewhere holds it]"
+        )
     if result.lines:
         arguments = f"resource_id={result.resource_id!r}, offset=<line>, limit=<lines>"
         if result.rendered:

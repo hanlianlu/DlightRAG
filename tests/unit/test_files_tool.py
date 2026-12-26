@@ -8,6 +8,7 @@ import pytest
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
+from dlightrag.engine.agent.tools import files
 from dlightrag.engine.agent.tools.files import BashArgs, ReadArgs, bash_tool, read_tool
 from tests.support.host_sandbox import HostEnvironment
 from tests.support.tool_helpers import tool_runtime
@@ -52,6 +53,84 @@ async def test_bash_starts_every_call_in_the_workspace_root(tmp_path: Path) -> N
 
     assert str(env.root) in result.text_content
     assert "scripts" not in result.text_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep absent /dev/null",
+        "printf 'a\\n' | grep -q b",
+        "printf a > x; printf b > y; diff x y",
+        "test -f missing",
+        "true\n[ -d missing ]",
+    ],
+)
+async def test_bash_reads_a_status_of_one_as_the_last_programs_answer(
+    tmp_path: Path, command: str
+) -> None:
+    env, scheduler = _env(tmp_path / "workspace")
+
+    result = await bash_tool(env, scheduler).execute(BashArgs(command=command), tool_runtime())
+
+    assert result.is_error is False, result.text_content
+    assert "exit 1" in result.text_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["false", "cd . && grep absent /dev/null", "grep a missing"])
+async def test_bash_still_reports_a_failure(tmp_path: Path, command: str) -> None:
+    env, scheduler = _env(tmp_path / "workspace")
+
+    result = await bash_tool(env, scheduler).execute(BashArgs(command=command), tool_runtime())
+
+    assert result.is_error is True, result.text_content
+
+
+@pytest.mark.parametrize(
+    ("script", "answer"),
+    [
+        ("egrep a f", True),
+        ("fgrep a f", True),
+        ("rg -n 'a|b' src", True),
+        ("cmp a b;", True),
+        ("LC_ALL=C grep a f 2>&1\n", True),
+        ("grep a f 2>/dev/null | sort | grep b", True),
+        ("cd x && ls\ngrep a f", True),
+        ("# look for it\ngrep '#define' a#b.c  # here\n", True),
+        ("grep -r a \\\n  src", True),
+        ("grep -c '|' table.md; echo ===; grep ';' f", True),
+        ("cat > f <<EOF\nx\nEOF\ngrep a f", True),
+        ("cat f |\n  grep a", True),
+        # another command may have ended the script
+        ("make && cat log | grep error", False),
+        ("make && cat log || grep error log", False),
+        ("make || grep error log", False),
+        ("make &&\ngrep error log", False),
+        ("cd x || { exit 1; }; grep a f", False),
+        ("python3 -c 'raise SystemExit(1)' `echo a | grep a`", False),
+        ("diff <(sort a | uniq) <(sort b)", False),
+        ("grep a f && echo found", False),
+        ("make && test -f out", False),
+        ("test -f x & false", False),
+        ("grep a f; false", False),
+        ("echo a#b; false", False),
+        ("git grep a", False),
+        ("./test", False),
+        ("(cd x; grep a f)", False),
+        ("x=$(false; test -f a)", False),
+        ("if true; then grep a f; fi", False),
+        ("set -e\ncd x\ngrep a f", False),
+        ("cd x || exit 1; grep a f", False),
+        ("grep 'open f", False),
+        ("grep '(' f; false", False),
+        ("", False),
+    ],
+)
+def test_the_status_of_a_script_is_read_from_its_last_simple_command(
+    script: str, answer: bool
+) -> None:
+    assert files._exit_one_is_an_answer(script) is answer
 
 
 @pytest.mark.asyncio

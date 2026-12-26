@@ -601,9 +601,16 @@ class PGAgentSessionRepository:
 
     @asynccontextmanager
     async def _connection(self) -> AsyncIterator[Any]:
-        pool = self._pool if self._pool is not None else await pg_pool.get()
-        async with pool.acquire() as conn:
-            yield conn
+        try:
+            pool = self._pool if self._pool is not None else await pg_pool.get()
+            async with pool.acquire() as conn:
+                yield conn
+        except Exception as exc:
+            if is_transient_postgres_failure(exc):
+                raise TransientDependencyError(
+                    "database", "The operational database is temporarily unavailable"
+                ) from exc
+            raise
 
     async def load(self, session_id: SessionId) -> AgentSessionSnapshot:
         """Fully decode and validate one coherent Session corruption-scrub snapshot."""

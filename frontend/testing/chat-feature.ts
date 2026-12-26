@@ -6,6 +6,7 @@
 import type {AcceptedAnswer, AnswerPresentation, ConversationSummary, ConversationTurn} from '../api/conversations.ts';
 import {defineDesignSystemElements} from '../design-system/index.ts';
 import {AGENT_EFFORT_STORAGE_KEY} from '../lib/agent-effort.ts';
+import {clearAllConversationDrafts} from '../lib/draft-store.ts';
 import {productionHandles} from '../stores/app-handles.ts';
 import '../ui/chat-composer.ts';
 import type {DlChatFeature} from '../ui/chat-feature.ts';
@@ -163,7 +164,7 @@ export function restoreChatFeatureFixtures(): void {
     conversationStore.openNew();
     document.body.replaceChildren();
     // Words a test left in the box would come back in the next composer, and so would its effort.
-    localStorage.removeItem(DRAFT_KEY);
+    clearAllConversationDrafts();
     localStorage.removeItem(AGENT_EFFORT_STORAGE_KEY);
   });
 }

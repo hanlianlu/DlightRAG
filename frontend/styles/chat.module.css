@@ -143,7 +143,8 @@
 
 /* The way into a turn's child agents: a chevron after the words, and while the Run lives a dot
    that pulses like the other progress dots. */
-.runActions .tracesButton {
+.runActions .tracesButton,
+.runActions .copyButton {
   align-items: center;
   display: inline-flex;
   gap: var(--space-inline);
@@ -642,6 +643,20 @@
   color: var(--color-text-muted);
 }
 
+/* Incremental streaming output: preserve line breaks while rendering block and inline Markdown. */
+:global(.stream-tail) {
+  display: block;
+  white-space: pre-wrap;
+}
+
+:global(.stream-tail) > :first-child {
+  margin-top: 0;
+}
+
+:global(.stream-tail) > :last-child {
+  margin-bottom: 0;
+}
+
 /* === Markdown Content (scoped to the Markdown part) === */
 
 /* Keyed on the Markdown part, never on the message body: in chat the body also
@@ -831,8 +846,6 @@
   background: transparent;
 }
 
-}
-
 /* A run of turns a Schedule's Fire made that told the reader nothing: one line that opens a list of
  * one line each, and each line opens on the whole turn. All of it is design-system primitives
  * (`.dl-text-action`, `.dl-list-card`, `.dl-note`); only the line's own layout is drawn here. */
@@ -888,4 +901,6 @@
 
 .quietFull[hidden] {
   display: none;
+}
+
 }

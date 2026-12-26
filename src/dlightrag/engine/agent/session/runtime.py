@@ -2002,8 +2002,16 @@ class AgentSessionRuntime[HostDeltaT]:
             raise TypeError("Compaction action requires CompactionPending")
         try:
             result = await self._effects.compact(view.context, attempt)
-        except OperationEffectFailed:
-            # The Host has ended the Operation with its own outcome: a retry would not change it.
+        except (
+            asyncio.CancelledError,
+            AgentOperationCancelled,
+            SessionLeaseLostError,
+            TransientDependencyError,
+            OperationConflictError,
+            OperationEffectFailed,
+        ):
+            # Cancellation, lease loss, conflicts, dependency outages, and typed Host outcomes
+            # propagate rather than being retried or recorded as compaction failures.
             raise
         except Exception as exc:
             if attempt < state.max_attempts:
@@ -2130,6 +2138,67 @@ class AgentSessionRuntime[HostDeltaT]:
         )
         await self._terminalize(view, terminal, event="operation_cancelled")
 
+    def _open_batch_settlements(
+        self,
+        state: RunOperationState,
+    ) -> list[tuple[ToolBatchItem, ToolResultEntry, AttemptId | None]]:
+        """Build synthetic closure results for any unsettled Tool calls before failing."""
+        batch: ToolBatchPlan | None = None
+        next_index = 0
+        pending_attempts: dict[int, AttemptId] = {}
+        if isinstance(state, ToolBatchReady):
+            batch = state.batch
+            next_index = state.next_source_index
+        elif isinstance(state, ToolEffectPending):
+            batch = state.batch
+            next_index = state.source_index
+            pending_attempts[state.source_index] = state.attempt_id
+            for offset, attempt_id in enumerate(state.concurrent_attempt_ids, start=1):
+                pending_attempts[state.source_index + offset] = attempt_id
+        elif isinstance(state, Cancelling) and state.batch is not None:
+            batch = state.batch
+            next_index = state.next_source_index
+            if state.uncertain_source_index is not None and state.uncertain_attempt_id is not None:
+                pending_attempts[state.uncertain_source_index] = state.uncertain_attempt_id
+                for offset, attempt_id in enumerate(state.concurrent_attempt_ids, start=1):
+                    pending_attempts[state.uncertain_source_index + offset] = attempt_id
+        if batch is None or next_index >= len(batch.items):
+            return []
+        settlements: list[tuple[ToolBatchItem, ToolResultEntry, AttemptId | None]] = []
+        for item in batch.items[next_index:]:
+            if item.disposition != "executable":
+                result = ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome=TOOL_DISPOSITION_OUTCOME[item.disposition],
+                    text=item.synthetic_message,
+                )
+                settlements.append((item, result, None))
+                continue
+            attempt_id = pending_attempts.get(item.source_index)
+            if attempt_id is not None:
+                result = ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="outcome_unknown",
+                    text=(
+                        f'Tool "{item.tool_name}" did not settle: its prior effect may have '
+                        "happened and its outcome is unknown."
+                    ),
+                )
+            else:
+                result = ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="interrupted",
+                    text=(
+                        f'Tool "{item.tool_name}" did not settle: the operation failed before '
+                        "dispatch."
+                    ),
+                )
+            settlements.append((item, result, attempt_id))
+        return settlements
+
     async def _fail(
         self,
         view: OperationView,
@@ -2151,6 +2220,7 @@ class AgentSessionRuntime[HostDeltaT]:
             terminal,
             event="operation_failed",
             session_fault=(detail if kind == "runtime_fault" else None),
+            open_settlements=self._open_batch_settlements(view.state),
         )
 
     async def _terminalize(
@@ -2160,6 +2230,7 @@ class AgentSessionRuntime[HostDeltaT]:
         *,
         event: AgentSessionEventKind,
         session_fault: str | None = None,
+        open_settlements: Sequence[tuple[ToolBatchItem, ToolResultEntry, AttemptId | None]] = (),
     ) -> None:
         snapshot = view.context.snapshot
         lane_record = _require_register(snapshot, LaneState(view.context.lane_id).ref)
@@ -2169,6 +2240,7 @@ class AgentSessionRuntime[HostDeltaT]:
         if lane.active_operation_id != view.context.operation_id.value:
             raise OperationConflictError("Operation no longer owns its Lane")
         state_record = _state_record(snapshot, view.context.operation_id)
+        entries: list[ToolResultMessageEntry] = []
         writes: list[RegisterWrite] = [
             SetRegister(OperationStateRegister(terminal)),
             SetRegister(
@@ -2184,7 +2256,42 @@ class AgentSessionRuntime[HostDeltaT]:
             RegisterExpectation(state_record.ref, state_record.sequence),
             RegisterExpectation(lane_record.ref, lane_record.sequence),
         ]
-        if session_fault is not None:
+        if open_settlements:
+            head_record = _require_register(snapshot, LaneHead(view.context.lane_id, None).ref)
+            parent_id = _lane_head(snapshot, view.context.lane_id).entry_id
+            now = _now()
+            for item, result, attempt_id in open_settlements:
+                entry = ToolResultMessageEntry(
+                    entry_id=item.result_entry_id,
+                    session_id=view.context.session_id,
+                    timestamp=now,
+                    parent_entry_id=parent_id,
+                    result=replace(result, details=None),
+                    intent_id=item.intent_id,
+                    source_index=item.source_index,
+                    contract_version=item.contract_version,
+                    input_schema_digest=item.input_schema_digest,
+                    replay_policy=item.replay_policy,
+                    attempt_id=attempt_id,
+                    effective_input_digest=item.effective_input_digest,
+                )
+                parent_id = entry.entry_id
+                entries.append(entry)
+                if item.intent_id is not None:
+                    args_record = _register(
+                        snapshot, RegisterRef("tool_arguments", item.intent_id.value)
+                    )
+                    if args_record is not None:
+                        writes.append(DeleteRegister(args_record.ref))
+                        expectations.append(
+                            RegisterExpectation(args_record.ref, args_record.sequence)
+                        )
+            writes.append(SetRegister(LaneHead(view.context.lane_id, entries[-1].entry_id)))
+            expectations.append(RegisterExpectation(head_record.ref, head_record.sequence))
+        if (
+            session_fault is not None
+            and _register(snapshot, RegisterRef("session_fault", "session")) is None
+        ):
             fault = SessionFault(session_fault)
             writes.append(SetRegister(fault))
             expectations.append(RegisterExpectation(fault.ref, None))
@@ -2197,10 +2304,27 @@ class AgentSessionRuntime[HostDeltaT]:
         commit = await self._transact(
             view.context.session_id,
             SessionTransaction.from_parts(
+                entries=entries,
                 register_writes=writes,
                 expectations=expectations,
+                advances_durable_progress=False,
             ),
         )
+        for entry, sequence, (item, result, _attempt_id) in zip(
+            entries, commit.appended_sequences, open_settlements, strict=True
+        ):
+            await self._emit_commit(
+                "tool_result_committed",
+                session_id=view.context.session_id,
+                lane_id=view.context.lane_id,
+                operation_id=view.context.operation_id,
+                commit=commit,
+                data={
+                    "entry_id": entry.entry_id.value,
+                    "entry_sequence": sequence,
+                    **_settlement_facts(item, result, None),
+                },
+            )
         await self._emit_commit(
             event,
             session_id=view.context.session_id,

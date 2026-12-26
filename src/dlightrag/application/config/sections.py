@@ -1028,6 +1028,11 @@ class DeploymentSettings(FrozenSettings):
     #: even when this is true; any number of processes may, since the database fences each slot.
     #: The MCP-only service sets this false in Compose, as it does for goal recovery.
     schedules: bool = True
+    #: Whether this process's Run coordinator claims ``answer`` Runs from the queue. Dedicated
+    #: transport processes beside ``dlightrag-api`` (such as ``dlightrag-mcp`` in Compose)
+    #: set this false so they still accept and observe Answer Runs without stealing browser users'
+    #: Answer Runs from the Web/API workers that host live browser previews and SSE streams.
+    claim_answer_runs: bool = True
 
     @field_validator("workspace")
     @classmethod

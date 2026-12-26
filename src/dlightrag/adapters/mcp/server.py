@@ -56,7 +56,10 @@ from dlightrag.application.answer.client_contracts import (
     AnswerAttachmentLink,
     QueryImage,
 )
-from dlightrag.application.answer.service.contracts import ActiveRunLimitError
+from dlightrag.application.answer.service.contracts import (
+    ActiveRunLimitError,
+    DailyTokenLimitError,
+)
 from dlightrag.application.application import Application, ApplicationClosedError
 from dlightrag.application.config.loading import get_config
 from dlightrag.application.config.sections import DlightragConfig
@@ -219,9 +222,9 @@ class DlightRAGMCPServer(MCPServer):
             elif isinstance(inner, RunInputError):
                 logger.warning("MCP tool '%s' rejected: %s", name, inner)
                 text = f"Error [{inner.error_kind}]: {inner.public_message}"
-            elif isinstance(inner, ActiveRunLimitError):
+            elif isinstance(inner, (ActiveRunLimitError, DailyTokenLimitError)):
                 # The caller's own limit: it names its kind as input rejections do, so an agent
-                # can wait for one of its runs to end instead of retrying at once.
+                # can wait for one of its runs to end or its window to clear instead of retrying.
                 logger.warning("MCP tool '%s' rejected: %s", name, inner)
                 text = f"Error [{inner.error_kind}]: {inner}"
             elif isinstance(inner, _REJECTIONS):

@@ -212,11 +212,17 @@ async def finish_fenced_run(
             event_sequence=int(sequence),
         )
 
-    cancelled_result: Mapping[str, object] | None = None
+    cancelled_result: dict[str, object] | None = None
     if isinstance(result, Mapping):
+        preserved: dict[str, object] = {}
         usage = result.get("usage")
         if isinstance(usage, Mapping):
-            cancelled_result = {"usage": dict(usage)}
+            preserved["usage"] = dict(usage)
+        answer = result.get("answer")
+        if isinstance(answer, str) and answer:
+            preserved["answer"] = answer
+        if preserved:
+            cancelled_result = preserved
 
     if withhold_on_cancel and cancel_requested is True:
         return await commit(

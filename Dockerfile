@@ -136,8 +136,9 @@ WORKDIR /app
 
 # Only the node binary is copied, so install the one library it links that the
 # slim base lacks (libatomic1); without it every node process fails to start.
+# curl is the Agent's: its commands may reach public addresses, and the slim base has none.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libatomic1 \
+    && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
 COPY --from=search-tools /search-tools/fd /search-tools/rg /usr/local/bin/

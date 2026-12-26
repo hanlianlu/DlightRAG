@@ -177,3 +177,54 @@ async def test_mcp_oauth_requires_exact_resource_audience(test_config: Dlightrag
 
     assert await verifier.verify_token(matching) is not None
     assert await verifier.verify_token(wrong) is None
+
+
+@pytest.mark.asyncio
+async def test_verify_bearer_token_async_offloads_jwks_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+    import time
+
+    from dlightrag.application.access import authentication as auth_mod
+
+    loop_thread = threading.get_ident()
+    seen_threads: list[int] = []
+    ticks = 0
+
+    class _SlowKey:
+        key = "secret-key-for-test-at-least-32-bytes"
+        algorithm_name = "HS256"
+
+    class _SlowJwkClient:
+        def get_signing_key_from_jwt(self, _token: str) -> _SlowKey:
+            seen_threads.append(threading.get_ident())
+            time.sleep(0.05)
+            return _SlowKey()
+
+    monkeypatch.setattr(auth_mod, "_jwks_client", lambda _url: _SlowJwkClient())
+    token = jwt.encode(
+        {"sub": "bob"},
+        "secret-key-for-test-at-least-32-bytes",
+        algorithm="HS256",
+    )
+    settings = auth_mod.AuthenticationSettings(
+        mode="jwt",
+        jwt_jwks_url="https://idp.example/.well-known/jwks.json",
+    )
+
+    async def ticker() -> None:
+        nonlocal ticks
+        for _ in range(5):
+            await asyncio.sleep(0.005)
+            ticks += 1
+
+    user, _ = await asyncio.gather(
+        auth_mod.verify_bearer_token_async(token, settings),
+        ticker(),
+    )
+
+    assert user.user_id == "bob"
+    assert seen_threads and seen_threads[0] != loop_thread
+    assert ticks == 5

@@ -23,6 +23,7 @@ import json
 import re
 import stat
 import threading
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
@@ -38,6 +39,14 @@ from urllib.parse import unquote
 from defusedxml import ElementTree as DefusedElementTree
 from PIL import Image
 
+from dlightrag.engine.agent.environment.confined_fs import (
+    ConfinedSpecialEntryError,
+    parse_relative_parts,
+    read_confined_file,
+    stat_confined,
+    walk_confined_files,
+)
+from dlightrag.engine.agent.environment.errors import PathRejected
 from dlightrag.engine.agent.run.protected_files import (
     IMAGE_MEDIA,
     OOXML_MEDIA_BY_SUFFIX,
@@ -338,7 +347,7 @@ def prepare_artifact_attachment(
         )
     staged = _validate_file(
         relative,
-        target,
+        artifacts_root,
         limits=limits,
         protected_digests=protected_digests,
         protected_index=protected_index,
@@ -373,7 +382,7 @@ def prepare_artifact_attachment(
             )
         staged_source = _validate_file(
             normalized,
-            source_path,
+            artifacts_root,
             limits=limits,
             protected_digests=protected_digests,
             protected_index=protected_index,
@@ -420,8 +429,8 @@ def artifact_closure(
         if relative in discovered:
             continue
         try:
-            data = (artifacts_root / relative).read_bytes()
-        except OSError:
+            data, _st = read_confined_file(artifacts_root, parse_relative_parts(relative))
+        except OSError, PathRejected:
             continue
         discovered.append(relative)
         suffix = PurePosixPath(relative).suffix.lower()
@@ -629,7 +638,7 @@ def validate_publication(
         try:
             staged = _validate_file(
                 relative,
-                files[relative],
+                artifacts_root,
                 limits=limits,
                 protected_digests=protected_digests,
                 protected_index=protected_index,
@@ -813,21 +822,28 @@ class ArtifactValidationError(ValueError):
 
 
 def _inventory(root: Path, *, limits: PublicationLimits) -> dict[str, Path]:
-    if not root.exists():
+    try:
+        root_st = stat_confined(root.parent, (root.name,))
+    except (PathRejected, OSError) as exc:
+        raise PublicationScanError("Artifact root must be a real directory") from exc
+    if root_st is None:
         return {}
-    if root.is_symlink() or not root.is_dir():
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         raise PublicationScanError("Artifact root must be a real directory")
     workspace_bytes = 0
     files: dict[str, Path] = {}
     workspace = root.parent
-    for path in sorted(workspace.rglob("*")):
-        if path.is_dir() and not path.is_symlink():
-            continue
-        _reject_special(path)
-        size = path.stat().st_size
-        workspace_bytes += size
-        if path.is_relative_to(root):
-            files[path.relative_to(root).as_posix()] = path
+    artifacts_prefix = f"{root.name}/"
+    try:
+        for entry in walk_confined_files(workspace, strict=True, read_data=False):
+            workspace_bytes += entry.size
+            if entry.relative_path.startswith(artifacts_prefix):
+                rel = entry.relative_path[len(artifacts_prefix) :]
+                files[rel] = root / rel
+    except ConfinedSpecialEntryError as exc:
+        raise PublicationScanError("Artifact root contains a symlink or special file") from exc
+    except OSError as exc:
+        raise PublicationScanError("Artifact root contains an unreadable entry") from exc
     if workspace_bytes > limits.workspace_max_bytes:
         raise PublicationScanError(
             f"Agent Workspace exceeds the {limits.workspace_max_bytes}-byte working-set limit"
@@ -899,24 +915,13 @@ def _as_validation_issue() -> Iterator[None]:
 
 def _validate_file(
     relative: str,
-    path: Path,
+    artifacts_root: Path,
     *,
     limits: PublicationLimits,
     protected_digests: Collection[str] = frozenset(),
     protected_index: Callable[[], ProtectedTextIndex] | None = None,
     protected_text_exempt_names: Collection[str] = (),
 ) -> StagedArtifact:
-    try:
-        size = path.stat().st_size
-    except OSError as exc:
-        raise ArtifactValidationError(
-            "unsafe_file", "An Artifact could not be read safely."
-        ) from exc
-    if size > limits.max_file_bytes:
-        raise ArtifactValidationError(
-            "file_too_large",
-            f"Artifact {Path(relative).name} exceeds {limits.max_file_bytes} bytes.",
-        )
     suffix = PurePosixPath(relative).suffix.casefold()
     declared = _MEDIA_BY_EXTENSION.get(suffix)
     if declared is None:
@@ -924,11 +929,21 @@ def _validate_file(
     else:
         media_type, capability = declared
     try:
-        content = path.read_bytes()
-    except OSError as exc:
+        content, _st = read_confined_file(
+            artifacts_root,
+            parse_relative_parts(relative),
+            max_bytes=limits.max_file_bytes,
+        )
+    except (OSError, PathRejected) as exc:
         raise ArtifactValidationError(
             "unsafe_file", "An Artifact could not be read safely."
         ) from exc
+    if len(content) > limits.max_file_bytes:
+        raise ArtifactValidationError(
+            "file_too_large",
+            f"Artifact {Path(relative).name} exceeds {limits.max_file_bytes} bytes.",
+        )
+    size = len(content)
     source_digest = hashlib.sha256(content).hexdigest()
     source_size_bytes = len(content)
     if source_digest in protected_digests:
@@ -1182,9 +1197,19 @@ def _invalid_reference_id(raw: str, *, parent: str | None) -> str:
 
 
 def _safe_filename(relative: str) -> str:
-    name = PurePosixPath(relative).name.strip().replace("\x00", "")
-    name = re.sub(r"[^A-Za-z0-9._ -]+", "_", name).strip(" .")
-    return name[:180] or "artifact"
+    name = unicodedata.normalize("NFC", PurePosixPath(relative).name).strip().replace("\x00", "")
+    parts: list[str] = []
+    prev_unsafe = False
+    for ch in name:
+        category = unicodedata.category(ch)
+        if ch in "._ -" or category[0] in {"L", "M", "N"}:
+            parts.append(ch)
+            prev_unsafe = False
+        elif not prev_unsafe:
+            parts.append("_")
+            prev_unsafe = True
+    cleaned = "".join(parts).strip(" .")
+    return cleaned[:180] or "artifact"
 
 
 def _safe_issue_text(value: str) -> str:
@@ -1220,17 +1245,6 @@ def _dedupe_issues(issues: Sequence[ArtifactIssue]) -> list[ArtifactIssue]:
             seen.add(key)
             result.append(issue)
     return result
-
-
-def _reject_special(path: Path) -> None:
-    if path.is_symlink():
-        raise PublicationScanError("Artifact root contains a symlink")
-    try:
-        mode = path.lstat().st_mode
-    except OSError as exc:
-        raise PublicationScanError("Artifact root contains an unreadable entry") from exc
-    if not stat.S_ISREG(mode):
-        raise PublicationScanError("Artifact root contains a special file")
 
 
 __all__ = [

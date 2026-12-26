@@ -45,6 +45,7 @@ from dlightrag.application.answer.execution.input import AnswerRunRequest
 from dlightrag.application.answer.service.contracts import (
     ActiveRunLimitError,
     AnswerRequest,
+    DailyTokenLimitError,
     StartedBy,
 )
 from dlightrag.application.answer.service.runs import AnswerRuns
@@ -141,6 +142,15 @@ class GoalRoundTurns(Protocol):
     async def continue_session_goal(self, *, owner_id: str, session_id: str) -> bool: ...
 
 
+class GoalRoundBudgetCheck(Protocol):
+    """Check whether a Schedule-owned Goal may spend another round within its daily ceiling.
+
+    Returns a human-readable block reason when exhausted, or ``None`` when the round may run.
+    """
+
+    async def __call__(self, *, owner_id: str, goal_id: str) -> str | None: ...
+
+
 class GoalRoundDriver:
     """Continue a durable active goal after one Run settles; never retry a failed round."""
 
@@ -151,12 +161,18 @@ class GoalRoundDriver:
         answers: AnswerRuns,
         runs: RunService,
         round_turns: GoalRoundTurns | None = None,
+        schedule_budget_check: GoalRoundBudgetCheck | None = None,
     ) -> None:
         self._goals = goals
         self._answers = answers
         self._runs = runs
         self._round_turns = round_turns
+        self._schedule_budget_check = schedule_budget_check
         self._deliver_pending: Callable[[str, str], Awaitable[bool]] | None = None
+
+    def bind_schedule_budget_check(self, check: GoalRoundBudgetCheck) -> None:
+        """Attach the Schedule daily-token budget check after composition constructs both sides."""
+        self._schedule_budget_check = check
 
     def bind_pending_delivery(self, deliver: Callable[[str, str], Awaitable[bool]]) -> None:
         """Attach the one next-turn delivery path, so a resumed goal's round moves at once."""
@@ -286,6 +302,16 @@ class GoalRoundDriver:
         except WorkspaceAccessRevokedError as refusal:
             await self._release(owner_id, session_id, "", started)
             await self._block_access_lost(owner_id, session_id, started, refusal)
+            return False
+        except DailyTokenLimitError as limit:
+            await self._release(owner_id, session_id, "", started)
+            await self._block_budget_exhausted(
+                owner_id=owner_id,
+                session_id=session_id,
+                run_id="",
+                goal=started,
+                reason=str(limit),
+            )
             return False
         except Exception:
             await self._release(owner_id, session_id, "", started)
@@ -568,6 +594,27 @@ class GoalRoundDriver:
                 owner_id=owner_id, session_id=session_id, run_id=view.run_id, goal=current
             )
             return False
+        if self._schedule_budget_check is not None:
+            try:
+                budget_reason = await self._schedule_budget_check(
+                    owner_id=owner_id, goal_id=current.id
+                )
+            except Exception:
+                logger.warning(
+                    "Could not check Schedule daily token budget for goal %s",
+                    current.id,
+                    exc_info=True,
+                )
+                return False
+            if budget_reason is not None:
+                await self._block_budget_exhausted(
+                    owner_id=owner_id,
+                    session_id=session_id,
+                    run_id=view.run_id,
+                    goal=current,
+                    reason=budget_reason,
+                )
+                return False
         round_number = current.rounds_started + 1
         workspaces = tuple(
             str(item) for item in (workspaces or view.request.get("workspaces") or ())
@@ -697,6 +744,16 @@ class GoalRoundDriver:
             await self._release(owner_id, session_id, view.run_id, started)
             await self._block_access_lost(owner_id, session_id, started, refusal)
             return False
+        except DailyTokenLimitError as limit:
+            await self._release(owner_id, session_id, view.run_id, started)
+            await self._block_budget_exhausted(
+                owner_id=owner_id,
+                session_id=session_id,
+                run_id=view.run_id,
+                goal=started,
+                reason=str(limit),
+            )
+            return False
         except ActiveRunLimitError, RunAdmissionLimitExceededError, SessionWorkBusyError:
             # A transient refusal costs the goal its admission but not a round: give it back so
             # the next settlement (or a human turn) can try again from the durable row.
@@ -770,6 +827,30 @@ class GoalRoundDriver:
         except Exception:
             logger.warning(
                 "Could not block goal %s after its workspaces were refused", goal.id, exc_info=True
+            )
+
+    async def _block_budget_exhausted(
+        self, *, owner_id: str, session_id: str, run_id: str, goal: Goal, reason: str
+    ) -> None:
+        """Block an active goal whose Schedule or per-owner daily token budget is exhausted."""
+        try:
+            current = await self._goals.get(owner_id=owner_id, session_id=session_id)
+            if current is None or current.id != goal.id:
+                return
+            await self._goals.block_budget_limit(
+                owner_id=owner_id,
+                session_id=session_id,
+                run_id=run_id,
+                goal_id=current.id,
+                revision=current.revision,
+                reason=reason,
+            )
+            logger.warning("Goal %s was blocked on token budget: %s", goal.id, reason)
+        except Exception:
+            logger.warning(
+                "Could not mark goal %s blocked after token budget exhaustion",
+                goal.id,
+                exc_info=True,
             )
 
     async def _block_at_cap(

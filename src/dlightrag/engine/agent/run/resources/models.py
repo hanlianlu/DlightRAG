@@ -195,7 +195,9 @@ class ResourceReadResult:
 class ResourceFindResult:
     """The lines of a Resource's text that hold a literal: a few of them, and how many there are.
 
-    It locates and is never evidence: what to cite is read with ``offset``.
+    It locates and is never evidence: what to cite is read with ``offset``. ``looked_at`` is the
+    first and last line searched when the search named lines, ``matching_lines`` counts within
+    them, and ``elsewhere`` the matching lines outside them.
     """
 
     resource_id: str
@@ -204,6 +206,8 @@ class ResourceFindResult:
     matching_lines: int
     total_lines: int
     extraction_status: str
+    looked_at: tuple[int, int] | None = None
+    elsewhere: int = 0
     note: str | None = None
     rendered: bool = False
 

@@ -73,7 +73,7 @@
     background: var(--color-action-bg);
     border: 1px solid var(--color-action-border);
     border-radius: var(--radius-control);
-    color: var(--color-text-primary);
+    color: var(--color-on-action);
     cursor: pointer;
     font: inherit;
     padding: var(--space-tight) var(--space-inline);

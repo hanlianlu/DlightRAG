@@ -226,6 +226,15 @@
     padding-top: var(--space-component);
   }
 
+  .readOnlyRow {
+    align-items: center;
+    border-top: 1px solid var(--color-border-subtle);
+    display: grid;
+    gap: var(--space-tight);
+    grid-template-columns: 1fr auto;
+    padding-top: var(--space-component);
+  }
+
   /* One stated header: its name, its value, and the way to drop it. */
   .headerRow {
     align-items: center;

@@ -49,14 +49,21 @@ class _SdkStream:
             raise self.close_error
 
 
-def _openai_chunk() -> Any:
+def _openai_events() -> tuple[Any, ...]:
     delta = SimpleNamespace(content="partial", model_extra=None, tool_calls=None)
-    return SimpleNamespace(usage=None, choices=[SimpleNamespace(finish_reason=None, delta=delta)])
+    final = SimpleNamespace(content=None, model_extra=None, tool_calls=None)
+    return (
+        SimpleNamespace(usage=None, choices=[SimpleNamespace(finish_reason=None, delta=delta)]),
+        SimpleNamespace(usage=None, choices=[SimpleNamespace(finish_reason="stop", delta=final)]),
+    )
 
 
-def _anthropic_chunk() -> Any:
+def _anthropic_events() -> tuple[Any, ...]:
     delta = SimpleNamespace(type="text_delta", text="partial")
-    return SimpleNamespace(type="content_block_delta", index=0, delta=delta)
+    return (
+        SimpleNamespace(type="content_block_delta", index=0, delta=delta),
+        SimpleNamespace(type="message_stop"),
+    )
 
 
 def _gemini_events() -> tuple[Any, ...]:
@@ -79,10 +86,10 @@ def _provider_with_stream(name: str) -> tuple[CompletionProvider, _SdkStream, Ma
     provider = get_provider(name, api_key="test-key")
     client = MagicMock()
     if name == "openai":
-        stream = _SdkStream(_openai_chunk())
+        stream = _SdkStream(*_openai_events())
         client.chat.completions.create = AsyncMock(return_value=stream)
     elif name == "anthropic":
-        stream = _SdkStream(_anthropic_chunk())
+        stream = _SdkStream(*_anthropic_events())
         client.messages.create = AsyncMock(return_value=stream)
     else:
         stream = _SdkStream(*_gemini_events())

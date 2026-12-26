@@ -142,7 +142,7 @@ _LOAD_SKILL_PROCEDURE = (
 #: three. ``_MAX_KIT_DIRECTORIES`` is the walk's own bound: a directory exists to hold files, and
 #: this is what stops a tree of empty ones, which the file count never sees, from being walked
 #: without end.
-_MAX_KIT_FILES = 128
+_MAX_KIT_FILES = 256
 _MAX_KIT_FILE_BYTES = 8 * 1024 * 1024
 _MAX_KIT_BYTES = 32 * 1024 * 1024
 _MAX_KIT_DEPTH = 3

@@ -343,6 +343,38 @@
     padding-inline-end: var(--space-tight);
 }
 
+:global(.conversation-search) {
+    align-items: center;
+    display: flex;
+    flex: 0 0 auto;
+    margin: var(--space-inline) var(--space-component) 0;
+    position: relative;
+}
+
+:global(.conversation-search-icon) {
+    color: var(--color-text-subtle);
+    display: inline-flex;
+    inset-inline-start: var(--space-tight);
+    pointer-events: none;
+    position: absolute;
+}
+
+:global(.conversation-search-input) {
+    font-size: var(--font-size-detail);
+    padding-inline: calc(var(--space-related) + var(--space-tight)) calc(var(--size-button) + var(--space-inline));
+    width: 100%;
+}
+
+:global(.conversation-search-input::-webkit-search-cancel-button) {
+    appearance: none;
+    display: none;
+}
+
+:global(.conversation-search-clear) {
+    inset-inline-end: var(--space-3xs);
+    position: absolute;
+}
+
 :global(.conversation-bulk-bar) {
     flex: 0 0 auto;
     padding: var(--space-tight) var(--space-component) 0;

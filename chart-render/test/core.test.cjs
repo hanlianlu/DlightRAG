@@ -605,3 +605,20 @@ test('legend icons align to each series plotted marker instead of forcing roundR
     ['circle', 'rect', 'triangle', 'diamond'],
   );
 });
+
+test('a context series takes the muted ink, no colour of the palette and no marker of the lines', () => {
+  const lines = ['S1', 'S2', 'S3'].map((name) => ({type: 'line', name, data: [1, 2]}));
+  const {option} = plan(
+    chart({
+      xAxis: {type: 'category', data: ['A', 'B']},
+      yAxis: {type: 'value'},
+      series: [...lines, {type: 'line', name: 'class', context: true, areaStyle: {opacity: 0.2}, data: [3, 4]}],
+    }),
+  );
+  const ink = themes.categorical.textStyle.color;
+  const band = option.series.at(-1);
+  assert.deepEqual([band.itemStyle.color, band.lineStyle.color, band.areaStyle.color], [ink, ink, ink]);
+  assert.equal('context' in band, false);
+  // three lines of its own are under the four from which lines get a dash and a marker each
+  assert.equal(option.series[0].lineStyle.type, undefined);
+});

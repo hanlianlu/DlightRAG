@@ -44,6 +44,7 @@ from dlightrag.application.answer.service.contracts import (
     AnswerHistoryResource,
     AnswerRequest,
     AnswerRunAcceptor,
+    DailyTokenLimitError,
     RunResourceDescriptor,
     StartedBy,
 )
@@ -154,7 +155,7 @@ class NoticeRaiser(Protocol):
 #: What stops a turn from starting because a limit is full, so that it waits for a place instead of failing: the
 #: owner's own limit of working Answers (a Runtime Policy) and the deployment's cap on a lane's Runs. Either way
 #: the next one would meet the same limit, so a look stops at the first.
-_LIMITS = (ActiveRunLimitError, RunAdmissionLimitExceededError)
+_LIMITS = (ActiveRunLimitError, DailyTokenLimitError, RunAdmissionLimitExceededError)
 
 
 #: How many of an owner's conversations one page of a look at the turns nobody started reads, the one that

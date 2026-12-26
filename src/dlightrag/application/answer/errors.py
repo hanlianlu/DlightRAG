@@ -40,6 +40,7 @@ ANSWER_RESOURCE_INVALID = "answer_resource_invalid"
 UNSUPPORTED_ATTACHMENT_TYPE = "unsupported_attachment_type"
 UNSUPPORTED_RESOURCE_CAPABILITY = "unsupported_resource_capability"
 ACTIVE_RUN_LIMIT = "active_run_limit"
+OWNER_DAILY_TOKEN_LIMIT_EXCEEDED = "owner_daily_token_limit"  # noqa: S105 - LLM token budget key, not a secret
 SESSION_BUSY = "session_busy"
 
 #: What a caller who holds as many Answers in progress as the `active_answer_runs` policy lets
@@ -47,6 +48,13 @@ SESSION_BUSY = "session_busy"
 ACTIVE_RUN_LIMIT_MESSAGE = (
     "You have as many answers in progress as you may run at once. "
     "Wait for one to finish or stop one, then try again."
+)
+
+#: What a caller whose rolling 24-hour token spend reached the `owner_daily_token_limit` policy
+#: is told, on every surface.
+OWNER_DAILY_TOKEN_LIMIT_MESSAGE = (
+    "You have reached your daily token limit for answers. "  # noqa: S105 - LLM token budget copy
+    "Wait for the rolling 24-hour window to clear, then try again."
 )
 
 #: What a caller is told when this answer lost the Session's agent lane to another answer. It is
@@ -148,6 +156,8 @@ def public_answer_failure(exc: BaseException) -> tuple[str, str]:
 __all__ = [
     "ACTIVE_RUN_LIMIT",
     "ACTIVE_RUN_LIMIT_MESSAGE",
+    "OWNER_DAILY_TOKEN_LIMIT_EXCEEDED",
+    "OWNER_DAILY_TOKEN_LIMIT_MESSAGE",
     "ANSWER_COMPACTION_FAILED",
     "ANSWER_COMPACTION_FAILED_MESSAGE",
     "ANSWER_CONTEXT_OVERFLOW",

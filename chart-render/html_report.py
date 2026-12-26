@@ -823,9 +823,12 @@ def _check_wiring(report: _Report, chart: _Chart) -> None:
 
 
 def _expanded_series(chart: _Chart) -> int:
+    "How many series the palette has to tell apart: a `context` one takes none of its colours."
     rows = chart.rows
     count = 0
     for entry in chart.series:
+        if entry.get("context") is True:
+            continue
         by = entry.get("seriesBy")
         if isinstance(by, str):
             order = entry.get("seriesOrder")

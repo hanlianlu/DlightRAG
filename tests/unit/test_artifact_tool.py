@@ -945,3 +945,40 @@ async def test_a_zip_carrying_the_sealed_case_is_exempt_for_that_member(tmp_path
 
     assert result.is_error is False, result.text_content
     assert "attached delivery.zip" in result.text_content
+
+
+def test_safe_filename_preserves_utf8_and_strips_unsafe_characters() -> None:
+    from dlightrag.agent_modules.artifacts.publication import _safe_filename
+
+    assert _safe_filename("报告.pdf") == "报告.pdf"
+    assert _safe_filename("docs/财务 报告-2026.pdf") == "财务 报告-2026.pdf"
+    assert _safe_filename("../escape/日本語_レポート.csv") == "日本語_レポート.csv"
+    assert _safe_filename('bad\u202ename";\r\n.txt') == "bad_name_.txt"
+    assert _safe_filename("...") == "artifact"
+
+
+def test_artifact_response_emits_rfc5987_utf8_header_and_svg_csp_with_parameters() -> None:
+    from dlightrag.adapters.http.artifact_delivery import INERT_SVG_CSP, artifact_response
+
+    media_type, headers = artifact_response(
+        {"media_type": "application/pdf", "filename": "报告.pdf"},
+        download=False,
+        content_range=None,
+    )
+    assert media_type == "application/pdf"
+    disposition = headers["Content-Disposition"]
+    # Must encode cleanly as latin-1 for Starlette/ASGI HTTP headers.
+    disposition.encode("latin-1")
+    assert (
+        disposition == "inline; filename=\"artifact.pdf\"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf"
+    )
+
+    svg_type, svg_headers = artifact_response(
+        {"media_type": "image/svg+xml; charset=utf-8", "filename": "图表.svg"},
+        download=False,
+        content_range=None,
+    )
+    assert svg_type == "image/svg+xml; charset=utf-8"
+    assert svg_headers["Content-Security-Policy"] == INERT_SVG_CSP
+    svg_headers["Content-Disposition"].encode("latin-1")
+    assert "filename*=UTF-8''%E5%9B%BE%E8%A1%A8.svg" in svg_headers["Content-Disposition"]

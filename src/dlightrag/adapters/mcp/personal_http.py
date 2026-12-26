@@ -24,6 +24,7 @@ from dlightrag.application.connections.models import (
     ConnectionsError,
     CredentialAccess,
     McpDiscovery,
+    RemoteToolError,
     UnsupportedResultError,
 )
 from dlightrag.application.connections.policy import ConnectionPolicy, StatedHeaders
@@ -42,6 +43,7 @@ _EXCHANGE_LOG_LIMIT = 12
 # remote can state without turning a listing into a payload.
 _MAX_CURSOR_CHARS = 2048
 _MAX_RESOURCE_URI_CHARS = 4096
+_MAX_REMOTE_ERROR_CHARS = 2000
 
 _PRIVATE_SESSION = ContextVar("private_mcp_session", default=False)
 
@@ -62,6 +64,34 @@ def _unsupported_result(exc: BaseException) -> UnsupportedResultError | None:
             if (found := _unsupported_result(inner)) is not None:
                 return found
     return None
+
+
+def _remote_tool_error(exc: BaseException) -> RemoteToolError | None:
+    """Find a remote tool-level error an SDK task group may have wrapped in a group."""
+    if isinstance(exc, RemoteToolError):
+        return exc
+    if isinstance(exc, BaseExceptionGroup):
+        for inner in exc.exceptions:
+            if (found := _remote_tool_error(inner)) is not None:
+                return found
+    return None
+
+
+def _sanitize_remote_error(parts: Sequence[str], *, access: CredentialAccess | None) -> str:
+    """Bound, redact, and strip control characters from remote ``isError`` text."""
+    text = "\n".join(parts)
+    if access is not None:
+        secret = access.token.get_secret_value()
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    cleaned = "".join(
+        ch
+        for ch in text
+        if ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127 and not (128 <= ord(ch) <= 159))
+    ).strip()
+    if len(cleaned) > _MAX_REMOTE_ERROR_CHARS:
+        return cleaned[: _MAX_REMOTE_ERROR_CHARS - 1].rstrip() + "…"
+    return cleaned
 
 
 def _leaf_failures(exc: BaseException) -> list[BaseException]:
@@ -454,21 +484,26 @@ class PersonalMcpClient:
                 )
                 if len(result.content) > policy.max_result_parts:
                     raise ConnectionsError("MCP result part quota exceeded")
-                if result.is_error:
-                    # Remote errors may echo bearer values or private diagnostics.
-                    raise ConnectionsError("MCP remote tool failed")
                 text = [part.text for part in result.content if isinstance(part, types.TextContent)]
-                if len(text) < len(result.content):
+                if result.is_error:
+                    # Surface bounded, redacted remote error text so the model can recover
+                    # from parameter or lookup mistakes instead of seeing an unknown outcome.
+                    raise RemoteToolError(_sanitize_remote_error(text, access=access))
+                non_text = [
+                    part for part in result.content if not isinstance(part, types.TextContent)
+                ]
+                if (
+                    non_text
+                    and not any(part.strip() for part in text)
+                    and result.structured_content is None
+                ):
                     raise UnsupportedResultError(
-                        tuple(
-                            dict.fromkeys(
-                                part.type
-                                for part in result.content
-                                if not isinstance(part, types.TextContent)
-                            )
-                        )
+                        tuple(dict.fromkeys(part.type for part in non_text))
                     )
                 content = _render_tool_text(text, result.structured_content)
+                if non_text:
+                    omission_note = f"[omitted {len(non_text)} non-text content item(s)]"
+                    content = f"{content}\n{omission_note}" if content else omission_note
                 if access is not None:
                     content = content.replace(access.token.get_secret_value(), "[redacted]")
                 if len(content.encode()) > policy.max_result_bytes:
@@ -477,6 +512,8 @@ class PersonalMcpClient:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if (remote_err := _remote_tool_error(exc)) is not None:
+                raise remote_err from None
             if (unsupported := _unsupported_result(exc)) is not None:
                 raise unsupported from None
             if transport.authentication_failed:
@@ -702,13 +739,20 @@ class PersonalMcpClient:
                                 types.ListToolsResult,
                             )
                             for tool in page.tools:
-                                tools.append(
-                                    {
-                                        "name": tool.name,
-                                        "description": tool.description or "",
-                                        "input_schema": tool.input_schema,
-                                    }
+                                entry: dict[str, Any] = {
+                                    "name": tool.name,
+                                    "description": tool.description or "",
+                                    "input_schema": tool.input_schema,
+                                }
+                                annotations = getattr(tool, "annotations", None)
+                                read_only_hint = (
+                                    getattr(annotations, "read_only_hint", None)
+                                    if annotations is not None
+                                    else None
                                 )
+                                if isinstance(read_only_hint, bool):
+                                    entry["read_only_hint"] = read_only_hint
+                                tools.append(entry)
                             if len(tools) > policy.max_tools:
                                 raise ConnectionsError("MCP tool quota exceeded")
                             cursor = page.next_cursor

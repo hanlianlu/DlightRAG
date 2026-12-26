@@ -262,6 +262,8 @@ def make_resource_reader(
                     resource_id,
                     request.find,
                     max_window_tokens=max_window_tokens,
+                    offset=request.offset,
+                    limit=request.limit,
                     rendered=request.rendered,
                     effect_owner=_effect_owner(runtime),
                 )

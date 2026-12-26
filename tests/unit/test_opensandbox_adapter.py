@@ -48,8 +48,20 @@ def test_every_profile_denies_the_non_public_floor_ahead_of_everything_else(prof
 
     floor = [rule.target for rule in (policy.egress or []) if rule.action == "deny"]
     assert floor == list(NON_PUBLIC_DENY)
-    # The metadata address, the Docker host's ranges and IPv6 unique-local are all in the floor.
-    for target in ("169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"):
+    # The metadata address, the Docker host's ranges and every non-public IPv6 range are in the floor.
+    for target in (
+        "169.254.0.0/16",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "::/128",
+        "::1/128",
+        "::ffff:0:0/96",
+        "64:ff9b::/96",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    ):
         assert target in floor
     # Every deny rule comes before any allow rule, so an allowed name that resolves to a private
     # address is still refused.

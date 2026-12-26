@@ -1423,7 +1423,11 @@ class TestAnthropicProvider:
                 type="content_block_delta",
                 delta=SimpleNamespace(type="text_delta", text="hi"),
             )
-            yield SimpleNamespace(type="message_delta", usage=SimpleNamespace(output_tokens=6))
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+                usage=SimpleNamespace(output_tokens=6),
+            )
 
         with patch("dlightrag.engine.ai.providers.anthropic_native.AsyncAnthropic") as MockSDK:
             MockSDK.return_value.messages.create = AsyncMock(return_value=fake_stream())
@@ -1453,6 +1457,7 @@ class TestAnthropicProvider:
                 type="content_block_delta",
                 delta=SimpleNamespace(type="text_delta", text="answer"),
             )
+            yield SimpleNamespace(type="message_stop")
 
         messages = [
             {
@@ -2319,7 +2324,7 @@ class TestOpenAICompatibleProvider:
     async def test_complete_tool_turn_streaming_publishes_reasoning_deltas(self):
         p = get_provider("openai", api_key="test-key")
 
-        def chunk(*, content: str | None, reasoning: str | None):
+        def chunk(*, content: str | None, reasoning: str | None, finish_reason: str | None = None):
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
@@ -2330,7 +2335,7 @@ class TestOpenAICompatibleProvider:
                             ),
                             tool_calls=None,
                         ),
-                        finish_reason=None,
+                        finish_reason=finish_reason,
                     )
                 ],
                 usage=None,
@@ -2339,7 +2344,7 @@ class TestOpenAICompatibleProvider:
         async def fake_stream():
             yield chunk(content=None, reasoning="Think ")
             yield chunk(content=None, reasoning="again.")
-            yield chunk(content="Answer", reasoning=None)
+            yield chunk(content="Answer", reasoning=None, finish_reason="stop")
             yield SimpleNamespace(choices=[], usage=None)
 
         emitted_text: list[str] = []
@@ -2376,7 +2381,12 @@ class TestOpenAICompatibleProvider:
                 usage=None,
             )
             yield SimpleNamespace(
-                choices=[SimpleNamespace(delta=SimpleNamespace(content="llo", model_extra=None))],
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="llo", model_extra=None),
+                        finish_reason="stop",
+                    )
+                ],
                 usage=None,
             )
             # Final usage-only chunk (empty choices), as sent with include_usage.
@@ -2412,7 +2422,12 @@ class TestOpenAICompatibleProvider:
 
         async def _fake_stream():
             yield SimpleNamespace(
-                choices=[SimpleNamespace(delta=SimpleNamespace(content="hi", model_extra=None))],
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="hi", model_extra=None),
+                        finish_reason="stop",
+                    )
+                ],
                 usage=None,
             )
 
@@ -2470,7 +2485,12 @@ class TestOpenAICompatibleProvider:
 
         async def _fake_stream():
             yield SimpleNamespace(
-                choices=[SimpleNamespace(delta=SimpleNamespace(content="hi", model_extra=None))],
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="hi", model_extra=None),
+                        finish_reason="stop",
+                    )
+                ],
                 usage=None,
             )
 
@@ -2506,7 +2526,12 @@ class TestOpenAICompatibleProvider:
 
         async def _fake_stream():
             yield SimpleNamespace(
-                choices=[SimpleNamespace(delta=SimpleNamespace(content="hi", model_extra=None))],
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="hi", model_extra=None),
+                        finish_reason="stop",
+                    )
+                ],
                 usage=None,
             )
 
@@ -2689,9 +2714,9 @@ class TestOpenAICompatibleProvider:
         p = get_provider("openai", api_key="test-key")
 
         async def fake_stream():
-            for text in ["hel", "lo"]:
+            for text, finish in (("hel", None), ("lo", "stop")):
                 chunk = MagicMock()
-                chunk.choices = [MagicMock(delta=MagicMock(content=text))]
+                chunk.choices = [MagicMock(delta=MagicMock(content=text), finish_reason=finish)]
                 yield chunk
 
         with patch.object(p, "_get_client") as mock_client:
@@ -2706,10 +2731,13 @@ class TestOpenAICompatibleProvider:
         p = get_provider("openai", api_key="test-key")
 
         async def fake_stream():
-            for text in ("final ", "answer"):
+            for text, finish in (("final ", None), ("answer", "stop")):
                 yield SimpleNamespace(
                     choices=[
-                        SimpleNamespace(delta=SimpleNamespace(content=text, model_extra=None))
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content=text, model_extra=None),
+                            finish_reason=finish,
+                        )
                     ],
                     usage=None,
                 )

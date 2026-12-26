@@ -189,6 +189,15 @@ test('done settles succeeded, cancelled, and malformed payloads', () => {
   const cancelled = applyAnswerEvent(turn(), {kind: 'done', payload: {status: 'cancelled'}}, 1000);
   assert.equal(cancelled.state, 'cancelled');
 
+  const cancelledWithPartial = applyAnswerEvent(
+    turn({streamText: 'Partial streamed text'}),
+    {kind: 'done', payload: {status: 'cancelled', presentation: doneFrame.presentation}},
+    1000,
+  );
+  assert.equal(cancelledWithPartial.state, 'cancelled');
+  assert.equal(cancelledWithPartial.presentation?.answerText, 'Revenue increased [1].');
+  assert.equal(cancelledWithPartial.streamText, 'Revenue increased [1].');
+
   const malformed = applyAnswerEvent(turn(), {kind: 'done', payload: {status: 'running'}}, 1000);
   assert.equal(malformed.state, 'failed');
 

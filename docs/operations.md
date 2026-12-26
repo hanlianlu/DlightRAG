@@ -579,8 +579,8 @@ tools.
   (`docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'`)
   ([the trade-off](security.md#answer-resources-and-execution)).
 - **The image.** Sandboxes are created from `dlightrag:local`, so `docker compose build`
-  is the only build step: the image has `rg`, `fd`, `uv` and the application's interpreter,
-  packages and chart commands. The venv is read-only and has no `pip`; a Run installs a
+  is the only build step: the image has `rg`, `fd`, `uv`, `curl` and the application's
+  interpreter, packages and chart commands. The venv is read-only and has no `pip`; a Run installs a
   library with `uv` into its workspace, which needs egress to the package index
   ([Egress](#egress)). A source checkout needs `rg` and `fd` on `PATH` for the `grep` and
   `find` tool tests: `scripts/install-search-tools.sh` on Linux, `brew install ripgrep fd`

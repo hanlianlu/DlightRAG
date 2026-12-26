@@ -1709,7 +1709,7 @@ def test_required_reads_that_an_activation_record_cannot_hold_are_not_served(
 
 @pytest.mark.asyncio
 async def test_publication_holds_the_documents_to_the_bounds_of_a_kit(tmp_path: Path) -> None:
-    files = {f"references/{n}.md": "x" for n in range(130)}
+    files = {f"references/{n}.md": "x" for n in range(258)}
 
     result = await publish_skill_tool(tmp_path / "owner").execute(
         PublishSkillInput(
@@ -2031,3 +2031,92 @@ def test_two_served_builtin_skills_may_not_declare_the_same_sealed_name(tmp_path
 
     with pytest.raises(ValueError, match="both declare the sealed artifact"):
         SkillCatalog.discover(builtin_root=builtin, owner_root=tmp_path / "none")
+
+
+@pytest.mark.asyncio
+async def test_skills_module_gates_publish_tools_to_person_started_and_honors_pin_on_restore(
+    tmp_path: Path,
+) -> None:
+    from dlightrag.agent_modules.skills.module import SKILL_PUBLISH_PIN, SkillsModule
+    from dlightrag.engine.agent.run.contract import Accepted, Door, RunServices, Shape
+    from dlightrag.engine.agent.session.plan import AgentRunPlan
+
+    global_root = tmp_path / "global"
+    _skill(global_root, "review", name="review", description="global", body="GLOBAL")
+    factory = SkillsBundleFactory(global_root=global_root, owner_root=tmp_path / "owners")
+    module = SkillsModule(factory)
+    parent_shape = Shape(held=frozenset(), child=False)
+
+    # Person-started Run gets both load and publish tools.
+    person_door = Door(
+        owner_id="alice",
+        caller=None,
+        person_started=True,
+        web_search=False,
+        model_guidance="",
+        egress="open",
+    )
+    person_adm = await module.admit(person_door)
+    assert person_adm.pin is not None
+    assert person_adm.pin.load is True and person_adm.pin.publish is True
+    assert person_adm.stored[SKILL_PUBLISH_PIN] is True
+    person_declared = {
+        t.declaration.name for t in module.declare(person_adm.pin, parent_shape).tools
+    }
+    assert {
+        "load_skill",
+        "materialize_skill",
+        "publish_skill",
+        "delete_skill",
+        "set_skill_enabled",
+    } <= person_declared
+
+    # Unattended Schedule/Goal Run gets load + materialize, NEVER publish/delete/toggle.
+    unattended_door = Door(
+        owner_id="alice",
+        caller=None,
+        person_started=False,
+        web_search=False,
+        model_guidance="",
+        egress="open",
+        continuation_kind="goal_round",
+        goal_id="goal-1",
+    )
+    unattended_adm = await module.admit(unattended_door)
+    assert unattended_adm.pin is not None
+    assert unattended_adm.pin.load is True and unattended_adm.pin.publish is False
+    assert unattended_adm.stored[SKILL_PUBLISH_PIN] is False
+    unattended_declared = {
+        t.declaration.name for t in module.declare(unattended_adm.pin, parent_shape).tools
+    }
+    assert {"load_skill", "materialize_skill"} <= unattended_declared
+    assert not ({"publish_skill", "delete_skill", "set_skill_enabled"} & unattended_declared)
+
+    # Restore + bind must honor the accepted pin and never re-enable publish tools.
+    from types import SimpleNamespace
+    from typing import cast
+
+    run_services = cast(
+        RunServices,
+        SimpleNamespace(
+            skills=factory("alice"),
+            delivery_ledger=None,
+            environment=None,
+            access=None,
+            subject_preparers={},
+            recall_skill=None,
+        ),
+    )
+    accepted = Accepted(
+        plan=AgentRunPlan.from_tools(
+            tuple(t.declaration for t in module.declare(unattended_adm.pin, parent_shape).tools),
+            model_role="query",
+            context_policy_revision="x",
+        ),
+        prepared=dict(unattended_adm.stored),
+    )
+    restored = module.restore(accepted, run_services)
+    assert restored is not None and restored.load is True and restored.publish is False
+    bound = module.bind(restored, parent_shape, run_services)
+    assert {"load_skill", "materialize_skill"} <= set(bound.tools)
+    assert not ({"publish_skill", "delete_skill", "set_skill_enabled"} & set(bound.tools))

@@ -108,7 +108,10 @@ export class DlActiveArtifactFrame extends LitElement {
   declare label: string | null;
 
   readonly #escapeToken = crypto.randomUUID();
-  readonly #colorObserver = new MutationObserver(() => this.#sendColorMode());
+  readonly #colorObserver = new MutationObserver(() => {
+    if (this.active) this.#sendColorMode();
+    else this.requestUpdate();
+  });
 
   constructor() {
     super();

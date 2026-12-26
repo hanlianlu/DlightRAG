@@ -7,7 +7,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
 from dlightrag.adapters.postgres.core._operations import ConnectionPool, PostgresOperationRunner
-from dlightrag.engine.runtime.blob_chunks import plan_blob
+from dlightrag.engine.runtime.blob_chunks import BLOB_CHUNK_BYTES, plan_blob
+
+#: Maximum chunks fetched per short pooled read while streaming a blob over HTTP, so the
+#: database connection is released between batches instead of pinned for the whole response.
+_BLOB_STREAM_BATCH_CHUNKS = 2
 
 _INSERT_BLOB_METADATA = """
 INSERT INTO dlightrag_blobs (owner_id, digest, byte_size)
@@ -19,11 +23,28 @@ _SELECT_BLOB_SIZE = """
 SELECT byte_size FROM dlightrag_blobs WHERE owner_id = $1 AND digest = $2
 """
 
+_SELECT_BLOB_STREAM_HEAD = """
+SELECT b.byte_size,
+       octet_length(c.content) AS first_chunk_bytes
+FROM dlightrag_blobs b
+LEFT JOIN dlightrag_blob_chunks c
+  ON c.owner_id = b.owner_id AND c.digest = b.digest AND c.chunk_index = 0
+WHERE b.owner_id = $1 AND b.digest = $2
+"""
+
 _SELECT_BLOB_CHUNKS = """
 SELECT content
 FROM dlightrag_blob_chunks
 WHERE owner_id = $1 AND digest = $2
 ORDER BY chunk_index
+"""
+
+_SELECT_BLOB_CHUNK_BATCH = """
+SELECT chunk_index, content
+FROM dlightrag_blob_chunks
+WHERE owner_id = $1 AND digest = $2 AND chunk_index >= $3
+ORDER BY chunk_index
+LIMIT $4
 """
 
 _INSERT_BLOB_CHUNKS = """
@@ -65,14 +86,50 @@ class PGRunBlobStore(PostgresOperationRunner):
         offset: int = 0,
         length: int | None = None,
     ) -> AsyncIterator[bytes]:
-        async def _operation(conn: Any) -> AsyncIterator[bytes]:
-            size = await conn.fetchval(_SELECT_BLOB_SIZE, owner_id, digest)
-            if size is None:
-                return
+        offset = max(0, offset)
+        if length is not None and length <= 0:
+            return
+
+        async def _load_head(conn: Any) -> Any:
+            return await conn.fetchrow(_SELECT_BLOB_STREAM_HEAD, owner_id, digest)
+
+        head = await self._read(_load_head)
+        if head is None:
+            return
+        size = int(head["byte_size"])
+        if offset >= size:
+            return
+
+        first_chunk_bytes = head["first_chunk_bytes"]
+        if offset > 0 and first_chunk_bytes == BLOB_CHUNK_BYTES:
+            # Standard plan_blob layout: every non-final chunk is exactly BLOB_CHUNK_BYTES,
+            # so seek directly to the starting chunk via the primary key index.
+            next_chunk_index = offset // BLOB_CHUNK_BYTES
+            skipped = next_chunk_index * BLOB_CHUNK_BYTES
+        else:
+            next_chunk_index = 0
             skipped = 0
-            remaining = length
-            async for record in conn.cursor(_SELECT_BLOB_CHUNKS, owner_id, digest):
-                content = bytes(record["content"])
+
+        remaining = length
+        while True:
+
+            async def _fetch_batch(conn: Any, start_index: int = next_chunk_index) -> list[Any]:
+                return list(
+                    await conn.fetch(
+                        _SELECT_BLOB_CHUNK_BATCH,
+                        owner_id,
+                        digest,
+                        start_index,
+                        _BLOB_STREAM_BATCH_CHUNKS,
+                    )
+                )
+
+            rows = await self._read(_fetch_batch)
+            if not rows:
+                return
+            for row in rows:
+                next_chunk_index = int(row["chunk_index"]) + 1
+                content = bytes(row["content"])
                 end = skipped + len(content)
                 if end <= offset:
                     skipped = end
@@ -87,9 +144,8 @@ class PGRunBlobStore(PostgresOperationRunner):
                     yield piece
                 if remaining is not None and remaining <= 0:
                     return
-
-        async for piece in self._stream(_operation):
-            yield piece
+            if skipped >= size or len(rows) < _BLOB_STREAM_BATCH_CHUNKS:
+                return
 
     async def read(self, *, owner_id: str, digest: str) -> bytes | None:
         async def _operation(conn: Any) -> bytes | None:

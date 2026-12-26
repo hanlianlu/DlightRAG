@@ -8,11 +8,18 @@ sentence it has to guess from a page that looks empty.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
 
-from dlightrag.agent_modules.agent_browser.tools import DROVE, BrowserToolHost, browser_tool
+from dlightrag.agent_modules.agent_browser import tools as browser_tools
+from dlightrag.agent_modules.agent_browser.tools import (
+    DROVE,
+    WAITING_FOR_TAKEOVER,
+    BrowserToolHost,
+    browser_tool,
+)
 from dlightrag.engine.agent.run.agent_browser.contracts import (
     BrowserHolder,
     DownloadRefusal,
@@ -35,6 +42,7 @@ from tests.support.agent_browser import (
 )
 from tests.support.dns import public_dns
 from tests.support.resources import call
+from tests.support.tool_helpers import recording_tool_runtime
 
 HOLDER = BrowserHolder("owner", "11111111-1111-1111-1111-111111111111", "worker-1", 1)
 URL = "https://shop.example/"
@@ -130,7 +138,64 @@ async def test_the_first_call_after_a_person_drove_the_page_says_so_and_asks_it_
     assert DROVE not in again.text_content
 
 
-async def test_a_call_a_person_refused_does_not_spend_the_notice() -> None:
+async def test_a_call_waits_for_human_takeover_release_and_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_POLL_SECONDS", 0.01)
+    live = FakeLivePage()
+    page = FakePage(session=SessionState(url=URL), snapshot="- text")
+    tool = _tool(host(page, live=live))
+    await call(tool, action="navigate", url=URL)
+    live.control.take()
+
+    updates: list[Any] = []
+    runtime = recording_tool_runtime(updates, tool_name=tool.name)
+    args = tool.input_model.model_validate({"action": "navigate", "url": URL})
+
+    async def release_soon() -> None:
+        await asyncio.sleep(0.03)
+        live.control.release()
+
+    releaser = asyncio.create_task(release_soon())
+    try:
+        result = await tool.execute(args, runtime)
+    finally:
+        await releaser
+
+    assert result.is_error is False
+    assert any(WAITING_FOR_TAKEOVER in update.text_content for update in updates)
+    assert DROVE in result.text_content
+
+
+async def test_a_call_waiting_on_takeover_propagates_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_POLL_SECONDS", 0.01)
+    live = FakeLivePage()
+    page = FakePage(session=SessionState(url=URL), snapshot="- text")
+    tool = _tool(host(page, live=live))
+    await call(tool, action="navigate", url=URL)
+    visits_before = len(page.visited)
+    live.control.take()
+
+    task = asyncio.create_task(call(tool, action="navigate", url=URL))
+    await asyncio.sleep(0.03)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(page.visited) == visits_before
+    # The drive notice is still unspent for the next call after takeover finishes.
+    live.control.release()
+    after = await call(tool, action="navigate", url=URL)
+    assert DROVE in after.text_content
+
+
+async def test_a_call_a_person_refused_does_not_spend_the_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_WAIT_SECONDS", 0.03)
     live = FakeLivePage()
     page = FakePage(session=SessionState(url=URL), snapshot="- text")
     tool = _tool(host(page, live=live))
@@ -141,7 +206,7 @@ async def test_a_call_a_person_refused_does_not_spend_the_notice() -> None:
     live.control.release()
     after = await call(tool, action="navigate", url=URL)
 
-    # The call was refused while the person held the seat; the notice is still there for the
+    # The call timed out while the person still held the seat; the notice is still there for the
     # first call that is actually made on the page afterwards.
     assert refused.is_error is True
     assert DROVE in after.text_content

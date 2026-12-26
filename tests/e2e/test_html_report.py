@@ -682,6 +682,23 @@ def test_the_scenario_script_redraws_the_band_and_the_numbers_when_a_control_mov
     assert page.observed.clean()
 
 
+def test_a_chart_measures_its_words_in_the_font_the_page_draws_them_in(
+    built: dict[str, Path], open_report
+) -> None:
+    fonts = open_report(built["scenario"], 1280).eval(
+        """() => {
+          const legend = Report.chart('path').instance.getModel().getComponent('legend');
+          const canvas = document.createElement('canvas').getContext('2d');
+          canvas.font = legend.getModel('textStyle').getFont();
+          const drawn = getComputedStyle(document.querySelector('figure[data-chart=path] svg text')).fontFamily;
+          return {measured: canvas.font, drawn, page: getComputedStyle(document.body).fontFamily};
+        }"""
+    )
+
+    # A font list the canvas cannot read leaves it at 10px, and every label is laid out narrower than it is drawn.
+    assert fonts["measured"].startswith("12px") and fonts["drawn"] == fonts["page"]
+
+
 @pytest.mark.parametrize("scheme", _SCHEMES)
 def test_the_band_is_two_stacked_areas_under_the_central_line_and_only_the_line_has_a_legend(
     built: dict[str, Path], open_report, scheme: str

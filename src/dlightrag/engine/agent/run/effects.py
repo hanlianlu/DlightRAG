@@ -46,6 +46,7 @@ from dlightrag.engine.agent.session.runtime import (
     AgentSessionEvent,
     AssembledRequest,
     CompactionRequired,
+    OperationConflictError,
     OperationEffectFailed,
     RuntimeContext,
     SessionLeaseLostError,
@@ -72,6 +73,7 @@ from dlightrag.engine.ai.providers.base import (
 )
 from dlightrag.engine.ai.telemetry import Telemetry, bounded_telemetry_text, safe_log_text
 from dlightrag.engine.ai.tokens import estimate_messages_tokens, estimate_tokens
+from dlightrag.engine.dependencies import TransientDependencyError
 from dlightrag.engine.evidence.ledger import (
     EvidenceLedger,
     has_unrepresentable_text,
@@ -1004,11 +1006,20 @@ class RunRuntimeEffects:
             # A later compaction of this Run starts its own list of attempts.
             self._compaction_failures.clear()
             return result
+        except asyncio.CancelledError:
+            raise
+        except RunCancellationObserved as exc:
+            raise AgentOperationCancelled(exc) from exc
+        except LeaseLostError as exc:
+            raise SessionLeaseLostError(self._session_id.value) from exc
+        except ConnectionRevokedError as exc:
+            raise OperationEffectFailed(MODEL_CONNECTION_REVOKED, str(exc)) from exc
         except (
             AgentOperationCancelled,
             SessionLeaseLostError,
-            RunCancellationObserved,
-            LeaseLostError,
+            TransientDependencyError,
+            OperationConflictError,
+            OperationEffectFailed,
         ):
             raise
         except Exception as exc:

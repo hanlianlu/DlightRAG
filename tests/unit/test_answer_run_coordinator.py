@@ -101,7 +101,7 @@ class _MemoryStore:
         now = datetime.datetime.now(datetime.UTC)
         return RunRecord(
             run_id=str(row["run_id"]),
-            run_kind="answer",
+            run_kind=row.get("run_kind", "answer"),
             lane="query",
             submitted_by=_OWNER,
             access_scope=RunAccessScope(kind="owner", scope_id=_OWNER),
@@ -158,7 +158,10 @@ class _MemoryStore:
         if self.claim_gate is not None:
             self.claim_gate.set()
         self.claims += 1
+        run_kinds = _filters.get("run_kinds")
         for row in self.runs.values():
+            if run_kinds is not None and row.get("run_kind", "answer") not in run_kinds:
+                continue
             eligible = row["status"] == "queued" or (
                 row["status"] == "running" and not row["lease_live"]
             )
@@ -613,6 +616,23 @@ def _coordinator(
 
 
 class TestSchedulingAndLease:
+    async def test_a_process_that_only_accepts_admits_a_run_and_claims_none(self) -> None:
+        """An operator's command leaves the Run to a worker of the deployment, which finds it in the store they share."""
+        store = _MemoryStore()
+
+        async def body(session: RunSession) -> RunExecutionOutcome:
+            return Succeeded({"answer": "done"})
+
+        coordinator = _coordinator(store, _Executor(body))
+        async with coordinator.admission() as available:
+            assert not available
+        coordinator.accept_only()
+        async with coordinator.admission() as available:
+            assert available
+            store.add_run("run-a")
+        await asyncio.sleep(0.05)
+        assert store.claims == 0 and store.runs["run-a"]["status"] == "queued"
+
     async def test_reserves_a_local_slot_before_it_claims_a_row(self) -> None:
         store = _MemoryStore()
         store.claim_gate = asyncio.Event()
@@ -2578,3 +2598,121 @@ async def test_wake_arriving_during_empty_claim_is_not_swallowed() -> None:
         await coordinator.aclose()
 
     assert store.runs["run-race"]["status"] == "succeeded"
+
+
+async def test_user_cancel_local_records_partial_usage_partial_answer_and_fires_settled() -> None:
+    """User cancellation preserves partial usage + streamed answer text and notifies settled."""
+    store = _MemoryStore()
+    started = asyncio.Event()
+    settled: list[tuple[str, str]] = []
+
+    def on_settled(event: Any) -> None:
+        settled.append((event.run_id, event.status))
+
+    async def body(session: RunSession) -> RunExecutionOutcome:
+        await session.emit_token("partial ")
+        await session.emit_token("answer")
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            if session.cancel_requested:
+                session.record_partial_result(
+                    {
+                        "usage": {"inclusive_usage_details": {"total": 42}},
+                        "answer": session.streamed_text,
+                    }
+                )
+            raise
+        return Succeeded({"answer": "never"})
+
+    coordinator = RunCoordinator(
+        store=cast(Any, store),
+        executors={"answer": _Executor(body)},
+        query_worker_concurrency=1,
+        corpus_mutation_worker_concurrency=1,
+    )
+    coordinator.observe_settled(on_settled)
+    store.add_run("run-cancel-user")
+    await coordinator.start()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        coordinator.cancel_local(_OWNER, "run-cancel-user")
+        await _settle(lambda: not coordinator._runs)
+    finally:
+        await coordinator.aclose()
+
+    assert store.runs["run-cancel-user"]["status"] == "cancelled"
+    assert store.runs["run-cancel-user"]["result"] == {
+        "usage": {"inclusive_usage_details": {"total": 42}},
+        "answer": "partial answer",
+    }
+    assert settled == [("run-cancel-user", "cancelled")]
+
+
+async def test_lease_loss_on_cancel_and_failure_never_fires_settled() -> None:
+    """Split-brain prevention: settled is NOT invoked when finish_cancelled/failed loses lease."""
+    store = _MemoryStore()
+    settled: list[tuple[str, str]] = []
+
+    def on_settled(event: Any) -> None:
+        settled.append((event.run_id, event.status))
+
+    async def fail_after_lease_loss(session: RunSession) -> RunExecutionOutcome:
+        store.runs[session.run_id]["fencing_epoch"] = 99
+        raise RunExecutionError("provider_error", "boom")
+
+    async def cancel_after_lease_loss(session: RunSession) -> RunExecutionOutcome:
+        session.observe_cancellation()
+        store.runs[session.run_id]["fencing_epoch"] = 99
+        raise RunCancellationObserved
+
+    coordinator = RunCoordinator(
+        store=cast(Any, store),
+        executors={
+            "answer": _Executor(fail_after_lease_loss),
+            "retrieval": _Executor(cancel_after_lease_loss),
+        },
+        query_worker_concurrency=2,
+        corpus_mutation_worker_concurrency=1,
+    )
+    coordinator.observe_settled(on_settled)
+    store.add_run("run-lost-fail", run_kind="answer")
+    store.add_run("run-lost-cancel", run_kind="retrieval")
+    await coordinator.start()
+    try:
+        await _settle(lambda: store.claims >= 2 and not coordinator._runs)
+    finally:
+        await coordinator.aclose()
+
+    assert settled == []
+
+
+async def test_coordinator_claim_run_kinds_excludes_answer_runs() -> None:
+    """A coordinator with claim_run_kinds excluding 'answer' never claims queued Answer Runs."""
+    store = _MemoryStore()
+    claimed_kinds: list[str] = []
+
+    async def body(session: RunSession) -> RunExecutionOutcome:
+        claimed_kinds.append(session.run_kind)
+        return Succeeded({"ok": True})
+
+    coordinator = RunCoordinator(
+        store=cast(Any, store),
+        executors={"answer": _Executor(body), "retrieval": _Executor(body)},
+        claim_run_kinds=("retrieval",),
+        query_worker_concurrency=1,
+        corpus_mutation_worker_concurrency=1,
+        sweep_seconds=0.02,
+    )
+    store.add_run("run-web-answer", run_kind="answer")
+    store.add_run("run-mcp-retrieval", run_kind="retrieval")
+    await coordinator.start()
+    try:
+        await _settle(lambda: store.runs["run-mcp-retrieval"]["status"] == "succeeded")
+        await asyncio.sleep(0.05)
+    finally:
+        await coordinator.aclose()
+
+    assert claimed_kinds == ["retrieval"]
+    assert store.runs["run-web-answer"]["status"] == "queued"

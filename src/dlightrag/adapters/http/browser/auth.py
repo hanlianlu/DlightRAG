@@ -16,11 +16,16 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp
 
 from dlightrag.adapters.http.browser.app_shell import app_html_response
-from dlightrag.adapters.http.browser.edge_identity import EdgeIdentityError, authenticate_edge
+from dlightrag.adapters.http.browser.edge_identity import (
+    EdgeIdentityError,
+    authenticate_edge,
+    authenticate_edge_async,
+)
 from dlightrag.adapters.http.errors import error_response
 from dlightrag.application.access.authentication import (
     AuthenticationError,
     authenticate_bearer_token,
+    verify_bearer_token_async,
 )
 from dlightrag.application.access.principal import UserContext
 from dlightrag.application.config.loading import get_config
@@ -60,6 +65,23 @@ def _authenticate_bearer(
 ) -> UserContext:
     try:
         return authenticate_bearer_token(
+            raw_token,
+            authentication_settings(config),
+            default_user_id=default_user_id,
+        )
+    except AuthenticationError as exc:
+        status_code = 500 if exc.kind == "verifier_misconfigured" else 401
+        raise HTTPException(status_code=status_code, detail=str(exc)) from None
+
+
+async def _authenticate_bearer_async(
+    raw_token: str,
+    config: DlightragConfig,
+    *,
+    default_user_id: str = "anonymous",
+) -> UserContext:
+    try:
+        return await verify_bearer_token_async(
             raw_token,
             authentication_settings(config),
             default_user_id=default_user_id,
@@ -357,7 +379,7 @@ class WebAuthMiddleware(BaseHTTPMiddleware):
             raw_token = _token_from_request(request)
             if not raw_token:
                 return _unauthenticated(request)
-            request.state.user_context = _authenticate_bearer(
+            request.state.user_context = await _authenticate_bearer_async(
                 raw_token,
                 cfg,
                 default_user_id=request.headers.get("X-User-Id", "anonymous"),
@@ -376,7 +398,7 @@ class WebAuthMiddleware(BaseHTTPMiddleware):
     async def _dispatch_edge_identity(self, cfg, request: Request, call_next) -> Response:
         """Resolve the Web caller from the configured edge credential only."""
         try:
-            request.state.user_context = authenticate_edge(
+            request.state.user_context = await authenticate_edge_async(
                 request, edge=cfg.access.web_identity.edge, settings=web_identity_settings(cfg)
             )
         except EdgeIdentityError as exc:
@@ -423,7 +445,7 @@ async def login(
     if cfg.access.auth_mode == "none" or cfg.access.web_identity.edge is not None:
         return RedirectResponse(target, status_code=303)
     try:
-        _authenticate_bearer(token, cfg)
+        await _authenticate_bearer_async(token, cfg)
     except HTTPException:
         query = urlencode({"next": target, "error": "Authentication failed"})
         return RedirectResponse(f"/web/login?{query}", status_code=303)

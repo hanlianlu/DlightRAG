@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Transport-neutral bearer authentication."""
 
+import asyncio
 import secrets
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -132,9 +133,36 @@ def authenticate_bearer_token(
     return UserContext(user_id=str(subject), auth_mode="jwt", claims=dict(claims))
 
 
+def _needs_network_verification(settings: AuthenticationSettings) -> bool:
+    """Whether verifying a token under ``settings`` may perform blocking OIDC/JWKS HTTP I/O."""
+    if settings.mode != "jwt":
+        return False
+    if settings.jwt_jwks_url is not None:
+        return True
+    return not settings.jwt_verification_key and bool(settings.jwt_issuer)
+
+
+async def verify_bearer_token_async(
+    raw_token: str,
+    settings: AuthenticationSettings,
+    *,
+    default_user_id: str = "anonymous",
+) -> UserContext:
+    """Verify one bearer token without blocking the asyncio event loop on OIDC/JWKS I/O."""
+    if not _needs_network_verification(settings):
+        return authenticate_bearer_token(raw_token, settings, default_user_id=default_user_id)
+    return await asyncio.to_thread(
+        authenticate_bearer_token,
+        raw_token,
+        settings,
+        default_user_id=default_user_id,
+    )
+
+
 __all__ = [
     "AuthenticationError",
     "AuthenticationErrorKind",
     "AuthenticationSettings",
     "authenticate_bearer_token",
+    "verify_bearer_token_async",
 ]

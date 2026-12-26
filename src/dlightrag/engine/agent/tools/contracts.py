@@ -181,6 +181,8 @@ class AdmittedBytes:
     carries any, and only reopening it reads them (ADR 0038)."""
     attachments: tuple[ResourceAttachmentBytes, ...] = ()
     """The conversion view to settle when the copy asked for extracted text."""
+    note: str | None = None
+    """What a read of that text would say of it: what is missing, or how it is laid out."""
     reach: SourceReachFact | None = None
     """That the copy reached a Resource with a public address; none for bytes with no such address."""
 

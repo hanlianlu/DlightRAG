@@ -27,17 +27,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import os
 import shutil
-import stat
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
+from dlightrag.engine.agent.environment.confined_fs import (
+    ConfinedSpecialEntryError,
+    walk_confined_files,
+)
 from dlightrag.engine.agent.environment.errors import PathRejected
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironmentAdapter
 from dlightrag.engine.agent.environment.sandbox import (
@@ -410,24 +411,7 @@ def _why_not_prepared(error: Exception) -> str:
 
 
 def _tree_bytes(root: Path) -> int:
-    total = 0
-    for path in root.rglob("*"):
-        try:
-            if path.is_file() and not path.is_symlink():
-                total += path.stat().st_size
-        except OSError:
-            continue
-    return total
-
-
-@contextmanager
-def _opened(name: str, *, directory: bool, dir_fd: int | None) -> Iterator[int]:
-    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if directory else os.O_NONBLOCK)
-    descriptor = os.open(name, flags, dir_fd=dir_fd)
-    try:
-        yield descriptor
-    finally:
-        os.close(descriptor)
+    return sum(item.size for item in walk_confined_files(root, strict=False, read_data=False))
 
 
 def _read_carried(root: Path) -> Iterator[tuple[str, bytes]]:
@@ -437,36 +421,16 @@ def _read_carried(root: Path) -> Iterator[tuple[str, bytes]]:
     ``AgentspaceIntegrityError``. The directories a head leaves out (``tmp``, ``notes`` and the
     Skills' copy) are not read.
     """
-    with _opened(str(root), directory=True, dir_fd=None) as top:
-        yield from _read_directory(top, "")
-
-
-def _read_directory(descriptor: int, prefix: str) -> Iterator[tuple[str, bytes]]:
-    with os.scandir(descriptor) as entries:
-        listed = sorted(entries, key=lambda entry: entry.name)
-    for entry in listed:
-        relative = f"{prefix}{entry.name}"
-        mode = entry.stat(follow_symlinks=False).st_mode
-        if stat.S_ISDIR(mode):
-            if not prefix and entry.name in HEAD_EXCLUDED_TOP_LEVEL:
-                continue
-            try:
-                with _opened(entry.name, directory=True, dir_fd=descriptor) as child:
-                    yield from _read_directory(child, f"{relative}/")
-            except OSError as error:
-                raise AgentspaceIntegrityError("workspace changed while it was read") from error
-        elif stat.S_ISREG(mode):
-            try:
-                with _opened(entry.name, directory=False, dir_fd=descriptor) as file:
-                    if not stat.S_ISREG(os.fstat(file).st_mode):
-                        raise AgentspaceIntegrityError("workspace contains a special file")
-                    with os.fdopen(os.dup(file), "rb") as handle:
-                        data = handle.read()
-            except OSError as error:
-                raise AgentspaceIntegrityError("workspace changed while it was read") from error
-            yield relative, data
-        else:
-            raise AgentspaceIntegrityError("workspace contains a special or linked file")
+    try:
+        for item in walk_confined_files(
+            root,
+            exclude_top_level=HEAD_EXCLUDED_TOP_LEVEL,
+            strict=True,
+            read_data=True,
+        ):
+            yield item.relative_path, item.data
+    except (ConfinedSpecialEntryError, OSError) as error:
+        raise AgentspaceIntegrityError("workspace changed while it was read") from error
 
 
 def _remove_stale_scratch(lane_dir: Path) -> None:

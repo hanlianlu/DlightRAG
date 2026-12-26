@@ -135,7 +135,7 @@ SHAPES: dict[str, ToolShape] = {
     "schedules": ToolShape(schedules=True),
     "fire_started": replace(EVERYTHING, schedules=False, fire=True),
     "skills_to_load": ToolShape(skills="load"),
-    "skills_to_publish": ToolShape(skills="publish"),
+    "skills_to_publish": ToolShape(schedules=True, skills="publish"),
     "everything": EVERYTHING,
     "child_with_everything": replace(EVERYTHING, child=True),
     "child_narrowed": replace(EVERYTHING, child=True, narrow=("read", "search_web", "bash")),

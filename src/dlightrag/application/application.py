@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
@@ -304,17 +305,35 @@ class Application:
         self, document: ModelsDocument, secrets: Mapping[str, ConnectionSecret], *, actor: str
     ) -> ApplyResult:
         """Apply a document of Connections and Model Bindings in a process that serves nothing
-        (`dlightrag-models apply`): only what applying reads is started, and closed again."""
+        (`dlightrag-models apply`)."""
+        applier = self._open().model_applier
+        if applier is None:
+            raise RuntimeError("Model configuration is unavailable")
+        async with self._model_configuration():
+            return await applier.apply(document, secrets, actor=actor)
+
+    @asynccontextmanager
+    async def accepting(self) -> AsyncIterator[WebConversationService]:
+        """The browser conversations in a process that serves nothing, an operator's script: a turn is accepted into the store
+        the deployment shares, and the deployment's own worker runs it."""
+        components = self._open()
+        components.coordinator.accept_only()
+        async with self._model_configuration():
+            yield components.web_conversations
+
+    @asynccontextmanager
+    async def _model_configuration(self) -> AsyncIterator[None]:
+        "The stored model configuration read by a process that serves nothing: only that is started, and closed again."
         components = self._open()
         catalogue, connections = components.model_catalogue, components.model_connections
-        registry, applier = components.model_bindings_registry, components.model_applier
-        if catalogue is None or connections is None or registry is None or applier is None:
+        registry = components.model_bindings_registry
+        if catalogue is None or connections is None or registry is None:
             raise RuntimeError("Model configuration is unavailable")
         try:
             await catalogue.start()
             await connections.start()
             await registry.start()
-            return await applier.apply(document, secrets, actor=actor)
+            yield
         finally:
             await registry.aclose()
             await catalogue.aclose()

@@ -49,6 +49,7 @@ Mark a figure `<span class="src" data-src="s1">79,600</span>` and name the entri
 - `series[].encode` names row fields (`{"x": "quarter", "y": "revenue"}`; a pie takes `itemName` and `value`). `seriesBy: "field"` makes one series per distinct value of that field; `seriesOrder: [...]` fixes their order; `aggregate` (`sum` default, `avg`, `min`, `max`, `count`, `first`, `last`) combines rows that share an x. It draws bar, line, scatter, pie and funnel from rows; for heatmap, radar, boxplot, candlestick, sankey and the like write `series.data` yourself and the theme and layout still apply.
 - `title.text` and `title.subtext` become the caption above the chart, so do not repeat them in HTML. The legend, axes, fonts, sizes and colours come from the runtime: do not set `fontSize`, `grid`, `legend` placement, or `color`.
 - `"palette"`: unset (categorical, up to six series), `"highlight"` (one gold series, the rest stone), `"sequential"`, `"diverging"`.
+- `"context": true` on a series draws it as what the others are read against (a range behind a line, last year behind this one): in the muted ink of the words, with no colour of the palette.
 - `orient`: `auto` lays long or many vertical-bar categories out horizontally on narrow widths; `keep` stops that.
 - A formatter is a template string (`"{b}: {c}"`), never a function.
 

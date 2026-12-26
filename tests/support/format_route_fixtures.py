@@ -38,6 +38,8 @@ def pdf_fixture(kind: str) -> bytes:
         return pdf([([], 1), ([], 1)])
     if kind == "mixed":
         return pdf([(["PLAN total 52", "Q1 12", "Q2 40", "raster region below"], 1)])
+    if kind == "scanned page":  # a report with its signature page scanned
+        return pdf([(["ALPHA total 52"], 0), ([], 1), (["BETA total 40"], 0)])
     raise ValueError(f"unknown synthetic PDF {kind}")
 
 

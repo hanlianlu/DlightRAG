@@ -48,13 +48,16 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
 
 from dlightrag.agent_modules.goals.goal import Goal, GoalError, GoalPhase
-from dlightrag.agent_modules.schedules.flag import fire_goal_id
+from dlightrag.agent_modules.schedules.flag import fire_goal_id, fire_of_goal
 from dlightrag.application.access.control import AccessAction, AccessControl
 from dlightrag.application.access.principal import UserContext, owner_id_from_user
 from dlightrag.application.access.standing import StandingAgeSource
 from dlightrag.application.access.workspaces import AccessGate
 from dlightrag.application.answer.continuation.goal_rounds import goal_round_prompt
-from dlightrag.application.answer.service.contracts import ActiveRunLimitError
+from dlightrag.application.answer.service.contracts import (
+    ActiveRunLimitError,
+    DailyTokenLimitError,
+)
 from dlightrag.application.config.sections import SchedulesSettings
 from dlightrag.application.errors import ApplicationInputError, ApplicationNotFoundError
 from dlightrag.application.notices.sink import NO_NOTICES, NoticeSink
@@ -499,7 +502,7 @@ class ScheduleFirer:
                 reason="its conversation is already working on another run",
                 expected=(FireState.PENDING,),
             )
-        except (ActiveRunLimitError, RunAdmissionLimitExceededError) as limit:
+        except (ActiveRunLimitError, DailyTokenLimitError, RunAdmissionLimitExceededError) as limit:
             await self._drop_goal(schedule, round_one)
             return await self._end(
                 fire, FireState.SKIPPED_LIMIT, reason=str(limit), expected=(FireState.PENDING,)
@@ -550,6 +553,33 @@ class ScheduleFirer:
         if not workspaces:
             return Authority((), "its owner can no longer read any of its workspaces")
         return Authority(workspaces)
+
+    async def check_goal_budget(self, *, owner_id: str, goal_id: str) -> str | None:
+        """Enforce a Schedule's ``max_tokens_per_day`` before continuing Round 2..N of its Goal.
+
+        Returns a human-readable block reason if the Schedule's rolling 24-hour token spend is at
+        or over ``max_tokens_per_day``; returns ``None`` for non-Schedule Goals or when under cap.
+        """
+        fire_id = fire_of_goal(goal_id)
+        if fire_id is None:
+            return None
+        fire = await self._store.get_fire(owner_id, fire_id)
+        if fire is None:
+            return None
+        schedule = await self._store.get(owner_id, fire.schedule_id)
+        if schedule is None:
+            return None
+        now = await self._clock()
+        spent = await self._store.spent_tokens(
+            owner_id, schedule.schedule_id, since=now - _SPEND_WINDOW
+        )
+        if spent >= schedule.max_tokens_per_day:
+            return (
+                f"the Schedule used {spent} tokens in the last 24 hours, at or over its ceiling "
+                f"of {schedule.max_tokens_per_day}; raise its daily limit or resume once the "
+                "window clears"
+            )
+        return None
 
     async def _reread(self, due: DueFire) -> tuple[Schedule | None, str | None]:
         """The Schedule as it stands now, and why this Fire may no longer start (None if it may).

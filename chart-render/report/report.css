@@ -140,6 +140,7 @@ body {
   font-family: var(--font-body);
   font-size: var(--font-size-body);
   line-height: 1.65;
+  text-autospace: normal; /* the hair of space between a Chinese character and a Latin word or a figure */
   -webkit-font-smoothing: antialiased;
 }
 
@@ -217,7 +218,7 @@ main {
    against the same edges as the data under it. A long report of prose (`[data-measure]` on its container) holds
    a line to `--measure`, about forty Chinese characters, because a line of the column's whole width runs to about
    sixty-five of them and the eye loses its place. The cap is on the text only: a table, a figure, a card and a
-   strip of figures keep the whole column, and a piece of prose inside one of them (a cell, a caption, a timeline
+   strip of figures keep the whole column, as the section index does, and a piece of prose inside one of them (a cell, a caption, a timeline
    entry) is held by that piece's own width, never by the measure, so nothing but the lines of the prose themselves
    is narrowed. */
 
@@ -326,7 +327,7 @@ main {
 
 /* A line of prose in a container that holds a measure. A rule here names no table, figure or card: prose in one of
    those is not a direct line of the container's text. */
-[data-measure] :is(p, ul, ol, dl, .callout):not(:where(.table-wrap, .kpi, figure, .timeline, .tabs, .slicer-bar) *, .timeline) {
+[data-measure] :is(p, ul, ol, dl, .callout):not(:where(.table-wrap, .kpi, figure, .timeline, .tabs, .slicer-bar, .page-index) *, .timeline) {
   max-width: var(--measure);
 }
 
@@ -943,9 +944,18 @@ figure.chart[data-profile='narrow'] .chart-title {
 
 /* A what-if slider (`table[data-whatif]`, built by the runtime) is the range input above with its stops named in words: the
    position it is at in the head, a tick under the track for each stop and the base's longer and named, and the figures
-   of that position read out below as readings (`.kpis`). */
+   of that position read out below on one line, because a report often sets several sliders one under the other. */
+.whatif {
+  margin: 1.5rem 0 0.75rem;
+}
+
 .whatif .slicer-ends {
   position: relative;
+}
+
+/* The base is named between the two ends. */
+.whatif .slicer-ends > span:not(.whatif-base) {
+  max-width: 38%;
 }
 
 .whatif .whatif-base,
@@ -974,7 +984,23 @@ figure.chart[data-profile='narrow'] .chart-title {
 }
 
 .whatif-readout {
-  margin: 12px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 28px;
+  margin: 10px 0 0;
+}
+
+.whatif-readout .kpi {
+  align-items: baseline;
+  background: none;
+  border: 0;
+  display: flex;
+  gap: 8px;
+  padding: 0;
+}
+
+.whatif-readout .kpi b {
+  font-size: 1rem;
 }
 
 table[data-whatif] tr[data-current] td {
@@ -1089,6 +1115,11 @@ table[data-whatif] tr[data-current] td {
 
   .table-wrap[data-rows] tbody tr td:last-child {
     border-bottom: 0;
+  }
+
+  /* A card has no column to keep in line, so a cell with nothing in it is left out. */
+  .table-wrap[data-rows] tbody tr td:empty {
+    display: none;
   }
 
   .table-wrap[data-rows] tbody tr td::before {

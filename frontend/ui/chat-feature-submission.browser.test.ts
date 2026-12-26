@@ -8,8 +8,9 @@ import {sendKeys} from '@web/test-runner-commands';
 import {browserTimeZone} from '../api/browser-time-zone.ts';
 import {AnswerSubmissionError} from '../api/web-command-error.ts';
 import {setLanguagePreference} from '../i18n/locale.ts';
+import {readConversationDraft} from '../lib/draft-store.ts';
 import {productionHandles} from '../stores/app-handles.ts';
-import {DRAFT_KEY, attachmentStore, conversationStore, conversationWire, openRunStream, policy, restoreChatFeatureFixtures, settle, storedTurn, submissions, workspaceStore} from '../testing/chat-feature.ts';
+import {attachmentStore, conversationStore, conversationWire, openRunStream, policy, restoreChatFeatureFixtures, settle, storedTurn, submissions, workspaceStore} from '../testing/chat-feature.ts';
 import {EVERY_CHANGE} from '../testing/workspaces.ts';
 import {followConversationView} from '../testing/conversation-view.ts';
 import {chooseFiles, pageGoesAway, waitFor} from '../testing/dom.ts';
@@ -337,7 +338,7 @@ it('puts the message being edited first and keeps what the reader typed since af
   await edit();
   expect(input.value).to.equal('The first question\n\nA thought typed meanwhile');
   pageGoesAway();
-  expect(localStorage.getItem(DRAFT_KEY), 'and what is kept is what is in the box')
+  expect(readConversationDraft(null), 'and what is kept is what is in the box')
     .to.equal('The first question\n\nA thought typed meanwhile');
 
   // An empty box takes the message as it was.
@@ -474,7 +475,7 @@ it('keeps a new message in the box, and in storage, while an earlier one that fa
   expect(feature.turns, 'and no turn was added').to.have.length(1);
   expect(input.value, 'the words are still in the box').to.equal('The second question');
   pageGoesAway();
-  expect(localStorage.getItem(DRAFT_KEY), 'and in storage').to.equal('The second question');
+  expect(readConversationDraft(null), 'and in storage').to.equal('The second question');
   expect(toasts, 'the server refused it, so there is no Retry to name').to.deep.equal([
     'Edit or discard your earlier message first.',
   ]);
@@ -582,7 +583,7 @@ it('keeps the message in the box, and says so, while the conversation is still l
   expect(feature.turns).to.have.length(0);
   expect(input.value, 'the words are still in the box').to.equal('Typed while it loads');
   pageGoesAway();
-  expect(localStorage.getItem(DRAFT_KEY), 'and in storage').to.equal('Typed while it loads');
+  expect(readConversationDraft('slow-conversation'), 'and in storage').to.equal('Typed while it loads');
   expect(toasts).to.deep.equal(['This conversation is still loading. Your message is still in the box.']);
 
   try {
@@ -623,7 +624,7 @@ it('keeps the message in the box when the conversation is unavailable, with the 
   expect(feature.turns).to.have.length(0);
   expect(input.value).to.equal('Typed into a conversation that is gone');
   pageGoesAway();
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal('Typed into a conversation that is gone');
+  expect(readConversationDraft('gone-conversation')).to.equal('Typed into a conversation that is gone');
   expect(toasts).to.deep.equal(['Conversation service is unavailable. Please retry loading the conversation.']);
 });
 
@@ -746,13 +747,13 @@ it('clears the box and its stored draft for a message the feature takes, and sen
 
   const input = await typeInto(feature, 'A question that goes');
   pageGoesAway();
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal('A question that goes');
+  expect(readConversationDraft(null)).to.equal('A question that goes');
   await pressEnter(feature);
 
   await waitFor(() => posts.length === 1);
   expect(feature.turns.map((turn) => turn.userText)).to.deep.equal(['A question that goes']);
   expect(input.value, 'taken, so the box lets go').to.equal('');
-  expect(localStorage.getItem(DRAFT_KEY), 'and so does storage').to.equal(null);
+  expect(readConversationDraft(null), 'and so does storage').to.equal('');
   expect(toasts).to.deep.equal([]);
 
   // The next Enter has no words to send, and the one in flight is not sent again.
@@ -1372,4 +1373,79 @@ it('sends a failed turn\'s words again from the turn itself', async () => {
   await waitFor(() => posts.length === 1);
   expect(posts[0]).to.deep.equal({query: 'Rebuild the sealed model', delivery: undefined});
   await waitFor(() => feature.turns.at(-1)?.userText === 'Rebuild the sealed model');
+});
+
+it('retrying a failed turn keeps staged composer files untouched and preserves original turn attachments', async () => {
+  const uploadedFilenames: string[][] = [];
+  window.fetch = async (input, init) => {
+    const url = String(input);
+    const pathname = new URL(url, window.location.origin).pathname;
+    if (pathname === '/web/api/attachments/orig-1') {
+      return new Response('original-doc-bytes', {status: 200, headers: {'Content-Type': 'text/markdown'}});
+    }
+    if (init?.method === 'POST' && url === '/web/api/answer') {
+      if (init.body instanceof FormData) {
+        uploadedFilenames.push(
+          init.body.getAll('attachments').map((entry) => (entry instanceof File ? entry.name : '')),
+        );
+      } else {
+        uploadedFilenames.push([]);
+      }
+      return pendingRequest(init);
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  conversationStore.adoptCreatedConversation({
+    conversationId: 'retry-attachments',
+    title: 'Retry Attachments',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    forkedFromConversationId: null,
+    forkedFromTitle: null,
+    schedule: null,
+  });
+  const feature = document.createElement('dl-chat-feature') as DlChatFeature;
+  feature.attachmentPolicy = policy;
+  feature.view = {
+    kind: 'ready',
+    conversationId: 'retry-attachments',
+    lineage: null,
+    history: [{
+      ...storedTurn(),
+      turnId: 'turn-failed-att',
+      answerRunId: 'run-failed-att',
+      status: 'failed',
+      presentation: null,
+      errorKind: 'internal',
+      errorMessage: 'Transient failure',
+      userText: 'Analyze original doc',
+      userAttachments: [{
+        attachmentId: 'orig-1',
+        ordinal: 1,
+        kind: 'document',
+        filename: 'original.md',
+        mimeType: 'text/markdown',
+        byteSize: 18,
+        url: '/web/api/attachments/orig-1',
+        thumbnailUrl: '',
+        label: 'original.md',
+      }],
+    }],
+  };
+  document.body.appendChild(feature);
+  await settle(feature);
+
+  // Stage an unrelated file in the composer BEFORE clicking Retry on the failed turn.
+  attachmentStore.add(new File(['unrelated'], 'staged-next.md', {type: 'text/markdown'}), 'document');
+  await settle(feature);
+  expect(attachmentStore.list().map((item) => item.file.name)).to.deep.equal(['staged-next.md']);
+
+  feature.querySelector<HTMLButtonElement>('[aria-label="Retry this message"]')!.click();
+  await waitFor(() => uploadedFilenames.length === 1);
+
+  expect(uploadedFilenames[0], 'original failed turn attachment is re-sent').to.deep.equal(['original.md']);
+  expect(
+    attachmentStore.list().map((item) => item.file.name),
+    'composer staged attachment was NOT stolen by retry',
+  ).to.deep.equal(['staged-next.md']);
 });

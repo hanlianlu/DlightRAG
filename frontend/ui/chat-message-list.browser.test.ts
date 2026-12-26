@@ -8,6 +8,7 @@ import {applyToolEvent, MAX_TOOL_ROWS} from '../lib/tool-events.ts';
 import chatStyles from '../styles/chat.module.css';
 import {waitFor} from '../testing/dom.ts';
 import type {DlChatMessageList} from './chat-message-list.ts';
+import {storedTurnView} from './chat-message-list.ts';
 import './chat-message-list.ts';
 
 afterEach(() => { document.body.replaceChildren(); });
@@ -408,5 +409,66 @@ it('draws the Thinking label in the language the reader switches to', async () =
     expect(label()).to.equal('思考');
   } finally {
     await setLanguagePreference('en');
+  }
+});
+
+it('renders incremental Markdown during streaming including line breaks and unclosed code fences', async () => {
+  const list = await mount(turn({
+    state: 'streaming',
+    streamText: '## Summary\n\nLine 1\nLine 2 with **bold** and `code`\n\n```py\nprint(42)',
+  }));
+
+  const tail = list.querySelector('.stream-tail')!;
+  expect(tail.querySelector('h2')?.textContent).to.equal('Summary');
+  expect(tail.querySelector('br') !== null, 'single line break preserved').to.equal(true);
+  expect(tail.querySelector('strong')?.textContent).to.equal('bold');
+  expect(tail.querySelector('p code')?.textContent).to.equal('code');
+  expect(tail.querySelector('pre code')?.textContent).to.equal('print(42)');
+});
+
+it('preserves and renders partial output on cancelled turns both live and after reload', async () => {
+  const reloaded = storedTurnView({
+    turnId: 'turn-cancelled-reload',
+    turnNumber: 1,
+    answerRunId: 'run-cancelled-reload',
+    submissionId: 'sub-cancelled',
+    status: 'cancelled',
+    cancelRequested: true,
+    userText: 'Explain it',
+    assistantText: '## Partial\n\nStill kept after reload.',
+    userAttachments: [],
+    steeringMessages: [],
+    presentation: null,
+    usage: {},
+    errorKind: null,
+    errorMessage: null,
+    answerSequence: null,
+    feedback: null,
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+  const list = await mount(reloaded);
+
+  expect(list.querySelector('.stream-tail h2')?.textContent).to.equal('Partial');
+  expect(list.textContent).to.contain('Still kept after reload.');
+  expect(list.textContent).to.contain('Stopped');
+});
+
+it('copies a settled answer via the one-click Copy button and shows brief Copied feedback', async () => {
+  const copied: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {writeText: async (text: string) => { copied.push(text); }},
+  });
+  try {
+    const list = await mount(turn({state: 'succeeded', presentation: answer}));
+    const button = list.querySelector<HTMLButtonElement>('[data-copy-answer]')!;
+    expect(button.textContent?.trim()).to.equal('Copy');
+
+    button.click();
+    await waitFor(() => button.textContent?.trim() === 'Copied');
+    expect(copied).to.deep.equal(['A found answer.']);
+  } finally {
+    Object.defineProperty(navigator, 'clipboard', {configurable: true, value: originalClipboard});
   }
 });

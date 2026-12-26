@@ -5,7 +5,6 @@ import asyncio
 import datetime
 import errno
 import io
-import shutil
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
@@ -1428,14 +1427,16 @@ async def test_a_recovery_copy_the_volume_fails_defers_and_the_next_claim_copies
         session.reset_output = AsyncMock()
         return cast(RunSession, session)
 
-    copy = shutil.copy2
+    from dlightrag.engine.agent.run import agentspace as run_agentspace
 
-    def copy_until_schema(source: Path, destination: Path) -> object:
-        if source.name == "schema.sql":
-            raise OSError(errno.EIO, "Input/output error", str(source))
-        return copy(source, destination)
+    copy_tree = run_agentspace._copy_tree_regular_files
 
-    monkeypatch.setattr(shutil, "copy2", copy_until_schema)
+    def copy_until_schema(source: Path, destination: Path) -> None:
+        if (source / "schema.sql").exists():
+            raise OSError(errno.EIO, "Input/output error", str(source / "schema.sql"))
+        copy_tree(source, destination)
+
+    monkeypatch.setattr(run_agentspace, "_copy_tree_regular_files", copy_until_schema)
     deferred = await executor.execute(attempt(2, {}))
 
     assert isinstance(deferred, Deferred)
@@ -3166,3 +3167,58 @@ def test_an_operation_that_could_not_be_stored_says_what_could_not_be_stored() -
 
     assert error.kind == "payload_unrepresentable"
     assert error.public_message.startswith("The context could not be stored")
+
+
+async def test_answer_executor_user_cancellation_records_partial_usage_answer_and_fork_point() -> (
+    None
+):
+    """When cancel_local raises CancelledError with cancel_requested=True, AnswerExecutor records
+    partial usage, streamed partial answer text, and the fork point, and raises RunCancellationObserved."""
+    executor = build_answer_executor()
+    recorded_partial: list[dict[str, Any]] = []
+    fork_calls = 0
+
+    class _FakeDriver:
+        async def partial_usage(self) -> dict[str, Any]:
+            return {
+                "usage_details": {"total": 75},
+                "child_usage_details": {},
+                "inclusive_usage_details": {"total": 75},
+            }
+
+    async def cancelled_body(session: RunSession, _run_trace: object, attempt: Any) -> Succeeded:
+        attempt.driver = _FakeDriver()
+        raise asyncio.CancelledError
+
+    async def fake_fork_point(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal fork_calls
+        fork_calls += 1
+
+    executor._execute = cancelled_body  # type: ignore[method-assign]
+    executor._record_fork_point = fake_fork_point  # type: ignore[method-assign]
+
+    session = MagicMock(
+        owner_id="owner",
+        run_id="run-cancel-1",
+        prepared_input={},
+        checkpoint={},
+        cancel_requested=True,
+        lease_lost=False,
+        streamed_text="Streamed partial draft",
+    )
+    session.record_partial_result = recorded_partial.append
+
+    with pytest.raises(RunCancellationObserved):
+        await executor.execute(cast(RunSession, session))
+
+    assert recorded_partial == [
+        {
+            "usage": {
+                "usage_details": {"total": 75},
+                "child_usage_details": {},
+                "inclusive_usage_details": {"total": 75},
+            },
+            "answer": "Streamed partial draft",
+        }
+    ]
+    assert fork_calls == 1

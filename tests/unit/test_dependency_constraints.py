@@ -88,6 +88,14 @@ def test_runtime_image_installs_the_library_the_copied_node_links() -> None:
     )
 
 
+def test_runtime_image_has_curl_for_the_agents_commands() -> None:
+    """A sandbox is this image, and ``bash`` may reach public addresses (CI builds no image)."""
+    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+    runtime_stage = dockerfile.rsplit("\nFROM ", 1)[1]
+
+    assert re.search(r"apt-get install -y --no-install-recommends [^\n]*\bcurl\b", runtime_stage)
+
+
 def test_compose_mcp_local_listener_passes_security_validation() -> None:
     from dlightrag.application.config.sections import DlightragConfig
 
@@ -140,3 +148,13 @@ def test_compose_reader_service_is_a_profiled_second_role() -> None:
         )
 
     assert mounts(reader["volumes"]) == mounts(writer["volumes"])
+
+
+def test_compose_mcp_disables_claiming_answer_runs() -> None:
+    """MCP server never steals browser users' Answer Runs from dlightrag-api."""
+    services = _compose()["services"]
+    mcp_env = services["dlightrag-mcp"]["environment"]
+    api_env = services["dlightrag-api"]["environment"]
+
+    assert mcp_env.get("DLIGHTRAG_DEPLOYMENT__CLAIM_ANSWER_RUNS") == "false"
+    assert api_env.get("DLIGHTRAG_DEPLOYMENT__CLAIM_ANSWER_RUNS") != "false"

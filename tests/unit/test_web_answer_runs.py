@@ -3094,3 +3094,165 @@ def test_public_transcript_entry_detail_masks_tool_arguments_and_projects_compac
     assert compacted["first_retained_sequence"] == 11
     assert secret not in compacted["content"]
     assert "[...]" in compacted["content"]
+
+
+def test_project_conversation_turn_renders_partial_answer_for_cancelled_run() -> None:
+    """A cancelled Run with streamed partial text renders it cleanly on reload."""
+    from dlightrag.application.web_conversations.models import LinkedTurn
+
+    cancelled_with_text = LinkedTurn(
+        turn_id=TURN_ID,
+        turn_number=1,
+        submission_id=SUBMISSION_ID,
+        created_at=NOW,
+        run=answer_run(
+            status="cancelled",
+            result={"answer": "Partial draft before stop", "usage": {"total": 42}},
+        ),
+        conversation_id="conv-1",
+    )
+    projected = project_conversation_turn(cancelled_with_text, reader=reader_of())
+    assert projected.status == "cancelled"
+    assert projected.presentation is not None
+    assert projected.presentation.answer_text == "Partial draft before stop"
+    assert any("Partial draft before stop" in part.html for part in projected.presentation.parts)
+
+    cancelled_empty = LinkedTurn(
+        turn_id=TURN_ID,
+        turn_number=1,
+        submission_id=SUBMISSION_ID,
+        created_at=NOW,
+        run=answer_run(status="cancelled", result={"usage": {"total": 10}}),
+        conversation_id="conv-1",
+    )
+    projected_empty = project_conversation_turn(cancelled_empty, reader=reader_of())
+    assert projected_empty.presentation is None
+
+
+def test_answer_command_maps_daily_token_limit_error_to_429() -> None:
+    from dlightrag.application.answer.errors import OWNER_DAILY_TOKEN_LIMIT_EXCEEDED
+    from dlightrag.application.answer.service.contracts import DailyTokenLimitError
+
+    with pytest.raises(HTTPException) as exc_info:
+        with chat_routes._answer_command(unavailable="try again"):
+            raise DailyTokenLimitError(limit=100_000, spent=120_000)
+
+    assert exc_info.value.status_code == 429
+    detail: Any = exc_info.value.detail
+    assert isinstance(detail, dict)
+    assert detail["error_kind"] == OWNER_DAILY_TOKEN_LIMIT_EXCEEDED
+
+
+@pytest.mark.asyncio
+async def test_live_sse_done_frame_dynamically_resolves_attestation_and_image_rewrites(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An SSE stream opened while a Run is still running resolves attestation & image rewrites at done time."""
+    from dlightrag.application.provenance import ArtifactAttestation
+
+    external_url = "https://cdn.example.com/chart.png"
+    stored_sources: dict[str, str] = {}
+    attestation_calls = 0
+
+    async def fake_attestation(*_args: Any, **_kwargs: Any) -> ArtifactAttestation:
+        nonlocal attestation_calls
+        attestation_calls += 1
+        return ArtifactAttestation(
+            status="attested", skill="sealed-report", verifier="scripts/verify.py"
+        )
+
+    monkeypatch.setattr(chat_routes, "_answer_attestation", fake_attestation)
+
+    running_turn = SimpleNamespace(
+        run=replace(answer_run(status="running", result=None), next_event_sequence=1),
+    )
+
+    async def event_stream() -> AsyncIterator[RunEvent]:
+        # Simulate external image being persisted while the Run is executing.
+        stored_sources[external_url] = "res-img-1"
+        yield RunEvent(
+            sequence=1,
+            event_type="done",
+            payload={
+                "status": "succeeded",
+                "result": {
+                    "answer": f"![Chart]({external_url})",
+                    "sources": [],
+                    "evidence_images": [],
+                    "artifacts": [
+                        {
+                            "resource_id": "art-1",
+                            "filename": "report.pdf",
+                            "media_type": "application/pdf",
+                            "presentation": "pdf",
+                            "status": "available",
+                            "byte_size": 128,
+                        }
+                    ],
+                },
+            },
+            created_at=NOW,
+        )
+
+    class _ConvService:
+        async def turn_for_run(self, _user: Any, _run_id: str) -> Any:
+            return running_turn
+
+        async def run_external_sources(self, _user: Any, _run_id: str) -> dict[str, str]:
+            return dict(stored_sources)
+
+    class _Runs:
+        def subscribe(self, **_kwargs: Any) -> AsyncIterator[RunEvent]:
+            return event_stream()
+
+    class _Connections:
+        async def pinned_tool_labels(self, **_kwargs: Any) -> dict[str, str]:
+            return {}
+
+    app = application_double(config=DlightragConfig(), runs=_Runs(), connections=_Connections())
+    request = SimpleNamespace(
+        state=SimpleNamespace(user_context=None, application=app),
+        app=SimpleNamespace(state=SimpleNamespace(application=app)),
+        headers={},
+        query_params={},
+    )
+    monkeypatch.setattr(chat_routes, "get_application", lambda _req: app)
+    monkeypatch.setattr(chat_routes, "request_reader", AsyncMock(return_value=reader_of()))
+    monkeypatch.setattr(
+        chat_routes, "_projection_workspaces", AsyncMock(return_value=(set(), set()))
+    )
+
+    response = await chat_routes.answer_run_events(
+        RUN_ID,
+        cast(Any, request),
+        conversation_service=cast(Any, _ConvService()),
+    )
+    chunks: list[str] = []
+    async for chunk in response.body_iterator:
+        chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk))
+    raw = "".join(chunks)
+
+    assert attestation_calls == 1
+    assert "sealed-report" in raw
+    assert f"/web/api/runs/{RUN_ID}/resources/res-img-1" in raw
+
+    # A done event WITHOUT artifacts does not invoke the attestation resolver.
+    no_art_calls = 0
+
+    async def count_attestation() -> ArtifactAttestation:
+        nonlocal no_art_calls
+        no_art_calls += 1
+        return ArtifactAttestation(status="attested", skill="s", verifier="v")
+
+    await browser_frame(
+        RunEvent(
+            sequence=2,
+            event_type="done",
+            payload={"status": "succeeded", "result": {"answer": "plain text", "artifacts": []}},
+            created_at=NOW,
+        ),
+        run_id=RUN_ID,
+        attestation=count_attestation,
+        reader=reader_of(),
+    )
+    assert no_art_calls == 0

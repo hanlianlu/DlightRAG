@@ -34,7 +34,9 @@ from dlightrag.engine.runtime.records import (
     RunDeletion,
     RunEvent,
     RunExecutionOutcome,
+    ShutdownOutcome,
     Succeeded,
+    TerminalOutcome,
     WaitingForRepair,
 )
 from dlightrag.engine.runtime.store import OrphanSweepReader, RunStore
@@ -204,6 +206,7 @@ class RunSession:
         self._pending_chars = 0
         self._pending_reasoning: list[str] = []
         self._pending_reasoning_chars = 0
+        self._streamed_answer_parts: list[str] = []
         self._flush_deadline: float | None = None
         self._flush_task: asyncio.Task[None] | None = None
         self._background_failure: Exception | None = None
@@ -214,13 +217,19 @@ class RunSession:
         #: The one workspace-head commit this Run may make if it settles succeeded; the
         #: executor stages the tree, the terminal transaction applies the pointer.
         self.pending_workspace_head: AgentspaceHeadCommit | None = None
-        #: Partial result (such as cumulative token usage) recorded by an executor before a
-        #: Run fails or is cancelled, so non-succeeded Runs keep accurate cost accounting.
+        #: Partial result (such as cumulative token usage and streamed answer text) recorded by
+        #: an executor before a Run fails or is cancelled, so non-succeeded Runs keep accurate
+        #: cost accounting and partial drafts.
         self._partial_result: Mapping[str, Any] | None = None
 
     @property
     def partial_result(self) -> Mapping[str, Any] | None:
         return self._partial_result
+
+    @property
+    def streamed_text(self) -> str:
+        """The partial answer text streamed on the current draft so far."""
+        return "".join(self._streamed_answer_parts)
 
     def record_partial_result(self, result: Mapping[str, Any]) -> None:
         self._partial_result = dict(result)
@@ -329,6 +338,7 @@ class RunSession:
             # A model turn streams its reasoning before its answer; committing the
             # other channel first keeps the durable order the reader saw.
             await self._flush_reasoning_locked()
+            self._streamed_answer_parts.append(text)
             self._pending_tokens.append(text)
             self._pending_chars += len(text)
             now = asyncio.get_running_loop().time()
@@ -378,6 +388,8 @@ class RunSession:
                     payload={},
                 )
             )
+            if not self._cancel_requested:
+                self._streamed_answer_parts.clear()
             self._reset_pending = False
 
     async def emit_tool_event(
@@ -600,6 +612,7 @@ class RunCoordinator:
         executors: Mapping[RunKind, RunExecutor],
         query_worker_concurrency: int,
         corpus_mutation_worker_concurrency: int,
+        claim_run_kinds: Sequence[RunKind] | None = None,
         worker_id: str | None = None,
         heartbeat_seconds: float = RUN_HEARTBEAT_SECONDS,
         sweep_seconds: float = SWEEP_SECONDS,
@@ -618,9 +631,18 @@ class RunCoordinator:
         self._store = store
         self._executors = dict(executors)
         self._run_kinds = tuple(self._executors)
+        if claim_run_kinds is None:
+            self._claim_kinds = self._run_kinds
+        else:
+            unknown = set(claim_run_kinds) - set(self._executors)
+            if unknown:
+                raise ValueError(f"unknown claim_run_kinds: {', '.join(sorted(unknown))}")
+            self._claim_kinds = tuple(dict.fromkeys(claim_run_kinds))
         self._lane_kinds: dict[RunLane, tuple[RunKind, ...]] = {
-            "query": tuple(kind for kind in self._run_kinds if kind != "corpus_mutation"),
-            "corpus_mutation": tuple(kind for kind in self._run_kinds if kind == "corpus_mutation"),
+            "query": tuple(kind for kind in self._claim_kinds if kind != "corpus_mutation"),
+            "corpus_mutation": tuple(
+                kind for kind in self._claim_kinds if kind == "corpus_mutation"
+            ),
         }
         self._query_worker_concurrency = int(query_worker_concurrency)
         self._corpus_mutation_worker_concurrency = int(corpus_mutation_worker_concurrency)
@@ -649,6 +671,8 @@ class RunCoordinator:
         self._unsubscribe_wake: Callable[[], None] | None = None
         self._acceptance_lock = asyncio.Lock()
         self._closing = False
+        #: Whether this process accepts Runs for a worker of the deployment to claim (`accept_only`).
+        self._accepts_only = False
         self._scheduler: asyncio.Task[None] | None = None
         self._mutation_scheduler: asyncio.Task[None] | None = None
         self._sweeper: asyncio.Task[None] | None = None
@@ -669,8 +693,15 @@ class RunCoordinator:
         return self._worker_id
 
     @property
+    def claim_run_kinds(self) -> tuple[RunKind, ...]:
+        """The Run kinds this process's schedulers claim from durable storage."""
+        return self._claim_kinds
+
+    @property
     def is_started(self) -> bool:
-        """Whether this process can currently execute newly accepted runs."""
+        """Whether this process can currently execute newly accepted runs, or leaves them to a worker (`accept_only`)."""
+        if self._accepts_only:
+            return True
         tasks = [self._sweeper, self._maintainer]
         if self._lane_kinds["query"]:
             tasks.append(self._scheduler)
@@ -684,10 +715,18 @@ class RunCoordinator:
         async with self._acceptance_lock:
             yield self.is_started
 
+    def accept_only(self) -> None:
+        """Accept Runs and execute none, as an operator's command does.
+
+        A worker of the deployment claims them from the store they share: its claim loop polls. No process can answer for
+        another whether one is up, so whoever runs the command follows the Run it was given.
+        """
+        self._accepts_only = True
+
     async def start(self) -> None:
         """Begin claiming accepted runs and sweeping abandoned ones."""
         async with self._acceptance_lock:
-            if self._scheduler is not None:
+            if self._sweeper is not None:
                 return
             self._closing = False
             if self._subscribe_wake is not None:
@@ -941,6 +980,12 @@ class RunCoordinator:
             else:
                 assert_never(outcome)
         except asyncio.CancelledError:
+            if session.cancel_requested:
+                # User cancellation interrupts the task via ``cancel_local`` after
+                # marking ``session.observe_cancellation()``: commit the cancelled
+                # terminal state with any partial result and notify observers.
+                await self._finish_cancelled(session)
+                return
             # Join or cancel the flush timer before the requeue so no token
             # write can land after this worker released the lease.
             await session.aclose()
@@ -1060,6 +1105,9 @@ class RunCoordinator:
         if not outcome.committed:
             session.observe_lease_loss()
             return
+        if outcome.status == "cancelled":
+            self._settled(session, "cancelled")
+            return
         self._settled(session, "succeeded", stop_reason=_stop_reason(result))
 
     async def _finish_failure(
@@ -1078,8 +1126,9 @@ class RunCoordinator:
         if session.lease_lost:
             return
         effective_result = result if result is not None else session.partial_result
-        with contextlib.suppress(Exception):
-            await self._writes.shield(
+        outcome: TerminalOutcome | None = None
+        try:
+            outcome = await self._writes.shield(
                 self._store.finish_failure(
                     owner_id=session.owner_id,
                     run_id=session.run_id,
@@ -1090,7 +1139,18 @@ class RunCoordinator:
                     **({"result": effective_result} if effective_result is not None else {}),
                 )
             )
+        except Exception:
+            logger.warning(
+                "Run %s failed to commit terminal failure", session.run_id, exc_info=True
+            )
         self._broker.notify(session.owner_id, session.run_id)
+        if outcome is None or not outcome.committed:
+            if outcome is not None:
+                session.observe_lease_loss()
+            return
+        if outcome.status == "cancelled":
+            self._settled(session, "cancelled")
+            return
         self._settled(session, "failed", kind)
 
     async def _finish_cancelled(self, session: RunSession) -> None:
@@ -1098,26 +1158,39 @@ class RunCoordinator:
             await session._seal(flush_tokens=True)
         if session.lease_lost:
             return
-        await self._writes.shield(
-            self._store.finish_cancelled(
-                owner_id=session.owner_id,
-                run_id=session.run_id,
-                worker_id=session.worker_id,
-                fencing_epoch=session.fencing_epoch,
-                **(
-                    {"result": session.partial_result} if session.partial_result is not None else {}
-                ),
+        outcome: TerminalOutcome | None = None
+        try:
+            outcome = await self._writes.shield(
+                self._store.finish_cancelled(
+                    owner_id=session.owner_id,
+                    run_id=session.run_id,
+                    worker_id=session.worker_id,
+                    fencing_epoch=session.fencing_epoch,
+                    **(
+                        {"result": session.partial_result}
+                        if session.partial_result is not None
+                        else {}
+                    ),
+                )
             )
-        )
+        except Exception:
+            logger.warning(
+                "Run %s failed to commit terminal cancellation", session.run_id, exc_info=True
+            )
         self._broker.notify(session.owner_id, session.run_id)
+        if outcome is None or not outcome.committed:
+            if outcome is not None:
+                session.observe_lease_loss()
+            return
         self._settled(session, "cancelled")
 
     async def _release(self, session: RunSession) -> None:
         """Requeue owned work on shutdown; this is not crash recovery."""
         if session.lease_lost:
             return
-        with contextlib.suppress(Exception):
-            await self._writes.shield(
+        outcome: ShutdownOutcome | None = None
+        try:
+            outcome = await self._writes.shield(
                 self._store.release_for_shutdown(
                     owner_id=session.owner_id,
                     run_id=session.run_id,
@@ -1125,7 +1198,15 @@ class RunCoordinator:
                     fencing_epoch=session.fencing_epoch,
                 )
             )
+        except Exception:
+            logger.warning(
+                "Run %s failed to release lease for shutdown", session.run_id, exc_info=True
+            )
         self._broker.notify(session.owner_id, session.run_id)
+        if outcome == "cancelled":
+            self._settled(session, "cancelled")
+        elif outcome == "lease_lost":
+            session.observe_lease_loss()
 
 
 __all__ = [

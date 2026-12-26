@@ -20,12 +20,13 @@ const connection = v.pipe(v.strictObject({
   // estimated with the runtime's own token estimator. Null until a catalogue is published; a
   // disabled Connection's cost is hypothetical and still sent, so the card can state it.
   tool_count: v.nullable(v.number()), declaration_tokens: v.nullable(v.number()),
+  read_only: v.optional(v.boolean(), false),
 }), v.transform((w) => ({connectionId: w.connection_id, label: w.label, endpoint: w.endpoint,
   enabled: w.enabled, activationEpoch: w.activation_epoch, generation: w.generation,
   authorizationStatus: w.authorization_status, authentication: w.authentication, status: w.status,
   endpointHeaders: w.endpoint_headers, credentialHeader: w.credential_header,
   credentialPrefix: w.credential_prefix, toolCount: w.tool_count,
-  declarationTokens: w.declaration_tokens})));
+  declarationTokens: w.declaration_tokens, readOnly: w.read_only})));
 const preset = v.pipe(v.strictObject({
   preset_id: v.string(), label: v.string(), endpoint: v.string(),
   default_authentication: v.picklist(['none', 'bearer', 'header', 'oauth']),
@@ -70,8 +71,8 @@ export async function getConnections(signal?: AbortSignal): Promise<ConnectionsV
   return parseWire(await fetch('/web/api/connections/mcp', {signal}), view, connectionsRefusal);
 }
 
-type Change = {kind: 'create'; label: string; endpoint: string; endpointHeaders: EndpointHeaderPair[]}
-  | {kind: 'edit'; connectionId: string; label: string; endpoint: string; endpointHeaders?: EndpointHeaderPair[]}
+type Change = {kind: 'create'; label: string; endpoint: string; endpointHeaders: EndpointHeaderPair[]; readOnly?: boolean}
+  | {kind: 'edit'; connectionId: string; label: string; endpoint: string; endpointHeaders?: EndpointHeaderPair[]; readOnly?: boolean}
   | {kind: 'enable' | 'disable' | 'delete' | 'probe' | 'revoke'; connectionId: string; consentVersion?: 1}
   | {kind: 'bearer'; connectionId: string; bearer: string; endpoint?: string}
   | {kind: 'header'; connectionId: string; header: string; prefix: string; token: string; endpoint?: string};
@@ -84,10 +85,21 @@ export async function changeConnection(revision: string, command: Change, signal
   switch (command.kind) {
     case 'create':
       method = 'POST';
-      Object.assign(body, {label: command.label, endpoint: command.endpoint, endpoint_headers: command.endpointHeaders});
+      Object.assign(body, {
+        label: command.label,
+        endpoint: command.endpoint,
+        endpoint_headers: command.endpointHeaders,
+        ...(command.readOnly !== undefined ? {read_only: command.readOnly} : {}),
+      });
       break;
     case 'edit':
-      Object.assign(body, {kind: 'edit', label: command.label, endpoint: command.endpoint, endpoint_headers: command.endpointHeaders});
+      Object.assign(body, {
+        kind: 'edit',
+        label: command.label,
+        endpoint: command.endpoint,
+        endpoint_headers: command.endpointHeaders,
+        ...(command.readOnly !== undefined ? {read_only: command.readOnly} : {}),
+      });
       break;
     case 'enable': case 'disable':
       Object.assign(body, {kind: command.kind, ...(command.kind === 'enable' ? {consent_version: command.consentVersion} : {})}); break;

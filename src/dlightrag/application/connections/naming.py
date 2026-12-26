@@ -62,7 +62,11 @@ def name_catalogue(
             text = f"{text[: room - _HASH_CHARS - 1]}_{_digest(tool.remote_name)}"
         named.append(
             CatalogueTool(
-                tool.remote_name, tool.description, tool.input_schema, local_name=prefix + text
+                tool.remote_name,
+                tool.description,
+                tool.input_schema,
+                read_only_hint=tool.read_only_hint,
+                local_name=prefix + text,
             )
         )
     if len({tool.local_name for tool in named}) != len(named):

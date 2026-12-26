@@ -1768,6 +1768,23 @@ async def test_an_empty_javascript_shell_keeps_its_bytes_and_reads_as_its_render
     assert (fetch.calls, hosted.calls, renderer.calls) == (1, 1, [_SPA])
 
 
+async def test_a_page_whose_scripts_left_its_menu_alone_says_how_to_read_it_whole(serve) -> None:
+    """An issuer's news page gave a Run its skip links, 76 characters, and was taken for read."""
+    menu = b"<html><body><a href='#main'>Skip to main content</a><script src='app.js'></script></body></html>"
+    plain = b"<html><body><p>Closed on public holidays.</p></body></html>"
+
+    async def note_of(page: bytes, renderer: RecordingRenderer | None) -> str:
+        serve(_Fetch(page))
+        registry = ResourceRegistry(page_renderer=renderer)
+        read = await registry.read(registry.register_agent_url(_SPA), max_window_tokens=2000)
+        assert not read.rendered and read.content.strip()
+        return read.note or ""
+
+    assert "rendered=true" in await note_of(menu, RecordingRenderer({}))
+    assert "rendered=true" not in await note_of(plain, RecordingRenderer({}))
+    assert "rendered=true" not in await note_of(menu, None)  # no browser to render it
+
+
 async def test_after_an_explicit_render_a_plain_read_fetches_nothing_and_asks_no_provider(
     serve,
 ) -> None:

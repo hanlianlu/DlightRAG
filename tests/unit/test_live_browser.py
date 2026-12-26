@@ -1151,3 +1151,73 @@ async def test_a_lease_record_that_cannot_be_written_does_not_stop_the_person_dr
 
     assert (await live.take_control()).control == "human"
     assert live.control == "human"
+
+
+async def test_screencast_follows_active_page_across_popup_open_and_close():
+    """Opening a popup or closing it back to Tab 1 switches the screencast so video and input stay locked."""
+    tab1 = FakePage()
+    tab2 = FakePage()
+    browser = _FakeBrowser(tab1)
+    surface = PlaywrightLivePage(cast(Any, browser), LiveControl())
+    live = LiveBrowserSession(
+        owner_id=HOLDER.owner_id,
+        run_id=HOLDER.run_id,
+        page=surface,
+        settings=SETTINGS,
+        write_control=_recorder([]),
+    )
+
+    reader = live.frames()
+    assert (await anext(reader)).attached is True
+    for _ in range(200):
+        if "Page.startScreencast" in tab1.methods():
+            break
+        await asyncio.sleep(0.01)
+
+    tab1_jpeg = b"\xff\xd8tab1\xff\xd9"
+    tab2_jpeg = b"\xff\xd8tab2\xff\xd9"
+    tab1_back_jpeg = b"\xff\xd8tab1-back\xff\xd9"
+
+    tab1.cdp.frame(base64.b64encode(tab1_jpeg).decode())
+    first = await asyncio.wait_for(anext(reader), 2)
+    assert jpeg_of(first.frame) == tab1_jpeg
+    assert sequence_of(first.frame) == 1
+
+    # A popup/new tab becomes active while Tab 1 goes quiet; human input also lands on Tab 2.
+    seat = await live.take_control()
+    assert seat.token is not None
+    browser._page = tab2  # noqa: SLF001
+    await live.send(LiveInput(kind="mouse", action="click", x=12, y=34), token=seat.token)
+    assert tab2.mouse.events == [("click", 12, 34, "left", 1)]
+
+    for _ in range(200):
+        if "Page.startScreencast" in tab2.methods():
+            break
+        await asyncio.sleep(0.01)
+    assert "Page.stopScreencast" in tab1.methods()
+    assert tab1.cdp.detached is True
+    assert "Page.startScreencast" in tab2.methods()
+
+    tab2.cdp.frame(base64.b64encode(tab2_jpeg).decode())
+    while True:
+        update = await asyncio.wait_for(anext(reader), 2)
+        if update.frame is not None:
+            break
+    assert jpeg_of(update.frame) == tab2_jpeg
+    assert sequence_of(update.frame) == 2
+
+    # Closing the popup returns focus to Tab 1 instead of detaching the session.
+    browser._page = tab1  # noqa: SLF001
+    tab2.close()
+    for _ in range(200):
+        if tab1.methods().count("Page.startScreencast") == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert tab1.methods().count("Page.startScreencast") == 2
+
+    tab1.cdp.frame(base64.b64encode(tab1_back_jpeg).decode())
+    back = await asyncio.wait_for(anext(reader), 2)
+    assert jpeg_of(back.frame) == tab1_back_jpeg
+    assert sequence_of(back.frame) == 3
+
+    await reader.aclose()  # pyright: ignore[reportAttributeAccessIssue]

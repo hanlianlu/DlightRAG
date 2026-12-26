@@ -73,10 +73,13 @@ def test_write_failure_after_parent_creation_restores_accounting(
 ) -> None:
     env = HostEnvironment(tmp_path)
 
-    def fail_mkstemp(*_args: object, **_kwargs: object) -> tuple[int, str]:
+    def fail_temp_create(*_args: object, **_kwargs: object) -> tuple[int, str]:
         raise OSError("temporary creation failed")
 
-    monkeypatch.setattr("tempfile.mkstemp", fail_mkstemp)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.environment.confined_fs._create_temp_in_dir",
+        fail_temp_create,
+    )
     with pytest.raises(OSError, match="temporary creation failed"):
         env.write_bytes(env.resolve("new/parent/file.txt"), b"content")
 

@@ -8,7 +8,12 @@ from typing import Any, Literal, Protocol
 
 from dlightrag.application.answer.capabilities import AnswerCapabilities, RequestModelContext
 from dlightrag.application.answer.client_contracts import AnswerEffort
-from dlightrag.application.answer.errors import ACTIVE_RUN_LIMIT, ACTIVE_RUN_LIMIT_MESSAGE
+from dlightrag.application.answer.errors import (
+    ACTIVE_RUN_LIMIT,
+    ACTIVE_RUN_LIMIT_MESSAGE,
+    OWNER_DAILY_TOKEN_LIMIT_EXCEEDED,
+    OWNER_DAILY_TOKEN_LIMIT_MESSAGE,
+)
 from dlightrag.application.answer.execution.input import AnswerRunRequest
 from dlightrag.application.answer.feedback import AnswerFeedback
 from dlightrag.application.answer.image_capability import AnswerImageCapability
@@ -159,6 +164,8 @@ class RunPolicies(Protocol):
     async def effort_ceiling(self, caller: Caller | None, /) -> AnswerEffort: ...
 
     async def active_run_limit(self, caller: Caller | None, /) -> int | None: ...
+
+    async def owner_daily_token_limit(self, caller: Caller | None, /) -> int | None: ...
 
     async def sandbox_egress(self, caller: Caller | None, /) -> EgressProfile: ...
 
@@ -394,6 +401,17 @@ class ActiveRunLimitError(ApplicationUnavailableError):
     def __init__(self, limit: int) -> None:
         super().__init__(ACTIVE_RUN_LIMIT_MESSAGE)
         self.limit = limit
+
+
+class DailyTokenLimitError(ApplicationUnavailableError):
+    """The owner reached their rolling 24-hour Answer token limit (HTTP 429)."""
+
+    error_kind = OWNER_DAILY_TOKEN_LIMIT_EXCEEDED
+
+    def __init__(self, limit: int, *, spent: int | None = None) -> None:
+        super().__init__(OWNER_DAILY_TOKEN_LIMIT_MESSAGE)
+        self.limit = limit
+        self.spent = spent
 
 
 class AnswerRunAcceptor[T](RunReplayer[T], Protocol):

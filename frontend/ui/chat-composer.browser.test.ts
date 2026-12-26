@@ -5,6 +5,10 @@
 import {expect} from '@esm-bundle/chai';
 import {sendKeys} from '@web/test-runner-commands';
 import {AGENT_EFFORT_STORAGE_KEY} from '../lib/agent-effort.ts';
+import {
+  clearAllConversationDrafts,
+  readConversationDraft,
+} from '../lib/draft-store.ts';
 import {setLanguagePreference} from '../i18n/locale.ts';
 import {policy, restoreChatFeatureFixtures} from '../testing/chat-feature.ts';
 import {waitFor, chooseFiles, pageGoesAway} from '../testing/dom.ts';
@@ -13,8 +17,6 @@ import './chat-feature.ts';
 import {forgetStoredDraft, type ComposerSubmitDetail, type DlChatComposer} from './chat-composer.ts';
 
 restoreChatFeatureFixtures();
-
-const DRAFT_KEY = 'dlightrag.composerDraft';
 
 const originalFetch = window.fetch;
 
@@ -88,12 +90,12 @@ async function openSkillMenu(composer: DlChatComposer, count = SKILLS.length): P
 }
 
 beforeEach(() => {
-  localStorage.removeItem(DRAFT_KEY);
+  clearAllConversationDrafts();
 });
 
 afterEach(() => {
   window.fetch = originalFetch;
-  localStorage.removeItem(DRAFT_KEY);
+  clearAllConversationDrafts();
   document.body.replaceChildren();
 });
 
@@ -101,7 +103,7 @@ it('brings the unsent message back after a reload', async () => {
   const composer = mount();
   await type(composer, 'a question I had not sent');
   await settle();
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal('a question I had not sent');
+  expect(readConversationDraft(null)).to.equal('a question I had not sent');
 
   // A reload builds the element again; what the reader typed is in the box.
   composer.remove();
@@ -116,7 +118,7 @@ it('writes the message the moment the page goes away, before typing settles', as
 
   pageGoesAway();
 
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal('half a thought, then the provider page');
+  expect(readConversationDraft(null)).to.equal('half a thought, then the provider page');
 });
 
 it('forgets the message when the box is cleared, and a reload comes back empty', async () => {
@@ -126,7 +128,7 @@ it('forgets the message when the box is cleared, and a reload comes back empty',
 
   composer.clearText();
 
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal(null);
+  expect(readConversationDraft(null)).to.equal('');
   composer.remove();
   const reloaded = mount();
   await reloaded.updateComplete;
@@ -140,7 +142,7 @@ it('forgets the message when a sent one is cleared from the box', async () => {
 
   expect(composer.clearSubmittedText('accepted question')).to.equal(true);
 
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal(null);
+  expect(readConversationDraft(null)).to.equal('');
 });
 
 it('does not hand back a message the reader sent', async () => {
@@ -148,13 +150,13 @@ it('does not hand back a message the reader sent', async () => {
   await type(composer, 'this one goes to the agent');
   // Typing settles first, as it does when a reader pauses before sending.
   await settle();
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal('this one goes to the agent');
+  expect(readConversationDraft(null)).to.equal('this one goes to the agent');
 
   composer.querySelector<HTMLFormElement>('#query-form')!.requestSubmit();
   await composer.updateComplete;
 
   expect(boxOf(composer)).to.equal('');
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal(null);
+  expect(readConversationDraft(null)).to.equal('');
   composer.remove();
   const reloaded = mount();
   await reloaded.updateComplete;
@@ -168,7 +170,7 @@ it('forgets the message when the sign-in ends', async () => {
 
   forgetStoredDraft();
 
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal(null);
+  expect(readConversationDraft(null)).to.equal('');
 });
 
 it('offers the message in a cancelable event, and clears the box once a listener has taken it', async () => {
@@ -177,7 +179,7 @@ it('offers the message in a cancelable event, and clears the box once a listener
   composer.addEventListener('dl-composer-submit', (event) => { offer = event; });
   await type(composer, 'taken');
   pageGoesAway();
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal('taken');
+  expect(readConversationDraft(null)).to.equal('taken');
 
   composer.querySelector<HTMLFormElement>('#query-form')!.requestSubmit();
   await composer.updateComplete;
@@ -186,7 +188,7 @@ it('offers the message in a cancelable event, and clears the box once a listener
   expect(offer!.cancelable, 'a listener may refuse the message').to.equal(true);
   expect(offer!.bubbles && offer!.composed, 'and so may one above the composer').to.equal(true);
   expect(boxOf(composer)).to.equal('');
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal(null);
+  expect(readConversationDraft(null)).to.equal('');
 });
 
 it('keeps the words in the box, and in storage, when a listener refuses the message', async () => {
@@ -199,7 +201,7 @@ it('keeps the words in the box, and in storage, when a listener refuses the mess
   await type(composer, 'not just yet');
   // The words are stored before the refusal and must still be after it.
   pageGoesAway();
-  expect(localStorage.getItem(DRAFT_KEY)).to.equal('not just yet');
+  expect(readConversationDraft(null)).to.equal('not just yet');
 
   composer.querySelector<HTMLFormElement>('#query-form')!.requestSubmit();
   await composer.updateComplete;
@@ -208,11 +210,88 @@ it('keeps the words in the box, and in storage, when a listener refuses the mess
   expect(refusals).to.equal(1);
   expect(boxOf(composer)).to.equal('not just yet');
   expect(composer.hasDraft).to.equal(true);
-  expect(localStorage.getItem(DRAFT_KEY), 'a reload still brings the words back').to.equal('not just yet');
+  expect(readConversationDraft(null), 'a reload still brings the words back').to.equal('not just yet');
   composer.remove();
   const reloaded = mount();
   await reloaded.updateComplete;
   expect(boxOf(reloaded)).to.equal('not just yet');
+});
+
+it('saves and restores drafts per conversation and resizes multiline drafts on switch', async () => {
+  const composer = mount();
+  await type(composer, 'new chat draft');
+
+  composer.conversationId = 'conv-a';
+  await composer.updateComplete;
+  expect(boxOf(composer)).to.equal('');
+  expect(readConversationDraft(null)).to.equal('new chat draft');
+
+  await type(composer, 'line one\nline two\nline three');
+  composer.conversationId = 'conv-b';
+  await composer.updateComplete;
+  expect(boxOf(composer)).to.equal('');
+
+  composer.conversationId = 'conv-a';
+  await composer.updateComplete;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await composer.updateComplete;
+  expect(boxOf(composer)).to.equal('line one\nline two\nline three');
+  expect(composer.querySelector('form')?.classList.contains('multiline')).to.equal(true);
+
+  composer.conversationId = null;
+  await composer.updateComplete;
+  expect(boxOf(composer)).to.equal('new chat draft');
+});
+
+it('does not hijack global drop or paste when a dialog is open, composer is inert, or target is Workspace Files', async () => {
+  const composer = mount();
+  composer.attachmentPolicy = policy;
+  await composer.updateComplete;
+  let workspaceDrops = 0;
+  composer.addEventListener('dl-composer-workspace-drop', () => { workspaceDrops += 1; });
+
+  const makeDrop = () => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['png'], 'shot.png', {type: 'image/png'}));
+    dt.items.add(new File(['md'], 'doc.md', {type: 'text/markdown'}));
+    return dt;
+  };
+
+  // 1) Open modal dialog blocks global drop and paste.
+  const dialog = document.createElement('dialog');
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  const dialogDrop = new DragEvent('drop', {dataTransfer: makeDrop(), bubbles: true, cancelable: true});
+  document.dispatchEvent(dialogDrop);
+  const dialogPaste = new Event('paste', {bubbles: true});
+  Object.defineProperty(dialogPaste, 'clipboardData', {value: makeDrop()});
+  document.dispatchEvent(dialogPaste);
+  await composer.updateComplete;
+  expect(dialogDrop.defaultPrevented).to.equal(false);
+  expect(composer.handles.attachments.size).to.equal(0);
+  dialog.close();
+  dialog.remove();
+
+  // 2) Inert composer ignores drop and paste.
+  composer.inert = true;
+  const inertDrop = new DragEvent('drop', {dataTransfer: makeDrop(), bubbles: true, cancelable: true});
+  document.dispatchEvent(inertDrop);
+  await composer.updateComplete;
+  expect(inertDrop.defaultPrevented).to.equal(false);
+  expect(composer.handles.attachments.size).to.equal(0);
+  composer.inert = false;
+
+  // 3) Drops onto dl-inspector-files are left to the Files panel (images are not stolen).
+  const filesPanel = document.createElement('dl-inspector-files');
+  const targetChild = document.createElement('div');
+  filesPanel.appendChild(targetChild);
+  document.body.appendChild(filesPanel);
+  const filesDrop = new DragEvent('drop', {dataTransfer: makeDrop(), bubbles: true, cancelable: true});
+  targetChild.dispatchEvent(filesDrop);
+  await composer.updateComplete;
+  expect(filesDrop.defaultPrevented).to.equal(false);
+  expect(composer.handles.attachments.size).to.equal(0);
+  expect(workspaceDrops).to.equal(0);
 });
 
 it('keeps a skill directive in the box too when its message is refused, and sends it once it is taken', async () => {

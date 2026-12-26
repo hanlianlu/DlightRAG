@@ -29,6 +29,7 @@ from dlightrag.application.access.principal import UserContext, owner_id_from_us
 from dlightrag.application.notices.core_types import (
     CONVERSATION_TURN_REFUSED,
     CORE_TYPES,
+    GOAL_COMPLETED,
     NOTICES_OVERFLOW,
     OPERATOR_NOTE,
     SCHEDULE_CHECK_CAPPED,
@@ -724,6 +725,7 @@ def test_reading_can_only_end_a_type_its_reader_ends() -> None:
         SCHEDULE_CHECK_SET.name,
         SCHEDULE_CHECK_CAPPED.name,
         SCHEDULE_FLAGGED.name,
+        GOAL_COMPLETED.name,
         CONVERSATION_TURN_REFUSED.name,
     ]
 

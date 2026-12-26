@@ -261,9 +261,13 @@ it('searches the Run\'s steps and opens the agent a match names', async () => {
   expect(stepRows[0]!.textContent ?? '', 'a marked step reads without its mark').to.not.contain('Failed');
   expect(stepRows[1]!.textContent).to.contain('Child agent');
 
-  // A row opens the agent that stated the step.
+  // A row opens the agent that stated the step and passes stepFocus so that step is highlighted.
   stepRows[1]!.click();
   await waitFor(() => dock.querySelector('[data-agent-session="a"][aria-current="true"]') !== null);
+  const agentSession = session(dock) as (HTMLElement & {stepFocus?: {agent: string; sequence: number; nonce: number} | null}) | null;
+  expect(agentSession?.stepFocus?.agent).to.equal('a');
+  expect(agentSession?.stepFocus?.sequence).to.be.a('number');
+  expect(agentSession?.stepFocus?.nonce).to.be.greaterThan(0);
   expect(dock.textContent ?? '').to.contain('The child looked too.');
 
   // Clearing the words restores the dossier, whose Quality tab still states the Run's decisions.

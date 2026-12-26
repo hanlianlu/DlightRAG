@@ -70,6 +70,10 @@ def test_localized_sources_are_the_server_messages_verbatim() -> None:
         answer_errors.CURRENT_IMAGES_UNSUPPORTED: image_capability._ERROR_IMAGES_NOT_SUPPORTED,
         # The caller's own limit of Answers in progress: refused at admission, in these words.
         answer_errors.ACTIVE_RUN_LIMIT: answer_errors.ACTIVE_RUN_LIMIT_MESSAGE,
+        # The caller's rolling 24-hour Answer token budget: refused at admission, in these words.
+        answer_errors.OWNER_DAILY_TOKEN_LIMIT_EXCEEDED: (
+            answer_errors.OWNER_DAILY_TOKEN_LIMIT_MESSAGE
+        ),
         # A lost agent lane: the answer did not run, and its retry is stated in the copy.
         answer_errors.SESSION_BUSY: answer_errors.SESSION_BUSY_MESSAGE,
         # A conversation that no longer fits the model, found by the provider or after a

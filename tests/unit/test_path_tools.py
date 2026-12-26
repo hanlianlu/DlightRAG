@@ -679,7 +679,7 @@ async def test_path_tool_order_and_hardened_contract_versions(tmp_path: Path) ->
     assert versions == {
         "read": 6,
         "view": 2,
-        "bash": 4,
+        "bash": 5,
         "edit": 4,
         "write": 3,
         "grep": 5,

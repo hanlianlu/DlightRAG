@@ -151,7 +151,20 @@ export function applyAnswerEvent(
         return settled(turn, {state: 'failed', error: SERVICE_ERROR_TEXT, activity: null});
       }
       if (payload.status === 'cancelled') {
-        return settled(turn, {state: 'cancelled', activity: null});
+        const partialPresentation = payload.presentation
+          ? parseAnswerPresentation(payload.presentation)
+          : null;
+        return settled(turn, {
+          state: 'cancelled',
+          ...(partialPresentation
+            ? {
+                presentation: partialPresentation,
+                streamText: partialPresentation.answerText || turn.streamText,
+              }
+            : {}),
+          ...(payload.usage ? {usage: payload.usage} : {}),
+          activity: null,
+        });
       }
       // The frame's presentation is the one the history serves, so the schema that
       // owns the type reads it; a missing or malformed one is a service error.

@@ -175,6 +175,11 @@ export class DlInspector extends LightElement {
     this.#children()?.applyEvents(runId, events);
   }
 
+  /** Refresh an open Agentspace dock after a Run settles so new files appear immediately. */
+  refreshAgentspace(): void {
+    this.#agentspace()?.refresh();
+  }
+
   /** Open Files if needed, then upload through the Files content owner. */
   async uploadFiles(
     files: readonly File[],

@@ -168,3 +168,28 @@ test('create and edit state endpoint headers as non-secret pairs', async () => {
   await changeConnection('revision', {kind: 'edit', connectionId: 'connection', label: 'Feishu/Lark',
     endpoint: 'https://mcp.feishu.cn/mcp', endpointHeaders: []});
 });
+
+test('connections read_only defaults to false when omitted and round-trips through edit', async () => {
+  const {changeConnection} = await import('./connections.ts');
+  const base = {connection_id: 'one', label: 'Docs', endpoint: 'https://mcp.example/mcp', enabled: false,
+    activation_epoch: 1, generation: 0, authentication: 'none', endpoint_headers: [],
+    credential_header: null, credential_prefix: null, authorization_status: null, status: 'disabled',
+    tool_count: null, declaration_tokens: null};
+  globalThis.fetch = async () => Response.json({revision: '1', connections: [base], presets: []});
+  assert.equal((await getConnections()).connections[0]?.readOnly, false);
+
+  globalThis.fetch = async () => Response.json({revision: '2', connections: [{...base, read_only: true}], presets: []});
+  assert.equal((await getConnections()).connections[0]?.readOnly, true);
+
+  globalThis.fetch = async (_url, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)), {
+      expected_revision: '2', kind: 'edit', label: 'Docs',
+      endpoint: 'https://mcp.example/mcp', read_only: true,
+    });
+    return Response.json({revision: '3', connections: [{...base, read_only: true}], presets: []});
+  };
+  const updated = await changeConnection('2', {
+    kind: 'edit', connectionId: 'one', label: 'Docs', endpoint: 'https://mcp.example/mcp', readOnly: true,
+  });
+  assert.equal(updated.connections[0]?.readOnly, true);
+});

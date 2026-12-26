@@ -370,13 +370,10 @@ async def test_foreground_argument_quota_rejects_before_any_transport():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("is_error", [False, True])
-async def test_a_result_with_media_is_unsupported_unless_the_remote_tool_failed(
-    monkeypatch, is_error
-):
+async def test_mixed_content_preserves_text_and_pure_media_raises_unsupported_result(monkeypatch):
     monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
 
-    def handler(request):
+    def mixed_handler(request):
         body = json.loads(request.content)
         if "id" not in body:
             return httpx2.Response(202)
@@ -394,25 +391,292 @@ async def test_a_result_with_media_is_unsupported_unless_the_remote_tool_failed(
                     {"type": "image", "data": "eA==", "mimeType": "image/png"},
                     {"type": "audio", "data": "eA==", "mimeType": "audio/wav"},
                 ],
-                "isError": is_error,
+                "isError": False,
             }
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
 
-    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
-    with pytest.raises(ConnectionsError) as error:
-        await mcp.call(
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(mixed_handler))
+    res = await mcp.call(
+        endpoint="https://fixture.example/mcp",
+        access=None,
+        policy=ConnectionPolicy(call_timeout=5),
+        name="write",
+        arguments={},
+    )
+    assert res.is_error is False
+    assert res.text_content == "saved\n[omitted 3 non-text content item(s)]"
+
+    def pure_media_handler(request):
+        body = json.loads(request.content)
+        if "id" not in body:
+            return httpx2.Response(202)
+        if body["method"] == "initialize":
+            result = {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake", "version": "1"},
+            }
+        else:
+            result = {
+                "content": [
+                    {"type": "image", "data": "eA==", "mimeType": "image/png"},
+                    {"type": "audio", "data": "eA==", "mimeType": "audio/wav"},
+                ],
+                "isError": False,
+            }
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    mcp_media = PersonalMcpClient(
+        transport_factory=lambda: httpx2.MockTransport(pure_media_handler)
+    )
+    with pytest.raises(UnsupportedResultError) as error:
+        await mcp_media.call(
             endpoint="https://fixture.example/mcp",
             access=None,
             policy=ConnectionPolicy(call_timeout=5),
             name="write",
             arguments={},
         )
+    assert error.value.kinds == ("image", "audio")
 
-    if is_error:
-        assert not isinstance(error.value, UnsupportedResultError)
-    else:
-        assert isinstance(error.value, UnsupportedResultError)
-        assert error.value.kinds == ("image", "audio")
+
+@pytest.mark.asyncio
+async def test_remote_tool_is_error_surfaces_redacted_sanitized_bounded_text(monkeypatch):
+    from dlightrag.application.connections.models import RemoteToolError
+
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    secret = "tok-super-secret-value"
+    long_error = f"Missing required id for {secret}\x00\x07; " + ("detail " * 400)
+    handler = json_rpc(
+        {
+            "tools/call": {
+                "content": [{"type": "text", "text": long_error}],
+                "isError": True,
+            }
+        }
+    )
+
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
+    with pytest.raises(RemoteToolError) as err:
+        await mcp.call(
+            endpoint="https://fixture.example/mcp",
+            access=access(secret),
+            policy=ConnectionPolicy(call_timeout=5),
+            name="lookup",
+            arguments={},
+        )
+    assert secret not in err.value.detail
+    assert "[redacted]" in err.value.detail
+    assert "\x00" not in err.value.detail and "\x07" not in err.value.detail
+    assert len(err.value.detail) <= 2000
+    assert err.value.detail.endswith("…")
+
+
+@pytest.mark.asyncio
+async def test_connections_dispatch_returns_remote_tool_error_without_degrading_connection():
+    import asyncio
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from dlightrag.application.connections.models import (
+        CatalogueTool,
+        DispatchCredentials,
+        RemoteToolError,
+    )
+    from dlightrag.application.connections.service import Connections
+    from dlightrag.engine.agent.run.bindings import RunConnectionBinding, RunToolClaim
+    from dlightrag.engine.agent.tools.contracts import ToolRuntime
+    from dlightrag.engine.credential_cipher import CredentialCipher
+
+    observed_errors: list[str | None] = []
+    tool = CatalogueTool(
+        "get_page",
+        "Fetch a page",
+        {"type": "object", "properties": {"id": {"type": "string"}}},
+        read_only_hint=True,
+        local_name="mcp__notion__get_page",
+    )
+    dispatch = DispatchCredentials(
+        connection_id="c1",
+        generation=1,
+        activation_epoch=1,
+        endpoint="https://fixture.example/mcp",
+        grant_id=None,
+        secret_version=0,
+        envelope=None,
+    )
+
+    class _Store:
+        async def dispatch_gate(self, **_: Any) -> DispatchCredentials:
+            return dispatch
+
+        async def dispatch_alive(self, **_: Any) -> bool:
+            return True
+
+        async def wait_dispatch_change(self, timeout: float) -> None:
+            await asyncio.sleep(timeout)
+
+        async def observe_call(self, *, owner_id: str, dispatch: Any, error: str | None) -> None:
+            del owner_id, dispatch
+            observed_errors.append(error)
+
+    class _Mcp:
+        async def call(self, **_: Any) -> Any:
+            raise RemoteToolError("Invalid page_id: expected UUID")
+
+    connections = Connections(
+        store=cast(Any, _Store()),
+        mcp=cast(Any, _Mcp()),
+        cipher=CredentialCipher(None),
+        policy=ConnectionPolicy(),
+    )
+
+    class _Raw:
+        def model_dump(self) -> dict[str, Any]:
+            return {"id": "not-a-uuid"}
+
+    async def _no_cancel() -> None:
+        return None
+
+    claim = RunToolClaim("owner-1", "run-1", "worker-1", 1, _no_cancel)
+    runtime = ToolRuntime(
+        tool_name=tool.local_name,
+        call_id="call-1",
+        execution_scope="scope-1",
+        fencing_epoch=1,
+        intent_id=cast(Any, SimpleNamespace(value="intent-1")),
+        _update_sink=cast(Any, None),
+    )
+    result = await connections._dispatch(
+        tool,
+        claim,
+        (RunConnectionBinding("owner-1", "c" * 32, 1, 1, "a" * 64),),
+        cast(Any, _Raw()),
+        runtime,
+    )
+
+    assert result.is_error is True
+    assert "Invalid page_id: expected UUID" in result.text_content
+    assert "Outcome may be unknown" not in result.text_content
+    assert observed_errors == [None]
+
+
+@pytest.mark.asyncio
+async def test_read_only_connection_discovers_hints_and_filters_tools_at_bind_and_view(
+    monkeypatch,
+):
+    from typing import Any, cast
+
+    from dlightrag.adapters.http.browser.routes.connections import CreateInput, EditInput
+    from dlightrag.application.connections.models import (
+        PinnedCatalogue,
+        StoredConnection,
+    )
+    from dlightrag.application.connections.naming import name_catalogue
+    from dlightrag.application.connections.service import Connections
+    from dlightrag.engine.agent.run.bindings import RunConnectionBinding
+    from dlightrag.engine.credential_cipher import CredentialCipher
+
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    handler = json_rpc(
+        {
+            "tools/list": {
+                "tools": [
+                    {
+                        "name": "read_doc",
+                        "description": "Read a doc",
+                        "inputSchema": {"type": "object"},
+                        "annotations": {"readOnlyHint": True},
+                    },
+                    {
+                        "name": "delete_doc",
+                        "description": "Delete a doc",
+                        "inputSchema": {"type": "object"},
+                        "annotations": {"readOnlyHint": False},
+                    },
+                    {
+                        "name": "mystery_op",
+                        "description": "Unannotated op",
+                        "inputSchema": {"type": "object"},
+                    },
+                ]
+            }
+        }
+    )
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
+    discovered = await mcp.discover(
+        endpoint="https://fixture.example/mcp",
+        access=None,
+        policy=ConnectionPolicy(),
+    )
+    assert [t.get("read_only_hint") for t in discovered.tools] == [True, False, None]
+
+    # Validate + name preserves read_only_hint.
+    connections = Connections(
+        store=cast(Any, None),
+        mcp=mcp,
+        cipher=CredentialCipher(None),
+        policy=ConnectionPolicy(),
+    )
+    validated = connections._validate_catalogue(
+        list(discovered.tools), endpoint="https://fixture.example/mcp"
+    )
+    named = name_catalogue(validated, label="Docs", connection_id="c1")
+    by_remote = {tool.remote_name: tool for tool in named}
+    assert by_remote["read_doc"].read_only_hint is True
+    assert by_remote["delete_doc"].read_only_hint is False
+    assert by_remote["mystery_op"].read_only_hint is None
+
+    # bind_run with read_only=True exposes ONLY read_only_hint is True tools.
+    binding = RunConnectionBinding("owner-1", "c" * 32, 1, 1, "a" * 64)
+
+    class _ReadOnlyStore:
+        async def run_catalogues(self, owner_id: str) -> tuple[PinnedCatalogue, ...]:
+            assert owner_id == "owner-1"
+            return (PinnedCatalogue(binding, named, "Docs", read_only=True),)
+
+    ro_connections = Connections(
+        store=cast(Any, _ReadOnlyStore()),
+        mcp=mcp,
+        cipher=CredentialCipher(None),
+        policy=ConnectionPolicy(),
+    )
+    bound = await ro_connections.bind_run(owner_id="owner-1")
+    assert [tool.name for tool in bound.tools] == [by_remote["read_doc"].local_name]
+
+    # Settings view reflects read_only flag and exposed tool_count.
+    view = ro_connections._connection_view(
+        StoredConnection(
+            owner_id="owner-1",
+            connection_id="c1",
+            revision=1,
+            label="Docs",
+            endpoint="https://fixture.example/mcp",
+            enabled=True,
+            activation_epoch=1,
+            generation=1,
+            grant_id=None,
+            status="ready",
+            catalogue=named,
+            catalogue_created_at="2026-12-26T00:00:00Z",
+            last_error_kind=None,
+            read_only=True,
+        )
+    )
+    assert view.read_only is True
+    assert view.tool_count == 1
+
+    # Browser route schemas accept read_only on create and edit.
+    assert (
+        CreateInput(
+            expected_revision="0",
+            label="Docs",
+            endpoint="https://fixture.example/mcp",
+            read_only=True,
+        ).read_only
+        is True
+    )
+    assert EditInput(expected_revision="1", kind="edit", read_only=True).read_only is True
 
 
 def test_an_unshowable_result_says_the_call_completed() -> None:

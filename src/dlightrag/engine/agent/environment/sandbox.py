@@ -152,19 +152,35 @@ class SandboxProvider(Protocol):
     async def aclose(self) -> None: ...
 
 
+#: Container-local cache root outside the Agentspace volume, so package-manager caches
+#: (such as ``uv`` ephemeral environments, wheel caches, and XDG/pip/npm caches) never
+#: drop symlinks or cache churn inside the workspace integrity and quota boundary.
+_SANDBOX_CACHE_ROOT = "/tmp/dlightrag-cache"  # noqa: S108 - isolated per-Run sandbox container /tmp outside Agentspace
+
+
 def process_environment(*, home: Path, tmp: Path) -> dict[str, str]:
     """The environment every Agent process is given, beyond what its sandbox image sets.
 
     A sandbox starts from the image's own variables (``PATH`` and the interpreter's), so nothing
     of the application's environment can reach it and no deny-list is needed. What is added here
     is only what a process needs to behave the same on every call: a writable ``HOME`` and
-    temporary directory inside the Agentspace, and fixed locale, time zone and prompts.
+    temporary directory inside the Agentspace, container-local cache roots outside the
+    Agentspace integrity scan (with ``UV_LINK_MODE=copy`` so ``uv`` never plants symlinks in the
+    workspace), and fixed locale, time zone and prompts.
     """
     return {
         "HOME": str(home),
         "TMPDIR": str(tmp),
         "TEMP": str(tmp),
         "TMP": str(tmp),
+        "XDG_CACHE_HOME": f"{_SANDBOX_CACHE_ROOT}/xdg",
+        "UV_CACHE_DIR": f"{_SANDBOX_CACHE_ROOT}/uv",
+        "UV_LINK_MODE": "copy",
+        "UV_PYTHON_INSTALL_DIR": f"{_SANDBOX_CACHE_ROOT}/uv-python",
+        "UV_TOOL_DIR": f"{_SANDBOX_CACHE_ROOT}/uv-tools",
+        "PIP_CACHE_DIR": f"{_SANDBOX_CACHE_ROOT}/pip",
+        "NPM_CONFIG_CACHE": f"{_SANDBOX_CACHE_ROOT}/npm",
+        "PYTHONPYCACHEPREFIX": f"{_SANDBOX_CACHE_ROOT}/pycache",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "UTC",

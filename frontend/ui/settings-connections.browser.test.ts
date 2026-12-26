@@ -100,8 +100,9 @@ it('states the token cost alone when the projection has no tool count', async ()
   await openCard(feature, 'fixture');
   const card = feature.querySelector('[data-card="fixture"]')!.closest('article')!;
 
-  expect(card.textContent).to.contain('≈ 12.3K tokens per request');
-  expect(card.textContent).not.to.contain('tools');
+  const cost = card.querySelector('[data-declaration-cost]')!;
+  expect(cost.textContent).to.contain('≈ 12.3K tokens per request');
+  expect(cost.textContent).not.to.contain('tools');
 });
 
 it('says nothing about declaration cost until a catalogue is published', async () => {
@@ -993,4 +994,39 @@ it('confirms and revokes an active OAuth authorization without showing Revoke wh
   expect(feature.querySelector('[data-revoke="fixture"]') === null).to.equal(true);
   expect(feature.querySelector('[data-card="fixture"]')!.textContent).to.contain('Revoked');
   expect(toasts).to.deep.equal([{message: 'Revoked authorization for External.'}]);
+});
+
+it('toggles per-connection read-only mode via edit command and surfaces Read-only in metadata', async () => {
+  const commands: Wire[] = [];
+  let readOnly = false;
+  window.fetch = async (url, init) => {
+    if (init?.method) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      commands.push({url: String(url), method: init.method, body});
+      if (typeof body.read_only === 'boolean') readOnly = body.read_only;
+    }
+    return Response.json({
+      revision: readOnly ? '2' : '1',
+      connections: [{...draft, read_only: readOnly}],
+      presets: [],
+    });
+  };
+  const feature = mount();
+  await openCard(feature, 'fixture');
+
+  const toggle = feature.querySelector<HTMLButtonElement>('[data-read-only-switch="fixture"]')!;
+  expect(toggle.getAttribute('aria-checked')).to.equal('false');
+  toggle.click();
+  await waitFor(() => commands.length === 1 && !feature.busy);
+
+  expect(commands[0]!.method).to.equal('PATCH');
+  expect(commands[0]!.body).to.deep.equal({
+    expected_revision: '1',
+    kind: 'edit',
+    label: 'External',
+    endpoint: 'https://fixture.example/mcp',
+    read_only: true,
+  });
+  expect(feature.querySelector('[data-read-only-switch="fixture"]')!.getAttribute('aria-checked')).to.equal('true');
+  expect(feature.querySelector('[data-row-meta]')!.textContent).to.contain('Read-only');
 });

@@ -1789,3 +1789,27 @@ async def test_a_run_a_check_or_an_outside_call_started_is_not_kept_as_quiet(wor
     await world.firer.settle(_settled(started.run_id))
 
     assert world.turns.quiet == []
+
+
+async def test_schedule_firer_check_goal_budget_enforces_daily_ceiling_every_round(
+    world: World,
+) -> None:
+    from dlightrag.agent_modules.schedules.flag import fire_goal_id
+
+    schedule = await world.schedule(goal_max_rounds=3)
+    await world.firer.look()
+    (fire,) = world.fires(schedule)
+    goal_id = fire_goal_id(fire.fire_id)
+
+    # Under budget: continuation allowed.
+    world.store.spent = 600
+    assert await world.firer.check_goal_budget(owner_id=OWNER, goal_id=goal_id) is None
+
+    # Exhausted: continuation blocked with clear reason.
+    world.store.spent = 1200
+    reason = await world.firer.check_goal_budget(owner_id=OWNER, goal_id=goal_id)
+    assert reason is not None
+    assert "1000" in reason
+
+    # Non-schedule goals are unaffected.
+    assert await world.firer.check_goal_budget(owner_id=OWNER, goal_id="plain-goal-id") is None

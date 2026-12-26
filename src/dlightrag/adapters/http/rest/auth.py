@@ -9,7 +9,7 @@ from fastapi import HTTPException, Request
 
 from dlightrag.application.access.authentication import (
     AuthenticationError,
-    authenticate_bearer_token,
+    verify_bearer_token_async,
 )
 from dlightrag.application.access.principal import UserContext
 from dlightrag.application.settings.projections import authentication_settings
@@ -40,7 +40,7 @@ async def get_current_user(request: Request) -> UserContext:
     raw_token = _extract_bearer_token(request)
     user_id = request.headers.get("X-User-Id", "anonymous")
     try:
-        return authenticate_bearer_token(
+        return await verify_bearer_token_async(
             raw_token,
             authentication_settings(cfg),
             default_user_id=user_id,

@@ -114,6 +114,8 @@ _STEP_WINDOWS = 2
 #: How long a gap between frames makes the next one start a fresh window: a page that went
 #: quiet is neither behind nor clear, and the frames either side of the gap are not one run.
 _QUIET_SECONDS = 2.0
+#: How often an idle frame wait wakes to check whether the Run's active page switched (e.g. popup).
+_PAGE_SWITCH_POLL_SECONDS = 0.15
 
 
 #: A subscriber's slot holds the newest event only; this tells its reader to stop.
@@ -261,8 +263,9 @@ class _Screencast:
     of unacknowledged is the frame it is handed next.
     """
 
-    def __init__(self, page: Page) -> None:
+    def __init__(self, page: Page, *, is_current: Callable[[], bool] | None = None) -> None:
         self._page = page
+        self._is_current = is_current
         self._session: Any = None
         self._ready = asyncio.Event()
         self._pending: Frame | None = None
@@ -321,6 +324,14 @@ class _Screencast:
         self._budget = None
         self._ready.set()
 
+    def wake(self) -> None:
+        """Wake a waiting ``newest()`` call so the pump can inspect an active-page switch."""
+        self._ready.set()
+
+    async def ack(self, frame_id: int) -> None:
+        """Acknowledge one frame, letting the browser spend its next encode."""
+        await self._ack(frame_id)
+
     async def newest(self, acknowledges: int | None = None) -> Frame | None:
         """The next frame, acknowledging the one it supersedes, or None once the page is gone.
 
@@ -335,6 +346,8 @@ class _Screencast:
         while True:
             if self._failed:
                 return None
+            if self._is_current is not None and not self._is_current():
+                return None
             pending = self._pending
             if pending is not None:
                 self._pending = None
@@ -344,7 +357,11 @@ class _Screencast:
             # Clear, then look again: a frame that arrived between the two would otherwise
             # leave a set event with nothing behind it, and this wait would sit on it.
             self._ready.clear()
-            if self._pending is not None:
+            if (
+                self._pending is not None
+                or self._page.is_closed()
+                or (self._is_current is not None and not self._is_current())
+            ):
                 continue
             await self._ready.wait()
 
@@ -474,6 +491,7 @@ class LiveBrowserSession:
         self._subscribers: list[_Subscriber] = []
         self._pump: asyncio.Task[None] | None = None
         self._screencast: _Screencast | None = None
+        self._active_page: Page | None = None
         self._idle: asyncio.Task[None] | None = None
         self._input = asyncio.Event()
         self._deadline = clock() + settings.session_seconds
@@ -645,6 +663,8 @@ class LiveBrowserSession:
         if page is None:
             raise page_failure("no_page")
         await self._dispatch(page, event)
+        if self._screencast is not None and self._page.page() is not self._active_page:
+            self._screencast.wake()
         if event.sequence:
             self._input_sequence = event.sequence
         if key:
@@ -739,26 +759,35 @@ class LiveBrowserSession:
         pump.cancel()
         await asyncio.gather(pump, return_exceptions=True)
 
+    async def _attach_screencast(self, page: Page) -> _Screencast:
+        """Start a screencast bound to ``page`` and record it as this session's active page."""
+        screencast = _Screencast(page, is_current=lambda target=page: self._page.page() is target)
+        await screencast.start(self._budget)
+        self._screencast = screencast
+        self._active_page = page
+        return screencast
+
     async def _pump_frames(self) -> None:
-        """The one screencast of this Run's page, and the pace its frames are handed on at.
+        """The one screencast of this Run's active page, and the pace its frames are handed on at.
 
         One frame is in hand at a time and the browser is not asked for another until this
         loop asks for it: the frame the reader has finished with is acknowledged as the next
         one is waited on, so what Chromium may queue ahead of this session is bounded by how
-        fast the session delivers rather than by how fast the page paints.
+        fast the session delivers rather than by how fast the page paints. Whenever the Run's
+        active page changes (a popup or new tab opens, or a popup closes back to its opener),
+        the old screencast is torn down and attached to the newly active page so video and
+        input stay locked to the same tab.
         """
-        page = self._page.page()
-        if page is None:
+        current_page = self._page.page()
+        if current_page is None or current_page.is_closed():
             await self._finish("detached")
             return
-        screencast = _Screencast(page)
         try:
-            await screencast.start(self._budget)
+            screencast = await self._attach_screencast(current_page)
         except PlaywrightError:
             logger.warning("Failed to start a live browser screencast", exc_info=True)
             await self._finish("unreachable")
             return
-        self._screencast = screencast
         #: The frame this loop has finished with, acknowledged as the next one is waited on.
         acknowledged: int | None = None
         reason = ""
@@ -768,17 +797,48 @@ class LiveBrowserSession:
                 if remaining <= 0:
                     reason = "expired"
                     break
-                try:
-                    # The wait is bounded by the session's cap, and a cancelled wait is the
-                    # cap arriving: nothing inside the screencast turns it into a silence.
-                    frame = await asyncio.wait_for(screencast.newest(acknowledged), remaining)
-                except TimeoutError:
-                    reason = "expired"
+                latest_page = self._page.page()
+                if latest_page is None or latest_page.is_closed():
+                    reason = "detached"
                     break
+                if latest_page is not current_page:
+                    await screencast.stop()
+                    self._screencast = None
+                    self._active_page = None
+                    current_page = latest_page
+                    acknowledged = None
+                    try:
+                        screencast = await self._attach_screencast(current_page)
+                    except PlaywrightError:
+                        logger.warning(
+                            "Failed to switch live browser screencast to active page",
+                            exc_info=True,
+                        )
+                        reason = "unreachable"
+                        break
+                    continue
+                if acknowledged is not None:
+                    await screencast.ack(acknowledged)
+                    acknowledged = None
+                try:
+                    # The wait is bounded by both the session's cap and the active-page check
+                    # slice so a quiet tab cannot hide a popup or tab switch.
+                    frame = await asyncio.wait_for(
+                        screencast.newest(), min(remaining, _PAGE_SWITCH_POLL_SECONDS)
+                    )
+                except TimeoutError:
+                    continue
                 except PlaywrightError:
                     reason = "unreachable"
                     break
                 if frame is None:
+                    next_page = self._page.page()
+                    if (
+                        next_page is not None
+                        and next_page is not current_page
+                        and not next_page.is_closed()
+                    ):
+                        continue
                     reason = "detached"
                     break
                 await self._deliver(frame)
@@ -790,6 +850,7 @@ class LiveBrowserSession:
             raise
         finally:
             self._screencast = None
+            self._active_page = None
             await screencast.stop()
         await self._finish(reason)
 

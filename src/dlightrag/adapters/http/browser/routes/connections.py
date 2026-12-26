@@ -62,6 +62,7 @@ class CreateInput(RevisionInput):
     label: str = Field(min_length=1, max_length=100)
     endpoint: str = Field(min_length=1, max_length=2048)
     endpoint_headers: EndpointHeaders | None = None
+    read_only: bool = False
 
 
 class EditInput(RevisionInput):
@@ -71,6 +72,7 @@ class EditInput(RevisionInput):
     # None leaves them as they are; an empty list clears them.
     endpoint_headers: EndpointHeaders | None = None
     consent_version: Literal[1] | None = None
+    read_only: bool | None = None
 
 
 class BearerInput(RevisionInput):
@@ -168,6 +170,7 @@ async def create_connection(request: Request, body: CreateInput) -> dict[str, An
             label=body.label,
             endpoint=body.endpoint,
             endpoint_headers=_headers(body.endpoint_headers),
+            read_only=body.read_only,
         ),
     )
 
@@ -184,6 +187,7 @@ async def edit_connection(connection_id: str, request: Request, body: EditInput)
             endpoint=body.endpoint,
             endpoint_headers=_headers(body.endpoint_headers),
             consent_version=body.consent_version,
+            read_only=body.read_only,
         ),
     )
 

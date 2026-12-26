@@ -60,7 +60,7 @@ const chosenMode = () => {
 
 function buildThemes() {
   mode = chosenMode();
-  themes = Core.themes(DATA.structure, DATA.palette[mode]);
+  themes = Core.themes(DATA.structure, DATA.palette[mode], win.getComputedStyle(doc.body).fontFamily);
   for (const [name, theme] of Object.entries(themes)) echarts.registerTheme(`report-${mode}-${name}`, theme);
 }
 
@@ -938,6 +938,17 @@ function buildWhatIf(table) {
 
 // ---- the rest of the document ------------------------------------------------------------------
 
+/** The head of a column of figures stands over them, at the right: a column is one where every cell that says something is `.num`. */
+function alignHeads(table) {
+  const head = table.tHead && table.tHead.rows[0];
+  if (!head || table.querySelector('[colspan], [rowspan]')) return;
+  const rows = [...table.tBodies].flatMap((body) => [...body.rows]);
+  [...head.cells].forEach((name, at) => {
+    const said = rows.map((row) => row.cells[at]).filter((cell) => cell && cell.textContent.trim());
+    if (said.length && said.every((cell) => cell.classList.contains('num'))) name.classList.add('num');
+  });
+}
+
 /**
  * A wide table (WIDE_COLUMNS columns or more) names its columns in each cell, so the stylesheet can set each row out as
  * a card on a phone with every cell under the name of its column. A cell that holds a mark of its own (a bold, a tag, a
@@ -971,6 +982,7 @@ function wrapTables() {
     const wrap = el('div', {class: 'table-wrap'});
     table.before(wrap);
     wrap.append(table);
+    alignHeads(table);
     markWide(table, wrap);
   }
 }

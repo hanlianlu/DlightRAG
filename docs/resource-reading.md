@@ -28,9 +28,11 @@ Decisions: public URL admission, copying, the one stored-bytes read surface and 
 
 ### `read_resource`
 
-- Takes exactly one of a `resource_id` of this Run or an anonymous public `url`, and at most one of
-  `offset` (with optional `limit`), `find` or `cursor`. `read` takes an Agentspace path and none of
-  these. A cursor continues a Resource; a URL read continues with the returned `resource_id`.
+- Takes a `resource_id` of this Run or an anonymous public `url`; given both, the `resource_id`
+  names the Resource and the `url` is ignored. `offset` and `limit` say which lines are looked at,
+  and `find` returns those of them that hold a text; `cursor` goes with none of the three. `read`
+  takes an Agentspace path, with `offset` and `limit` of its own. A cursor continues a Resource; a
+  URL read continues with the returned `resource_id`.
 - `http.user_agent`, `http.accept` and `http.accept_language` apply only to the first direct
   acquisition of a URL and are refused after it was fetched or has a text view. Without
   `http.user_agent` the read names this product and version; a domain a Module registered a default
@@ -60,7 +62,10 @@ Decisions: public URL admission, copying, the one stored-bytes read surface and 
   rows, one per matching line in order, and a line saying how to read around a row. A long line is
   cut to about 100 characters each side of its first match. At most 50 rows; when some are left out
   it says to narrow the text or `materialize` and `grep`. No match says `no matching lines`, with no
-  fallback. It converts and acquires as a read does but only locates and admits no Evidence: cite by
+  fallback. With `offset` or `limit` only those lines are searched (to the last line without
+  `limit`): the header reads `<n> matching lines | lines <a>-<b> of <total>`, and a range with no
+  match says how many lines outside it hold the text. An `offset` past the last line is refused as
+  for a read. It converts and acquires as a read does but only locates and admits no Evidence: cite by
   reading with `offset`.
 - A regex, many lookups or a very large text are `grep`'s job on a `markdown` copy, read back with
   `offset` (the copy is not Evidence). A spilled output is read in order by cursor only; `offset`,
@@ -208,8 +213,9 @@ itself.
 
 ## Rendered reads
 
-A script-built page reaches `read_resource` as a shell (a loading or enable-JavaScript notice). A Run
-with an [Agent Browser](security.md#agent-browser-boundary) can read it as a browser renders it.
+A script-built page reaches `read_resource` as a shell: a loading or enable-JavaScript notice, or its
+menu alone. A Run with an [Agent Browser](security.md#agent-browser-boundary) can read it as a browser
+renders it, and a read of a page that carries scripts and gave under 500 characters of text says so.
 
 - **Asking.** `read_resource(url=…, rendered=true)` or `(resource_id=…, rendered=true)` renders the page
   in the Run's browser, serializes the DOM after scripts ran and converts it as direct HTML. It applies
@@ -278,7 +284,7 @@ carry a rendering: it adopts the admitted bytes, if any, and renders again if ne
 |---|---|
 | `text` | Decoded text of an unconverted resource, or Extract chain text |
 | `usable_text_unverified_coverage` | The converter produced text; completeness unverified |
-| `known_incomplete` | The converter or DOCX package audit reported an omission (OCR required, with pages when known; an unrepresentable source; uncovered visuals). No partial text is invented |
+| `known_incomplete` | An omission is known: pages of a PDF that hold no words (named), an unrepresentable source, visuals the DOCX package audit found uncovered. The text there is stays; none is invented |
 | `no_extracted_text` | No text, which does not prove the document is blank |
 | `conversion_failed` | An ordinary conversion failure; no text evidence |
 | `safety_refused` | An archive, resource-limit, deadline, admission or memory refusal |
@@ -286,8 +292,9 @@ carry a rendering: it adopts the admitted bytes, if any, and renders again if ne
 | `unavailable` | A public URL yielded no citable text from direct HTTP or the Extract chain |
 
 - A converted read says it is an extracted text view: a PDF adds its physical page count when PDFium
-  can read it and that pages are not mapped to lines; other formats say coverage is unverified and a
-  handle is an embedded image, not a page screenshot.
+  can read it and, unless it was read page by page, that pages are not mapped to lines; other formats say
+  coverage is unverified and a handle is an embedded image, not a page screenshot. The receipt of a
+  `markdown` copy carries the conversion's own note.
 - Visual handles: up to 8 per read, within a quarter of the text allowance (at least 32 tokens), with a
   `cursor` for a visual inventory that is not text evidence. A label shows only a supported location (an
   XLSX `Sheet!Cell` anchor, alt text, or for DOCX `package part <part>; location unknown`).
@@ -303,7 +310,7 @@ textual URL then falls back to the Extract chain.
 
 | Format | Text | Images | Fallback |
 |---|---|---|---|
-| PDF | AnyDoc | PDFium page rendering, independent of text | MarkItDown once; `NeedsOcr` and `Unsupported` are terminal `known_incomplete` |
+| PDF | AnyDoc | PDFium page rendering, independent of text | Page by page with PDFium, once: see below |
 | DOCX | AnyDoc | AnyDoc's typed image occurrences bound to verified package parts | MarkItDown once, each image bound to a referenced part by SHA-256 |
 | XLSX | AnyDoc display values; cached formula results, no recalculation (an uncached formula cell is empty) | openpyxl images with `Sheet!Cell` anchors; external links not loaded | MarkItDown once |
 | PPTX | MarkItDown | Embedded data-URI images | None |
@@ -318,15 +325,19 @@ textual URL then falls back to the Extract chain.
   entries, at most 10,000 entries, 100 MiB per entry, 512 MiB uncompressed in total, 100× expansion.
 - One 120-second deadline covers preflight, AnyDoc and fallback. It stops new work from starting or
   being adopted but cannot bound memory or interrupt native code already running.
-- Only an AnyDoc initialization, malformed-input or missing-part failure falls back (once, after AnyDoc
-  ends, within the deadline, with the reason recorded); an empty result is `no_extracted_text`. Resource
-  limits, unsafe archives (encrypted entries included), failed image binding, deadline, cancellation and
-  memory exhaustion are `safety_refused` and never fall back. An encrypted PDF, a password-protected
-  Office file and an XLSX whose image extraction fails are `conversion_failed` (text is never adopted
-  without its images).
+- AnyDoc refuses a whole PDF for one page it would rather recognise: a scanned signature page, or a font
+  whose characters it does not trust (every page of a bank's annual report can have one). Such a PDF, and
+  one it finds unsupported or malformed, is read in parts. The pages it named, or all of them where it named
+  none, give the words they hold, each after a line `<!-- page N -->`; each run of the others goes back to
+  AnyDoc as a PDF of its own and keeps its tables, after `<!-- pages N-M -->`. Pages without words are named.
+- An Office file falls back only on an AnyDoc initialization, malformed-input or missing-part failure. Every
+  fallback happens once, after AnyDoc ends, within the deadline, with the reason recorded; an empty result is
+  `no_extracted_text`. Resource limits, unsafe archives (encrypted entries included), failed image binding,
+  deadline, cancellation and memory exhaustion are `safety_refused` and never fall back. An encrypted PDF, a
+  password-protected Office file and an XLSX whose image extraction fails are `conversion_failed` (text is
+  never adopted without its images).
 - Why not AnyDoc for HTML (unsupported), PPTX (it drops a missing slide silently) or CSV (it mis-decodes
-  Shift-JIS silently); CSV line breaks inside a cell become spaces and short rows are padded. Some PDFs
-  with text AnyDoc returns `Unsupported` stay `known_incomplete`; `view`'s page overview locates them.
+  Shift-JIS silently); CSV line breaks inside a cell become spaces and short rows are padded.
 - DOCX images come from typed assets: the package audit marks the read `known_incomplete` when the source
   references visuals they do not cover (header, VML, external, chart, embedded object), never fetching
   them. An asset that is not a supported image or differs from its part, or a fallback image matching no
@@ -337,7 +348,7 @@ textual URL then falls back to the Extract chain.
 ## Conversion snapshots and recovery
 
 - A Resource's first conversion in a Run is its snapshot: text, images with locators, status, converter
-  and version, fallback reason, known OCR pages and page count, note, input digest (SHA-256 of source)
+  and version, fallback reason, pages without words and page count, note, input digest (SHA-256 of source)
   and output digest (SHA-256 of text). A failure records status and converter with empty text.
 - It settles with the tool result as `conversion.json` plus one `conversion_asset` per image, through the
   owner-scoped resource and Blob settlement, with no cross-owner cache.

@@ -51,6 +51,9 @@ from dlightrag.engine.agent.environment.sandbox import (
 
 logger = logging.getLogger(__name__)
 
+#: The status of a command whose end the service did not state.
+_UNSTATED_STATUS = 255
+
 #: How long the adapter waits for the service to answer a create and for the sandbox to be ready: fixed here and not a
 #: setting (ADR 0122), and a create that outlasts it is the Run's dependency outage.
 _REQUEST_TIMEOUT = timedelta(seconds=60)
@@ -176,8 +179,9 @@ class RunSandbox:
             self._end(lease)
         if execution.error is not None and execution.error.name == "CommandTimeout":
             return CompletedProcess(returncode=-signal.SIGKILL, timed_out=True)
+        # A status the service does not state is a failure, and none that a program gives as an answer (grep's 1).
         return CompletedProcess(
-            returncode=1 if execution.exit_code is None else execution.exit_code
+            returncode=_UNSTATED_STATUS if execution.exit_code is None else execution.exit_code
         )
 
     async def aclose(self) -> bool:

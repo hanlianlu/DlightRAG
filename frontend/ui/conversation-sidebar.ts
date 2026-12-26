@@ -56,6 +56,7 @@ export class DlConversationSidebar extends LightElement {
     selectMode: {state: true},
     selectedConversationIds: {state: true},
     bulkDeleteConfirm: {state: true},
+    searchQuery: {state: true},
   };
 
   declare handles: AppHandles;
@@ -69,6 +70,7 @@ export class DlConversationSidebar extends LightElement {
   declare selectMode: boolean;
   declare selectedConversationIds: ReadonlySet<string>;
   declare bulkDeleteConfirm: {count: number; discardsDraft: boolean} | null;
+  declare searchQuery: string;
 
   #drawerReturnFocus: HTMLElement | null = null;
   readonly #desktop = new MediaController(this, DESKTOP_SHELL_MEDIA, () => { this.#breakpointCrossed(); });
@@ -86,6 +88,7 @@ export class DlConversationSidebar extends LightElement {
     this.selectMode = false;
     this.selectedConversationIds = new Set();
     this.bulkDeleteConfirm = null;
+    this.searchQuery = '';
     /** Store reads: conversations, activeConversationId, fallbackConversationId, mutationPending. */
     new StoreController(this, () => [this.handles.conversations]);
   }
@@ -413,12 +416,28 @@ export class DlConversationSidebar extends LightElement {
     this.selectedConversationIds = next;
   };
 
-  #toggleSelectAll = (): void => {
+  #filteredConversations(): readonly import('../api/conversations.ts').ConversationSummary[] {
     const conversations = this.handles.conversations.conversations;
+    const needle = this.searchQuery.trim().toLowerCase();
+    if (needle === '') return conversations;
+    return conversations.filter((conversation) => (
+      (conversation.title ?? '').toLowerCase().includes(needle)
+    ));
+  }
+
+  #toggleSelectAll = (): void => {
+    const conversations = this.#filteredConversations();
     const availableIds = conversations.map((conversation) => conversation.conversationId);
     const allSelected = availableIds.length > 0
       && availableIds.every((id) => this.selectedConversationIds.has(id));
     this.selectedConversationIds = allSelected ? new Set() : new Set(availableIds);
+  };
+
+  #clearSearch = (): void => {
+    this.searchQuery = '';
+    void this.updateComplete.then(() => {
+      this.querySelector<HTMLInputElement>('.conversation-search-input')?.focus();
+    });
   };
 
   #requestBulkDelete = async (): Promise<void> => {
@@ -623,6 +642,7 @@ export class DlConversationSidebar extends LightElement {
     const expanded = this.#expanded;
     const modal = this.enabled && !this.#desktop.matches && this.drawerOpen;
     const conversations = this.handles.conversations.conversations;
+    const visibleConversations = this.#filteredConversations();
     const canSelect = conversations.length > 1;
     const selecting = this.selectMode && (canSelect || this.pendingLifecycleAction);
     const availableIds = new Set(conversations.map((conversation) => conversation.conversationId));
@@ -630,7 +650,8 @@ export class DlConversationSidebar extends LightElement {
       [...this.selectedConversationIds].filter((conversationId) => availableIds.has(conversationId)),
     );
     const selectedCount = selectedIds.size;
-    const allSelected = conversations.length > 0 && selectedCount === conversations.length;
+    const allSelected = visibleConversations.length > 0
+      && visibleConversations.every((conversation) => selectedIds.has(conversation.conversationId));
     return html`
       <nav
         id="chat-sidebar"
@@ -691,6 +712,36 @@ export class DlConversationSidebar extends LightElement {
             >${msg('Select', {id: 'conversationSidebar.select'})}</button>
           ` : nothing}
         </div>
+        <div class="conversation-search">
+          <span class="conversation-search-icon" aria-hidden="true">${icon('search', {size: 'xs'})}</span>
+          <input
+            type="search"
+            class="dl-input conversation-search-input"
+            aria-label=${msg('Search conversations', {id: 'conversationSidebar.searchAria'})}
+            placeholder=${msg('Search chats…', {id: 'conversationSidebar.searchPlaceholder'})}
+            .value=${this.searchQuery}
+            @input=${(event: Event) => {
+              this.searchQuery = (event.currentTarget as HTMLInputElement).value;
+            }}
+            @keydown=${(event: KeyboardEvent) => {
+              if (isImeKey(event)) return;
+              if (event.key === 'Escape' && this.searchQuery !== '') {
+                event.preventDefault();
+                event.stopPropagation();
+                this.searchQuery = '';
+              }
+            }}
+          >
+          ${this.searchQuery !== '' ? html`
+            <button
+              type="button"
+              class="dl-icon-button conversation-search-clear"
+              data-clear-conversation-search
+              aria-label=${msg('Clear search', {id: 'conversationSidebar.clearSearch'})}
+              @click=${this.#clearSearch}
+            >${icon('close', {size: 'xs'})}</button>
+          ` : nothing}
+        </div>
         ${selecting ? html`
           <div class="dl-bulk-bar conversation-bulk-bar">
             <button
@@ -726,6 +777,7 @@ export class DlConversationSidebar extends LightElement {
           .busy=${this.#busy}
           .selectMode=${selecting}
           .selectedIds=${selectedIds}
+          .filterQuery=${this.searchQuery}
           @dl-conversation-select=${this.#selectConversation}
           @dl-conversation-delete=${this.#deleteConversation}
           @dl-conversation-rename=${this.#renameConversation}

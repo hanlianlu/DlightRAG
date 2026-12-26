@@ -281,9 +281,25 @@ describe('standing guard', () => {
     expect(said).to.equal(0);
   });
 
-  it('asks the reader before an unsent message goes, forgets it when they agree, and keeps it when they do not', async () => {
+  it('lets a move with only a typed text draft go freely because drafts persist per conversation', async () => {
     serveConversations();
-    const chat = chatStub({hasDraft: true});
+    const chat = chatStub({hasDraft: true, hasStagedAttachments: false});
+    let asked = 0;
+    const routes = followConversationView(chat, {
+      ui: {confirmDiscardDraft: async () => { asked += 1; return false; }},
+    });
+    routes.start();
+    await waitFor(() => chat.view.kind === 'new');
+
+    expect(await webRouter.navigate(conversationRoute('a'))).to.equal(true);
+    expect(asked).to.equal(0);
+    expect(chat.cleared).to.equal(0);
+    await waitFor(() => chat.view.kind === 'ready');
+  });
+
+  it('asks the reader before staged attachments go, forgets them when they agree, and keeps them when they do not', async () => {
+    serveConversations();
+    const chat = chatStub({hasDraft: true, hasStagedAttachments: true});
     const asked: WebRoute[] = [];
     let answer = false;
     const routes = followConversationView(chat, {
@@ -294,12 +310,12 @@ describe('standing guard', () => {
 
     expect(await webRouter.navigate(conversationRoute('a'))).to.equal(false);
     expect(asked).to.deep.equal([conversationRoute('a')]);
-    expect(chat.cleared, 'the reader did not agree, and the message stayed').to.equal(0);
+    expect(chat.cleared, 'the reader did not agree, and the staged files stayed').to.equal(0);
     expect(webRouter.current.kind).to.equal('new');
 
     answer = true;
     expect(await webRouter.navigate(conversationRoute('a'))).to.equal(true);
-    expect(chat.cleared, 'the reader agreed, and the message went with the move').to.equal(1);
+    expect(chat.cleared, 'the reader agreed, and the staged files went with the move').to.equal(1);
     await waitFor(() => chat.view.kind === 'ready');
   });
 

@@ -245,7 +245,7 @@ def _too_deep(skill: Path) -> None:
 
 
 def _too_many_files(skill: Path) -> None:
-    for number in range(128):
+    for number in range(256):
         (skill / "scripts" / f"extra_{number:03d}.py").write_text("x\n", encoding="utf-8")
 
 
@@ -284,7 +284,7 @@ def _name_that_is_not_a_relative_posix_path(skill: Path) -> None:
 
 _BOUNDS: list[tuple[str, Callable[[Path], None], str]] = [
     ("depth", _too_deep, "kit_extra: 'scripts/a/b/c/deep.py' is 4 levels below the kit directory"),
-    ("file count", _too_many_files, "kit_extra: the kit carries more than 128 files"),
+    ("file count", _too_many_files, "kit_extra: the kit carries more than 256 files"),
     (
         "directory count",
         _too_many_directories,

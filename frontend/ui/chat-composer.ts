@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import {msg, str} from '@lit/localize';
-import {html, nothing, type TemplateResult} from 'lit';
+import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import {
   type DlMenu,
@@ -44,10 +44,12 @@ import {
   type AttachmentPolicy,
 } from '../lib/attachment-policy.ts';
 import {detectDropItems, type RelativeFile} from './folder-upload.ts';
-import {readStored, writeStored} from '../lib/storage.ts';
+import {
+  clearAllConversationDrafts,
+  readConversationDraft,
+  writeConversationDraft,
+} from '../lib/draft-store.ts';
 
-/** Where an unsent message waits: a reload, a provider return, or a crash must not lose it. */
-const DRAFT_STORAGE_KEY = 'dlightrag.composerDraft';
 /** How long typing settles before the draft is written; a page going away writes at once. */
 const DRAFT_WRITE_MILLISECONDS = 400;
 
@@ -96,6 +98,7 @@ export interface ComposerWorkspaceDropDetail {
 export class DlChatComposer extends LightElement {
   static properties = {
     handles: {attribute: false},
+    conversationId: {attribute: false},
     running: {type: Boolean},
     live: {type: Boolean},
     submissionPending: {type: Boolean},
@@ -115,6 +118,8 @@ export class DlChatComposer extends LightElement {
   };
 
   declare handles: AppHandles;
+  /** The conversation this composer writes for, or null on a new chat (keyed as `'new'`). */
+  declare conversationId: string | null;
   declare running: boolean;
   /** Whether the conversation has a live Run, whether or not this page is following it. */
   declare live: boolean;
@@ -137,6 +142,7 @@ export class DlChatComposer extends LightElement {
   #allowNextLineBreak = false;
   #draftWrite: ReturnType<typeof setTimeout> | null = null;
   #draftRestored = false;
+  #activeDraftConversationId: string | null = null;
   #requestEffort: AgentEffort | null = null;
   #delivery: AnswerDelivery = 'queue';
   #effortInitialized = false;
@@ -144,6 +150,7 @@ export class DlChatComposer extends LightElement {
   constructor() {
     super();
     this.handles = productionHandles();
+    this.conversationId = null;
     this.running = false;
     this.submissionPending = false;
     this.stopping = false;
@@ -163,7 +170,19 @@ export class DlChatComposer extends LightElement {
     new StoreController(this, () => [this.handles.attachments]);
   }
 
-  override willUpdate(): void {
+  override willUpdate(changed: PropertyValues<this>): void {
+    if (changed.has('conversationId') && this.#draftRestored) {
+      const previousId = this.#activeDraftConversationId;
+      if (previousId !== this.conversationId) {
+        this.#writeDraftFor(previousId, this.draft);
+        this.#activeDraftConversationId = this.conversationId;
+        this.draft = readConversationDraft(this.conversationId);
+        this.skillNotice = false;
+        this.skillMenuOpen = false;
+        this.skillActive = -1;
+        void this.updateComplete.then(() => this.#resize());
+      }
+    }
     if (this.#effortInitialized || offeredLevels(this.agentEffortOffer).length === 0) return;
     this.#effortInitialized = true;
     this.#requestEffort = storedAgentEffort(this.agentEffortOffer);
@@ -219,28 +238,35 @@ export class DlChatComposer extends LightElement {
     void this.updateComplete.then(() => this.#resize());
   }
 
-  /** What the reader last left in the box, once per element: a reconnect is not a reload. */
+  /** What the reader last left in the box for the current conversation, once per element. */
   #restoreDraft(): void {
     if (this.#draftRestored) return;
     this.#draftRestored = true;
-    this.draft = readStored(DRAFT_STORAGE_KEY) ?? '';
+    this.#activeDraftConversationId = this.conversationId;
+    this.draft = readConversationDraft(this.conversationId);
+    if (this.draft !== '') void this.updateComplete.then(() => this.#resize());
+  }
+
+  #writeDraftFor(conversationId: string | null, text: string): void {
+    if (this.#draftWrite) {
+      clearTimeout(this.#draftWrite);
+      this.#draftWrite = null;
+    }
+    writeConversationDraft(conversationId, text);
   }
 
   #scheduleDraftWrite(): void {
     if (this.#draftWrite) clearTimeout(this.#draftWrite);
+    const targetConversationId = this.conversationId;
     this.#draftWrite = setTimeout(() => {
       this.#draftWrite = null;
-      writeStored(DRAFT_STORAGE_KEY, this.draft || null);
+      writeConversationDraft(targetConversationId, this.draft);
     }, DRAFT_WRITE_MILLISECONDS);
   }
 
   /** Write the draft now, whether or not typing has settled. */
   #flushDraft = (): void => {
-    if (this.#draftWrite) {
-      clearTimeout(this.#draftWrite);
-      this.#draftWrite = null;
-    }
-    writeStored(DRAFT_STORAGE_KEY, this.draft || null);
+    this.#writeDraftFor(this.conversationId, this.draft);
   };
 
   clearSubmittedText(query: string): boolean {
@@ -799,7 +825,29 @@ export class DlChatComposer extends LightElement {
     this.skillActive = -1;
   };
 
+  /** Whether a global drop/paste event belongs to a modal dialog, an inert composer, or the
+   *  Workspace Files panel rather than this composer. */
+  #ignoresGlobalEvent(event: Event): boolean {
+    if (this.inert || this.closest('[inert]') !== null) return true;
+    if (document.querySelector('dialog[open]') !== null) return true;
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    for (const node of path) {
+      if (node instanceof Element && node.tagName.toLowerCase() === 'dl-inspector-files') {
+        return true;
+      }
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    return target !== null && target.closest('dl-inspector-files') !== null;
+  }
+
   #dragEnter = (event: DragEvent): void => {
+    if (this.#ignoresGlobalEvent(event)) {
+      if (this.dragActive) {
+        this.#dragCounter = 0;
+        this.dragActive = false;
+      }
+      return;
+    }
     event.preventDefault();
     if (event.dataTransfer?.types.includes('Files')) {
       this.#dragCounter += 1;
@@ -808,16 +856,29 @@ export class DlChatComposer extends LightElement {
   };
 
   #dragLeave = (event: DragEvent): void => {
+    if (this.#ignoresGlobalEvent(event)) return;
     event.preventDefault();
     this.#dragCounter = Math.max(0, this.#dragCounter - 1);
     if (this.#dragCounter === 0) this.dragActive = false;
   };
 
   #dragOver = (event: DragEvent): void => {
+    if (this.#ignoresGlobalEvent(event)) {
+      if (this.dragActive) {
+        this.#dragCounter = 0;
+        this.dragActive = false;
+      }
+      return;
+    }
     event.preventDefault();
   };
 
   #drop = (event: DragEvent): void => {
+    if (this.#ignoresGlobalEvent(event)) {
+      this.#dragCounter = 0;
+      this.dragActive = false;
+      return;
+    }
     event.preventDefault();
     this.#dragCounter = 0;
     this.dragActive = false;
@@ -830,6 +891,7 @@ export class DlChatComposer extends LightElement {
   };
 
   #paste = (event: ClipboardEvent): void => {
+    if (this.#ignoresGlobalEvent(event)) return;
     const items = event.clipboardData?.items;
     if (!items) return;
     for (const item of Array.from(items)) {
@@ -842,9 +904,9 @@ export class DlChatComposer extends LightElement {
 
 customElements.define('dl-chat-composer', DlChatComposer);
 
-/** Forget the unsent message, so a sign-out leaves no owner's words for the next one. */
+/** Forget all stored unsent messages, so a sign-out leaves no owner's words for the next one. */
 export function forgetStoredDraft(): void {
-  writeStored(DRAFT_STORAGE_KEY, null);
+  clearAllConversationDrafts();
 }
 
 declare global {

@@ -20,6 +20,7 @@ from dlightrag.application.access.authentication import (
     AuthenticationError,
     AuthenticationSettings,
     authenticate_bearer_token,
+    verify_bearer_token_async,
 )
 from dlightrag.application.access.principal import UserContext
 
@@ -82,8 +83,24 @@ def authenticate_edge(
         ) from None
 
 
+async def authenticate_edge_async(
+    request: HTTPConnection, *, edge: str, settings: AuthenticationSettings
+) -> UserContext:
+    """Verify the edge token without blocking the asyncio event loop on OIDC/JWKS I/O."""
+    raw_token = _EDGE_TOKENS[edge](request)
+    if not raw_token:
+        raise EdgeIdentityError("missing_credential", "Missing edge credential")
+    try:
+        return await verify_bearer_token_async(raw_token, settings)
+    except AuthenticationError as exc:
+        raise EdgeIdentityError(
+            _ERROR_KINDS.get(exc.kind, "invalid_credential"), str(exc)
+        ) from None
+
+
 __all__ = [
     "EdgeIdentityError",
     "EdgeIdentityErrorKind",
     "authenticate_edge",
+    "authenticate_edge_async",
 ]

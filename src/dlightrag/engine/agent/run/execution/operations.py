@@ -225,7 +225,7 @@ async def drive_run_operation(
             raise
         await runtime.cancel(session_id=session_id, operation_id=operation_id)
         await runtime.close(session_id=session_id, operation_id=operation_id)
-        raise
+        raise RunCancellationObserved from None
     except (RunCancellationObserved, AgentOperationCancelled) as exc:
         await runtime.cancel(session_id=session_id, operation_id=operation_id)
         await runtime.close(session_id=session_id, operation_id=operation_id)

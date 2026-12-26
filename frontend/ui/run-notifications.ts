@@ -163,9 +163,9 @@ export class DlRunNotifications extends LightElement {
 
   #showGoalOutcome(run: RunActivity, goal: ConversationGoal): void {
     const complete = goal.phase === 'complete';
-    // When this browser holds a Web Push subscription, `goal.blocked` arrives through Notices
-    // Web Push instead of duplicating it in-page (ADR 0042 §5).
-    if (!complete && this.handles.notices.pushSubscribed) {
+    // When this browser holds a Web Push subscription, both `goal.blocked` and `goal.completed`
+    // arrive through Notices Web Push instead of duplicating them in-page (ADR 0042 §5).
+    if (this.handles.notices.pushSubscribed) {
       this.#rememberAnnounced(run.runId);
       return;
     }
@@ -178,7 +178,9 @@ export class DlRunNotifications extends LightElement {
         ? msg('Goal complete', {id: 'notifications.goalCompleteTitle'})
         : msg('Goal blocked', {id: 'notifications.goalBlockedTitle'}),
       {
-        ...(complete ? {} : {tag: `notice:goal.blocked:${goal.goalId}`}),
+        tag: complete
+          ? `notice:goal.completed:${goal.goalId}`
+          : `notice:goal.blocked:${goal.goalId}`,
         body: complete
           ? titled
             ? msg(str`The goal "${run.conversationTitle}" is complete.`, {
