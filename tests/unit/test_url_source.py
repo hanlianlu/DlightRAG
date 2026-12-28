@@ -393,6 +393,48 @@ async def test_fetch_public_http_follows_redirects_and_pins_validated_ip(
     assert {request.url.host for request in served.requests} == {"93.184.216.34"}
 
 
+async def test_a_page_that_knows_its_visitor_by_a_cookie_is_reached_and_no_other_site_is_sent_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page behind a notice sends a visitor with no cookie to the notice, and the notice sends it back to the page, until the
+    redirects are spent."""
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host, path = request.headers["host"], request.url.path
+        cookie = request.headers.get("cookie", "")
+        seen.append((f"{host}{path}", cookie))
+        if host != "pages.example.com":
+            return httpx.Response(200, text="another site")
+        if path == "/moved":
+            headers = {
+                "location": "https://elsewhere.example.org/",
+                "set-cookie": "visit=1; Path=/",
+            }
+            return httpx.Response(302, headers=headers)
+        if path == "/notice" and "visit=1" in cookie:
+            return httpx.Response(200, text="Please confirm where you live")
+        target = "/terms" if path == "/notice" else "https://pages.example.com/notice"
+        return httpx.Response(
+            302, headers={"location": target, "set-cookie": "visit=1; Path=/; HttpOnly"}
+        )
+
+    serve_public_http(monkeypatch, handler)
+
+    for _ in range(2):  # a second fetch knows nothing of the first one's
+        seen.clear()
+        page = await fetch_public_http("https://pages.example.com/terms", max_bytes=1024)
+        assert page.content == b"Please confirm where you live"
+        assert page.final_url == "https://pages.example.com/notice"
+        assert seen == [
+            ("pages.example.com/terms", ""),
+            ("pages.example.com/notice", "visit=1"),
+        ]
+    seen.clear()
+    await fetch_public_http("https://pages.example.com/moved", max_bytes=1024)
+    assert seen == [("pages.example.com/moved", ""), ("elsewhere.example.org/", "")]
+
+
 async def test_fetch_public_http_accepts_http_and_http_to_https(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

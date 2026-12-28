@@ -261,6 +261,7 @@ async def _follow_and_consume[T](
     defaults: PublicHttpDefaults = PublicHttpDefaults(),
 ) -> tuple[T, _ResolvedTarget, Any]:
     current_url = url
+    cookies = _FetchCookies()
     for _ in range(_MAX_REDIRECTS + 1):
         if agent_url:
             validate_agent_public_url(current_url)
@@ -268,9 +269,14 @@ async def _follow_and_consume[T](
             current_url,
             allow_private_hosts=allow_private_hosts,
         )
-        headers = {**defaults.for_host(target.host), **presentation.headers()}
+        headers = {
+            **defaults.for_host(target.host),
+            **presentation.headers(),
+            **cookies.for_url(target.url),
+        }
         async with _pinned_stream(target, timeout=timeout, headers=headers) as response:
             if response.status_code in _REDIRECT_STATUSES:
+                cookies.take(target.url, response)
                 current_url = _redirect_target(
                     target.url,
                     response,
@@ -283,6 +289,35 @@ async def _follow_and_consume[T](
     raise PublicHttpPolicyError("url fetch exceeded maximum redirects")
 
 
+class _FetchCookies:
+    """What a site sets while one fetch follows its redirects: sent back as a browser would, by the cookie's own domain and
+    path, and forgotten with the fetch. A page that shows a notice first and knows its visitor by a cookie else sends the
+    fetch round in a circle until its redirects are spent."""
+
+    def __init__(self) -> None:
+        self._held = httpx.Cookies()
+
+    def for_url(self, url: str) -> dict[str, str]:
+        "The cookie header of a request to ``url``, or nothing."
+        request = httpx.Request("GET", url)
+        self._held.set_cookie_header(request)
+        return {name: value for name, value in request.headers.items() if name == "cookie"}
+
+    def take(self, url: str, response: Any) -> None:
+        "Keep what ``response``, the answer to a request for ``url``, sets."
+        # the request itself went to a pinned address: a cookie belongs to the site that was asked
+        self._held.extract_cookies(
+            httpx.Response(
+                response.status_code,
+                headers=[
+                    ("set-cookie", value)
+                    for value in httpx.Headers(response.headers).get_list("set-cookie")
+                ],
+                request=httpx.Request("GET", url),
+            )
+        )
+
+
 def _pinned_stream(
     target: _ResolvedTarget,
     *,
@@ -291,8 +326,9 @@ def _pinned_stream(
 ) -> Any:
     """Open one request against a validated address with original Host/TLS SNI.
 
-    Each request builds its own anonymous client: no auth, cookies, environment
-    proxies or pooled connection can follow it across hosts.
+    Each request builds its own anonymous client: no auth, environment proxies or
+    pooled connection can follow it across hosts, and no cookie but what
+    ``_FetchCookies`` sends back to the site that set it.
     """
     address = target.addresses[0]
     parts = urlsplit(target.url)

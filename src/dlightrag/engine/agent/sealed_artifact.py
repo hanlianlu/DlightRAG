@@ -42,6 +42,9 @@ from pathlib import Path, PurePosixPath
 #: The gate is a Skill's own check of a small JSON artifact, not a build. The bound is operational
 #: (a gate that hangs must not hold an attach), not a correctness threshold.
 _GATE_TIMEOUT_SECONDS = 120
+#: Environment variable carrying the staged HTML page path when an HTML deliverable accompanies a
+#: sealed candidate. Passed out-of-band so 1-argument Skill gates that ignore pages never break.
+SEALED_PAGE_ENV = "SEALED_ARTIFACT_PAGE_PATH"
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,24 +249,42 @@ def _gate_result(stdout: str) -> _GateReport:
     return _GateReport(claimed=True, sealed=False, reasons=(_MALFORMED,))
 
 
-def _run_gate(contract: SealedArtifact, payload: bytes) -> _GateReport:
-    """Run one Skill gate over one candidate payload; every failure is a refusal, never a pass."""
+def _run_gate(
+    contract: SealedArtifact, payload: bytes, *, page_bytes: bytes | None = None
+) -> _GateReport:
+    """Run one Skill gate over one candidate payload; every failure is a refusal, never a pass.
+
+    When an HTML deliverable is attached alongside the candidate, ``page_bytes`` is staged in an
+    isolated sibling directory and passed via :data:`SEALED_PAGE_ENV` (never as an extra CLI flag)
+    so gates that bind the rendered page's digest can catch post-seal edits without breaking 1-arg
+    Skill gates or colliding with ``contract.name``.
+    """
     with tempfile.TemporaryDirectory(prefix="dlight-sealed-") as directory:
-        target = Path(directory) / contract.name
+        artifact_dir = Path(directory) / "artifact"
+        artifact_dir.mkdir()
+        target = artifact_dir / contract.name
         target.write_bytes(payload)
+        argv = [sys.executable, str(contract.gate), str(target)]
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": directory,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        if page_bytes is not None:
+            page_dir = Path(directory) / "_attached_page"
+            page_dir.mkdir()
+            page_target = page_dir / "page.html"
+            page_target.write_bytes(page_bytes)
+            env[SEALED_PAGE_ENV] = str(page_target)
         try:
             # A fixed program from the built-in Skill's own root, executed by path with no shell:
             # the declaration is checked at discovery, and the payload is a file in a private
             # temporary directory, never a command string.
             completed = subprocess.run(  # noqa: S603
-                [sys.executable, str(contract.gate), str(target)],
-                cwd=directory,
-                env={
-                    "PATH": os.environ.get("PATH", ""),
-                    "HOME": directory,
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PYTHONIOENCODING": "utf-8",
-                },
+                argv,
+                cwd=str(artifact_dir),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=_GATE_TIMEOUT_SECONDS,
@@ -299,19 +320,42 @@ CHANGED = "the bytes changed after the Artifact check; attach it again"
 UNREADABLE = "the artifact could not be re-read for its sealed gate; attach it again"
 
 
+def _zip_matching_contract(
+    data: bytes, contracts: Sequence[SealedArtifact]
+) -> SealedArtifact | None:
+    """The first contract whose declared name appears as a member in zip ``data``, or ``None``."""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile, OSError:
+        return None
+    with archive:
+        member_names = {PurePosixPath(m.filename).name.casefold() for m in archive.infolist()}
+    return next(
+        (contract for contract in contracts if contract.name.casefold() in member_names), None
+    )
+
+
 def attest_refused(
     artifact_name: str,
     contracts: Sequence[SealedArtifact],
     reason: str,
+    *,
+    data: bytes | None = None,
 ) -> SealedVerdict | None:
-    """The refusal (``CHANGED``, ``UNREADABLE``) for a name-matching candidate the gate cannot judge.
+    """The refusal (``CHANGED``, ``UNREADABLE``) for a candidate the gate cannot judge.
 
-    The reserved name must not become a way around the gate because of a host fault.
+    The reserved name — or a ``.zip`` archive that carries (or, when unreadable/changed, may carry)
+    one — must not become a way around the gate because of a host fault.
     """
-    name = PurePosixPath(artifact_name).name
+    if not contracts:
+        return None
+    path = PurePosixPath(artifact_name)
+    name = path.name
     contract = next(
         (contract for contract in contracts if contract.name.casefold() == name.casefold()), None
     )
+    if contract is None and path.suffix.lower() == ".zip":
+        contract = _zip_matching_contract(data, contracts) if data is not None else contracts[0]
     if contract is None:
         return None
     return SealedVerdict(
@@ -330,12 +374,14 @@ def attest_bytes(
     contracts: Sequence[SealedArtifact],
     *,
     size_limit: int,
+    page_bytes: bytes | None = None,
 ) -> SealedVerdict | None:
     """The verdict for already-read candidate bytes, or ``None`` when the gate calls them ordinary.
 
     ``None`` means every declaration that matched called the file ordinary (or none matched): the
     caller attaches it as a document, not as a sealed claim. A non-``None`` verdict is the claim the
-    caller must honour.
+    caller must honour. When ``page_bytes`` is provided (an HTML deliverable paired with the
+    candidate), the gate receives its path via :data:`SEALED_PAGE_ENV`.
     """
     if not contracts:
         return None
@@ -355,7 +401,7 @@ def attest_bytes(
                 )
             )
             continue
-        report = _run_gate(contract, claim.payloads[0])
+        report = _run_gate(contract, claim.payloads[0], page_bytes=page_bytes)
         verdicts.append(
             SealedVerdict(
                 artifact=artifact_name,
@@ -377,6 +423,7 @@ def attest_bytes(
 
 __all__ = [
     "CHANGED",
+    "SEALED_PAGE_ENV",
     "UNREADABLE",
     "SealedArtifact",
     "SealedVerdict",

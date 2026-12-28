@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from dlightrag.engine.agent.sealed_artifact import (
     CHANGED,
+    SEALED_PAGE_ENV,
     UNREADABLE,
     SealedArtifact,
     attest_bytes,
@@ -202,3 +203,104 @@ def test_the_declared_name_matches_without_case(tmp_path: Path) -> None:
     verdict = _verdict(_SEALED_JSON.encode(), "Case.json", contract)
 
     assert verdict is not None and verdict.claimed is True and verdict.sealed is False
+
+
+def test_page_bytes_are_staged_and_passed_to_the_gate_via_env_without_extra_cli_args(
+    tmp_path: Path,
+) -> None:
+    """When HTML page bytes accompany a sealed candidate, the gate receives the staged page path
+    via `SEALED_PAGE_ENV` (keeping `sys.argv` strictly 1-arg); without page bytes, the env var is unset."""
+    import hashlib
+    import json
+
+    directory = tmp_path / "skill"
+    directory.mkdir()
+    gate = directory / "gate.py"
+    gate.write_text(
+        "import hashlib, json, os, pathlib, sys\n"
+        "if len(sys.argv) != 2:\n"
+        "    raise SystemExit(2)\n"
+        "case = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        f"page_path = os.environ.get({SEALED_PAGE_ENV!r})\n"
+        "if page_path:\n"
+        "    page = pathlib.Path(page_path).read_bytes()\n"
+        "    ok = hashlib.sha256(page).hexdigest() == case.get('page_sha256')\n"
+        "    print(json.dumps({'claim': 'sealed' if ok else 'unsealed', 'sealed': ok, "
+        "'reasons': [] if ok else ['page digest mismatch']}))\n"
+        "    raise SystemExit(0 if ok else 1)\n"
+        "print(json.dumps({'claim': 'sealed', 'sealed': True, 'reasons': []}))\n",
+        encoding="utf-8",
+    )
+    contract = SealedArtifact(skill="sealed-report", name="case.json", gate=gate)
+    page = b"<!doctype html><html><body>sealed page</body></html>"
+    payload = json.dumps({"page_sha256": hashlib.sha256(page).hexdigest()}).encode()
+
+    # Matching HTML passes.
+    ok = attest_bytes(payload, "case.json", (contract,), size_limit=4096, page_bytes=page)
+    assert ok is not None and ok.sealed is True
+
+    # Any post-seal tamper to the HTML bytes fails.
+    tampered = attest_bytes(
+        payload, "case.json", (contract,), size_limit=4096, page_bytes=page + b"<!-- edit -->"
+    )
+    assert tampered is not None and tampered.sealed is False
+    assert "page digest mismatch" in tampered.refusal()
+
+    # Without page_bytes, SEALED_PAGE_ENV is not set.
+    no_page = attest_bytes(payload, "case.json", (contract,), size_limit=4096)
+    assert no_page is not None and no_page.sealed is True
+
+
+def test_strict_one_arg_gate_and_page_html_contract_name_never_break_or_collide(
+    tmp_path: Path,
+) -> None:
+    """A 1-arg Skill gate declaring `name='page.html'` receives its own candidate bytes intact
+    (never clobbered by staged `page_bytes`) and sees exactly one CLI argument."""
+    directory = tmp_path / "skill"
+    directory.mkdir()
+    gate = directory / "gate.py"
+    gate.write_text(
+        "import json, pathlib, sys\n"
+        "if len(sys.argv) != 2:\n"
+        "    print('unexpected args', sys.argv, file=sys.stderr)\n"
+        "    raise SystemExit(2)\n"
+        "body = pathlib.Path(sys.argv[1]).read_bytes()\n"
+        "ok = body == b'CANDIDATE_BYTES'\n"
+        "print(json.dumps({'claim': 'sealed' if ok else 'unsealed', 'sealed': ok, "
+        "'reasons': [] if ok else ['clobbered']}))\n"
+        "raise SystemExit(0 if ok else 1)\n",
+        encoding="utf-8",
+    )
+    contract = SealedArtifact(skill="other-skill", name="page.html", gate=gate)
+
+    verdict = attest_bytes(
+        b"CANDIDATE_BYTES",
+        "page.html",
+        (contract,),
+        size_limit=4096,
+        page_bytes=b"<!doctype html><html><body>attached root</body></html>",
+    )
+    assert verdict is not None and verdict.sealed is True
+
+
+def test_attest_refused_handles_zip_candidates_fail_closed(tmp_path: Path) -> None:
+    """A `.zip` carrying a declared sealed name — or unreadable/changed so its contents cannot be
+    inspected — is refused fail-closed, while an inspected zip with no matching member is ordinary."""
+    contract = _contract(tmp_path / "skill")
+    carrying = tmp_path / "with_case.zip"
+    with zipfile.ZipFile(carrying, "w") as zf:
+        zf.writestr("nested/case.json", _SEALED_JSON)
+    ordinary = tmp_path / "notes_only.zip"
+    with zipfile.ZipFile(ordinary, "w") as zf:
+        zf.writestr("notes.txt", "plain")
+
+    refused_member = attest_refused("bundle.zip", (contract,), CHANGED, data=carrying.read_bytes())
+    assert refused_member is not None and refused_member.claimed and not refused_member.sealed
+    assert refused_member.reasons == (CHANGED,)
+
+    assert attest_refused("notes.zip", (contract,), CHANGED, data=ordinary.read_bytes()) is None
+
+    # Without readable/verified bytes (`data=None`), a `.zip` fails closed rather than bypassing.
+    refused_unknown = attest_refused("bundle.zip", (contract,), UNREADABLE)
+    assert refused_unknown is not None and refused_unknown.claimed and not refused_unknown.sealed
+    assert refused_unknown.reasons == (UNREADABLE,)

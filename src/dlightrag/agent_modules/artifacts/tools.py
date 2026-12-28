@@ -2,7 +2,6 @@
 """Model-facing attachment of completed Agent Workspace artifacts."""
 
 import asyncio
-import contextlib
 import hashlib
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
@@ -353,16 +352,23 @@ def attach_artifact_tool(
             }
             html_root = PurePosixPath(attachment.relative_path).suffix.lower() in {".html", ".htm"}
             page: bytes | None = None
-            if page_reading is not None and briefs and html_root:
-                with contextlib.suppress(OSError, PathRejected):
+            page_error: str | None = None
+            if html_root and (sealed_artifacts or (page_reading is not None and briefs)):
+                try:
                     page, _st = read_confined_file(
                         artifacts_root, parse_relative_parts(attachment.relative_path)
                     )
+                except OSError, PathRejected:
+                    page_error = UNREADABLE
+                else:
+                    if hashlib.sha256(page).hexdigest() != attachment.content_digest:
+                        page = None
+                        page_error = CHANGED
             if sealed_artifacts:
                 # Inside the same hold: the gate must judge the bytes the check accepted, not a
                 # later read a parallel tool could have changed. A read that fails after the check
-                # already read the file is a host fault; under a reserved name it is a refusal,
-                # not a way around the gate.
+                # already read the file is a host fault; under a reserved name (or a zip that may
+                # carry one) it is a refusal, not a way around the gate.
                 names = {contract.name.casefold() for contract in sealed_artifacts}
                 for relative, digest in attachment.files.items():
                     suffix = PurePosixPath(relative).suffix.lower()
@@ -380,6 +386,11 @@ def attach_artifact_tool(
                     if hashlib.sha256(data).hexdigest() != digest:
                         unjudged = unjudged or attest_refused(relative, sealed_artifacts, CHANGED)
                         continue
+                    if html_root and page_error is not None:
+                        unjudged = unjudged or attest_refused(
+                            relative, sealed_artifacts, page_error, data=data
+                        )
+                        continue
                     sealed_candidates.append((relative, data))
         if unjudged is not None:
             return refuse(unjudged)
@@ -395,6 +406,7 @@ def attach_artifact_tool(
                 relative,
                 sealed_artifacts,
                 size_limit=limits.max_file_bytes,
+                page_bytes=page if html_root else None,
             )
             if verdict is None:
                 continue

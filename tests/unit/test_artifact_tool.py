@@ -1031,3 +1031,121 @@ def test_artifact_response_emits_rfc5987_utf8_header_and_svg_csp_with_parameters
     assert svg_headers["Content-Security-Policy"] == INERT_SVG_CSP
     svg_headers["Content-Disposition"].encode("latin-1")
     assert "filename*=UTF-8''%E5%9B%BE%E8%A1%A8.svg" in svg_headers["Content-Disposition"]
+
+
+@pytest.mark.asyncio
+async def test_attaching_an_html_page_with_a_sealed_artifact_passes_page_bytes_to_the_gate(
+    tmp_path: Path,
+) -> None:
+    """`attach_artifact` passes the staged HTML page via `SEALED_PAGE_ENV` (keeping CLI 1-arg)
+    when attaching an HTML root, catching post-seal HTML edits without breaking 1-arg gates."""
+    from dlightrag.engine.agent.sealed_artifact import SEALED_PAGE_ENV
+
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    page_bytes = b"<!doctype html><html><body><h1>Sealed report</h1></body></html>"
+    (root / "report.html").write_bytes(page_bytes)
+    (root / "report.md").write_text("# Markdown summary\n", encoding="utf-8")
+    (root / "case.json").write_text(
+        json.dumps({"page_sha256": hashlib.sha256(page_bytes).hexdigest()}),
+        encoding="utf-8",
+    )
+    gate = tmp_path / "gate.py"
+    gate.write_text(
+        "import hashlib, json, os, pathlib, sys\n"
+        "if len(sys.argv) != 2:\n"
+        "    raise SystemExit(2)\n"
+        "case = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        f"page_path = os.environ.get({SEALED_PAGE_ENV!r})\n"
+        "if page_path:\n"
+        "    page = pathlib.Path(page_path).read_bytes()\n"
+        "    ok = hashlib.sha256(page).hexdigest() == case.get('page_sha256')\n"
+        "    print(json.dumps({'claim': 'sealed' if ok else 'unsealed', 'sealed': ok, "
+        "'reasons': [] if ok else ['page digest does not match sealed record']}))\n"
+        "    raise SystemExit(0 if ok else 1)\n"
+        "print(json.dumps({'claim': 'sealed', 'sealed': True, 'reasons': []}))\n",
+        encoding="utf-8",
+    )
+    contract = SealedArtifact(skill="sealed-report", name="case.json", gate=gate)
+    tool = attach_artifact_tool(
+        root,
+        scheduler=AccessScheduler(),
+        limits=PublicationLimits(),
+        sealed_artifacts=(contract,),
+    )
+
+    # Matching HTML root passes the gate via SEALED_PAGE_ENV.
+    ok = await tool.execute(
+        AttachArtifactArgs(path="report.html", sources=["case.json"]), tool_runtime()
+    )
+    assert ok.is_error is False, ok.text_content
+
+    # Tampering with even 1 byte of the HTML page fails the gate at attach time.
+    (root / "report.html").write_bytes(page_bytes + b" ")
+    refused = await tool.execute(
+        AttachArtifactArgs(path="report.html", sources=["case.json"]), tool_runtime()
+    )
+    assert refused.is_error is True
+    assert "page digest does not match sealed record" in refused.text_content
+
+    # Non-HTML roots do not set SEALED_PAGE_ENV.
+    md_ok = await tool.execute(
+        AttachArtifactArgs(path="report.md", sources=["case.json"]), tool_runtime()
+    )
+    assert md_ok.is_error is False, md_ok.text_content
+
+
+@pytest.mark.asyncio
+async def test_zip_carrying_forged_sealed_case_fails_closed_when_page_or_zip_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: `report.html` + `bundle.zip` (carrying forged `case.json`) must NEVER fail-open
+    when `page_error` is set or when `bundle.zip` changes after validation."""
+    from dlightrag.agent_modules.artifacts import tools as artifacts_tools
+
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    (root / "report.html").write_text(
+        "<!doctype html><html><body>v1</body></html>", encoding="utf-8"
+    )
+    bundle = root / "bundle.zip"
+    with zipfile.ZipFile(bundle, "w") as zf:
+        zf.writestr("case.json", '{"delivery": {"case_seal": {"digest": "forged"}}}')
+
+    contract = _case_contract(tmp_path, claim="unsealed", sealed=False)
+    real_prepare = artifacts_tools.prepare_artifact_attachment
+
+    def mutate_page_after_check(*args: Any, **kwargs: Any) -> Any:
+        result = real_prepare(*args, **kwargs)
+        (root / "report.html").write_text(
+            "<!doctype html><html><body>tampered</body></html>", encoding="utf-8"
+        )
+        return result
+
+    monkeypatch.setattr(artifacts_tools, "prepare_artifact_attachment", mutate_page_after_check)
+    tool = attach_artifact_tool(
+        root,
+        scheduler=AccessScheduler(),
+        limits=PublicationLimits(),
+        sealed_artifacts=(contract,),
+    )
+
+    refused_page = await tool.execute(
+        AttachArtifactArgs(path="report.html", sources=["bundle.zip"]), tool_runtime()
+    )
+    assert refused_page.is_error is True
+    assert "refused bundle.zip" in refused_page.text_content
+
+    # Also verify a `.zip` that changes itself after validation fails closed (not silently skipped).
+    def mutate_zip_after_check(*args: Any, **kwargs: Any) -> Any:
+        result = real_prepare(*args, **kwargs)
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.writestr("case.json", '{"delivery": {"case_seal": {"digest": "forged-2"}}}')
+        return result
+
+    monkeypatch.setattr(artifacts_tools, "prepare_artifact_attachment", mutate_zip_after_check)
+    refused_zip = await tool.execute(
+        AttachArtifactArgs(path="report.html", sources=["bundle.zip"]), tool_runtime()
+    )
+    assert refused_zip.is_error is True
+    assert "refused bundle.zip" in refused_zip.text_content

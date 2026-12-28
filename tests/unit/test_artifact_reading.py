@@ -46,7 +46,8 @@ _QUOTING = {
     "right": "less than half of the price",
 }
 _STRANGER = {"words": "words the page does not hold", "wrong": "no", "right": "no"}
-_STOPPING = {"points": [_QUOTING, _STRANGER], "retold": "The price is too high. Sell."}
+_STOPPING = {"points": [_QUOTING], "retold": "The price is too high. Sell."}
+_PARTIAL_STOPPING = {"points": [_QUOTING, _STRANGER], "retold": "The price is too high. Sell."}
 
 
 def _workspace(tmp_path: Path) -> Path:
@@ -178,6 +179,7 @@ async def test_a_reader_that_gives_no_answer_leaves_what_the_other_found(tmp_pat
     result = await _attach(_attach_tool(tmp_path, model, briefs=briefs))
 
     assert result.is_error and _QUOTING["wrong"] in result.text_content
+    assert "argument.md" in result.text_content
 
 
 @pytest.mark.asyncio
@@ -272,6 +274,150 @@ async def test_points_that_all_quote_nothing_on_the_page_are_asked_for_again(
 
     assert result.is_error and _QUOTING["wrong"] in result.text_content
     assert len(model.asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_partial_ungrounded_point_triggers_a_repair_turn_instead_of_being_silently_dropped(
+    tmp_path: Path,
+) -> None:
+    _workspace(tmp_path)
+    repaired_second = {
+        "words": "Folded evidence.",
+        "wrong": "contradicts the header",
+        "right": "align with header",
+    }
+    model = ScriptedModel(
+        _PARTIAL_STOPPING,
+        {"points": [_QUOTING, repaired_second], "retold": "The price is too high. Sell."},
+    )
+
+    result = await _attach(_attach_tool(tmp_path, model))
+
+    assert result.is_error and "(2):" in result.text_content
+    assert _QUOTING["wrong"] in result.text_content
+    assert repaired_second["wrong"] in result.text_content
+    assert len(model.asked) == 2
+    # The repair prompt names the unquoted phrase so the model can fix it rather than dropping it.
+    repair_prompt = model.asked[1].messages[-1]["content"]
+    assert _STRANGER["words"] in repair_prompt
+
+
+@pytest.mark.asyncio
+async def test_unicode_minus_dashes_and_curly_quotes_match_ascii_quotes_without_repair(
+    tmp_path: Path,
+) -> None:
+    root = _workspace(tmp_path)
+    (root / "report.html").write_text(
+        "<!doctype html><html><body><section data-page='judgement'>"
+        "<p>Margin fell \u221221.2% in \u201cQ3\u201d \u2014 management\u2019s 2025\u20132026 view.</p>"
+        "</section></body></html>",
+        encoding="utf-8",
+    )
+    ascii_point = {
+        "words": 'Margin fell -21.2% in "Q3" - management\'s 2025-2026 view.',
+        "wrong": "actual decline was -12.1%",
+        "right": "state -12.1%",
+    }
+    model = ScriptedModel({"points": [ascii_point], "retold": "Negative margin swing."})
+
+    result = await _attach(_attach_tool(tmp_path, model))
+
+    assert result.is_error and "actual decline was -12.1%" in result.text_content
+    assert len(model.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_fullwidth_cjk_punctuation_and_unicode_hyphens_match_ascii_without_repair(
+    tmp_path: Path,
+) -> None:
+    root = _workspace(tmp_path)
+    (root / "report.html").write_text(
+        "<!doctype html><html><body><section data-page='judgement'>"
+        "<p>（2025\u20102026\u20112027\u20122028\u20152029）收入：100，利润；20！增长？</p>"
+        "</section></body></html>",
+        encoding="utf-8",
+    )
+    ascii_point = {
+        "words": "(2025-2026-2027-2028-2029)收入:100,利润;20!增长?",
+        "wrong": "numbers swapped",
+        "right": "verify revenue and profit",
+    }
+    model = ScriptedModel({"points": [ascii_point], "retold": "Mismatch in Chinese table."})
+
+    result = await _attach(_attach_tool(tmp_path, model))
+
+    assert result.is_error and "numbers swapped" in result.text_content
+    assert len(model.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_exhausted_repairs_preserve_grounded_points_instead_of_discarding_all(
+    tmp_path: Path,
+) -> None:
+    """When a reader returns grounded errors alongside an ungrounded quote and fails to fix the
+    ungrounded quote across all repair turns, the verified grounded points still stop the attach."""
+    from dlightrag.engine.agent.inquiry import REPAIRS
+
+    _workspace(tmp_path)
+    model = ScriptedModel(*([_PARTIAL_STOPPING] * (1 + REPAIRS)))
+
+    result = await _attach(_attach_tool(tmp_path, model))
+
+    assert result.is_error and "(1):" in result.text_content
+    assert _QUOTING["wrong"] in result.text_content
+    assert _STRANGER["words"] not in result.text_content
+    assert len(model.asked) == 1 + REPAIRS
+
+    # If every single point is ungrounded across all retries, no grounded point exists -> fail-open.
+    all_bad = tmp_path / "all_bad"
+    all_bad.mkdir()
+    _workspace(all_bad)
+    bad_only = ScriptedModel(*([{"points": [_STRANGER], "retold": "Sell."}] * (1 + REPAIRS)))
+    open_result = await _attach(_attach_tool(all_bad, bad_only))
+    assert _published(open_result) and NO_READER in open_result.text_content
+
+
+@pytest.mark.asyncio
+async def test_a_partial_reader_pass_discloses_the_unread_brief_and_keeps_a_second_reading(
+    tmp_path: Path,
+) -> None:
+    root = _workspace(tmp_path)
+    (tmp_path / "argument.md").write_text("Find what does not follow.", encoding="utf-8")
+    failed = RuntimeError("timeout")
+    call_count = 0
+
+    def reply(asked):
+        nonlocal call_count
+        call_count += 1
+        if asked.system == _BRIEF and call_count <= 2:
+            return failed
+        if asked.system == _BRIEF:
+            return _STOPPING
+        return {"points": [], "retold": "Sell because the price is high."}
+
+    model = ScriptedModel(reply)
+    tool = _attach_tool(tmp_path, model, briefs=("reader.md", "argument.md"))
+
+    # Reading 1: reader.md fails while argument.md returns no points -> fail-open delivery,
+    # but explicitly discloses that reader.md gave no answer instead of claiming all readers passed.
+    first = await _attach(tool)
+    assert _published(first)
+    assert "only partly read" in first.text_content
+    assert "reader.md" in first.text_content
+    assert "from first to last and nothing stopped them" not in first.text_content
+    record_text = (root / "reading.md").read_text(encoding="utf-8")
+    assert record_text.startswith("<!-- reading 1,")
+    assert "reader.md" in record_text
+
+    # Re-attaching the exact same sealed artifact does not re-read.
+    same = await _attach(tool)
+    assert _published(same) and len(model.asked) == 2
+
+    # Editing and sealing a new artifact within the same Run still gets reading 2 (not exhausted!).
+    (root / "case.json").write_text('{"case": 2}', encoding="utf-8")
+    second = await _attach(tool)
+    assert second.is_error and _QUOTING["wrong"] in second.text_content
+    assert _first_line(root).startswith("<!-- reading 2,")
 
 
 @pytest.mark.parametrize(
