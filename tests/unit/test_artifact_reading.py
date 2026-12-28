@@ -47,7 +47,6 @@ _QUOTING = {
 }
 _STRANGER = {"words": "words the page does not hold", "wrong": "no", "right": "no"}
 _STOPPING = {"points": [_QUOTING], "retold": "The price is too high. Sell."}
-_PARTIAL_STOPPING = {"points": [_QUOTING, _STRANGER], "retold": "The price is too high. Sell."}
 
 
 def _workspace(tmp_path: Path) -> Path:
@@ -277,104 +276,64 @@ async def test_points_that_all_quote_nothing_on_the_page_are_asked_for_again(
 
 
 @pytest.mark.asyncio
-async def test_a_partial_ungrounded_point_triggers_a_repair_turn_instead_of_being_silently_dropped(
+async def test_a_quote_that_is_not_on_the_page_costs_no_second_question_and_no_other_point(
     tmp_path: Path,
 ) -> None:
     _workspace(tmp_path)
-    repaired_second = {
-        "words": "Folded evidence.",
-        "wrong": "contradicts the header",
-        "right": "align with header",
-    }
     model = ScriptedModel(
-        _PARTIAL_STOPPING,
-        {"points": [_QUOTING, repaired_second], "retold": "The price is too high. Sell."},
+        {"points": [_STRANGER, _QUOTING], "retold": "The price is too high. Sell."}
     )
 
     result = await _attach(_attach_tool(tmp_path, model))
 
-    assert result.is_error and "(2):" in result.text_content
-    assert _QUOTING["wrong"] in result.text_content
-    assert repaired_second["wrong"] in result.text_content
-    assert len(model.asked) == 2
-    # The repair prompt names the unquoted phrase so the model can fix it rather than dropping it.
-    repair_prompt = model.asked[1].messages[-1]["content"]
-    assert _STRANGER["words"] in repair_prompt
+    assert result.is_error and len(model.asked) == 1
+    stopped, _, apart = result.text_content.partition("do not stand on the page")
+    assert "(1):" in stopped and _QUOTING["wrong"] in stopped and _STRANGER["words"] not in stopped
+    # what it quoted loosely is told apart, and goes on counting
+    assert f'2. "{_STRANGER["words"]}"' in apart
 
 
+@pytest.mark.parametrize(
+    ("printed", "quoted"),
+    [
+        (
+            "Margin fell \u221221.2% in \u201cQ3\u201d \u2014 management\u2019s 2025\u20132026 view.",
+            'Margin fell -21.2% in "Q3" - management\'s 2025-2026 view.',
+        ),
+        ("（2025\u20102026）收入：１００，利润；20！", "(2025-2026)收入:100,利润;20!"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_unicode_minus_dashes_and_curly_quotes_match_ascii_quotes_without_repair(
-    tmp_path: Path,
+async def test_a_quote_is_found_whatever_marks_the_page_or_the_reader_writes_it_with(
+    tmp_path: Path, printed: str, quoted: str
 ) -> None:
     root = _workspace(tmp_path)
     (root / "report.html").write_text(
-        "<!doctype html><html><body><section data-page='judgement'>"
-        "<p>Margin fell \u221221.2% in \u201cQ3\u201d \u2014 management\u2019s 2025\u20132026 view.</p>"
-        "</section></body></html>",
+        f"<!doctype html><html><body><section data-page='judgement'><p>{printed}</p></section></body></html>",
         encoding="utf-8",
     )
-    ascii_point = {
-        "words": 'Margin fell -21.2% in "Q3" - management\'s 2025-2026 view.',
-        "wrong": "actual decline was -12.1%",
-        "right": "state -12.1%",
-    }
-    model = ScriptedModel({"points": [ascii_point], "retold": "Negative margin swing."})
+    model = ScriptedModel(
+        {"points": [{"words": quoted, "wrong": "off by ten", "right": "x"}], "retold": "Sell."}
+    )
 
     result = await _attach(_attach_tool(tmp_path, model))
 
-    assert result.is_error and "actual decline was -12.1%" in result.text_content
-    assert len(model.asked) == 1
+    assert result.is_error and "off by ten" in result.text_content
+    assert "do not stand on the page" not in result.text_content and len(model.asked) == 1
 
 
 @pytest.mark.asyncio
-async def test_fullwidth_cjk_punctuation_and_unicode_hyphens_match_ascii_without_repair(
+async def test_a_page_goes_out_where_no_quote_of_a_reader_is_on_it_however_often_it_is_asked(
     tmp_path: Path,
 ) -> None:
-    root = _workspace(tmp_path)
-    (root / "report.html").write_text(
-        "<!doctype html><html><body><section data-page='judgement'>"
-        "<p>（2025\u20102026\u20112027\u20122028\u20152029）收入：100，利润；20！增长？</p>"
-        "</section></body></html>",
-        encoding="utf-8",
-    )
-    ascii_point = {
-        "words": "(2025-2026-2027-2028-2029)收入:100,利润;20!增长?",
-        "wrong": "numbers swapped",
-        "right": "verify revenue and profit",
-    }
-    model = ScriptedModel({"points": [ascii_point], "retold": "Mismatch in Chinese table."})
-
-    result = await _attach(_attach_tool(tmp_path, model))
-
-    assert result.is_error and "numbers swapped" in result.text_content
-    assert len(model.asked) == 1
-
-
-@pytest.mark.asyncio
-async def test_exhausted_repairs_preserve_grounded_points_instead_of_discarding_all(
-    tmp_path: Path,
-) -> None:
-    """When a reader returns grounded errors alongside an ungrounded quote and fails to fix the
-    ungrounded quote across all repair turns, the verified grounded points still stop the attach."""
     from dlightrag.engine.agent.inquiry import REPAIRS
 
     _workspace(tmp_path)
-    model = ScriptedModel(*([_PARTIAL_STOPPING] * (1 + REPAIRS)))
+    model = ScriptedModel(*([{"points": [_STRANGER], "retold": "Sell."}] * (1 + REPAIRS)))
 
     result = await _attach(_attach_tool(tmp_path, model))
 
-    assert result.is_error and "(1):" in result.text_content
-    assert _QUOTING["wrong"] in result.text_content
-    assert _STRANGER["words"] not in result.text_content
-    assert len(model.asked) == 1 + REPAIRS
-
-    # If every single point is ungrounded across all retries, no grounded point exists -> fail-open.
-    all_bad = tmp_path / "all_bad"
-    all_bad.mkdir()
-    _workspace(all_bad)
-    bad_only = ScriptedModel(*([{"points": [_STRANGER], "retold": "Sell."}] * (1 + REPAIRS)))
-    open_result = await _attach(_attach_tool(all_bad, bad_only))
-    assert _published(open_result) and NO_READER in open_result.text_content
+    assert _published(result) and NO_READER in result.text_content
 
 
 @pytest.mark.asyncio

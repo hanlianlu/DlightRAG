@@ -18,8 +18,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -27,7 +29,7 @@ from pydantic import BaseModel, Field
 
 from dlightrag.engine.agent.environment.access import AccessScheduler, PathAccess
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
-from dlightrag.engine.agent.inquiry import InquiryUnanswered, inquire
+from dlightrag.engine.agent.inquiry import inquire
 from dlightrag.engine.agent.tools.contracts import AgentspacePathFact, ToolModelFunc, ToolResult
 from dlightrag.engine.agent.tools.files import replace_agentspace_file
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
@@ -75,29 +77,11 @@ _PASSED_PARTIAL = (
     "The argument as the readers who answered retell it: {retold}"
 )
 _UNREAD_NOTE = "\n\nNote: no answer came back from {unread}, so those checks did not run."
-_PUNCTUATION = str.maketrans(
-    {
-        "\u2212": "-",  # Unicode minus sign
-        "\u2010": "-",  # hyphen
-        "\u2011": "-",  # non-breaking hyphen
-        "\u2012": "-",  # figure dash
-        "\u2013": "-",  # en dash
-        "\u2014": "-",  # em dash
-        "\u2015": "-",  # horizontal bar
-        "\uff0d": "-",  # fullwidth hyphen-minus
-        "\u2018": "'",  # left single quotation mark
-        "\u2019": "'",  # right single quotation mark
-        "\u201c": '"',  # left double quotation mark
-        "\u201d": '"',  # right double quotation mark
-        "\uff08": "(",  # fullwidth left parenthesis
-        "\uff09": ")",  # fullwidth right parenthesis
-        "\uff0c": ",",  # fullwidth comma
-        "\uff1a": ":",  # fullwidth colon
-        "\uff1b": ";",  # fullwidth semicolon
-        "\uff01": "!",  # fullwidth exclamation mark
-        "\uff1f": "?",  # fullwidth question mark
-    }
-)
+_ADRIFT = """\
+
+
+They also named these, in words that do not stand on the page as they quote them. Look for what they mean:
+{points}"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +111,14 @@ class _Point(BaseModel):
 
 class _Answer(BaseModel):
     points: list[_Point] = Field(max_length=_MAX_POINTS)
+    retold: str
+
+
+class _Heard(NamedTuple):
+    """One reader's answer: its points whose quote stands on the page, the others, and the argument as it retells it."""
+
+    points: list[_Point]
+    adrift: list[_Point]
     retold: str
 
 
@@ -191,6 +183,8 @@ class PageReading:
                     points=_listed(points),
                     retold=retold,
                 )
+                if adrift := [point for answer in answers for point in answer.adrift]:
+                    text += _ADRIFT.format(points=_listed(adrift, first=len(points) + 1))
                 if unread:
                     text += _UNREAD_NOTE.format(unread=unread_list)
                 stopped = _Kept(reading, self.run_id, sealed_digest, call, text)
@@ -211,11 +205,11 @@ class PageReading:
 
     async def _answers(
         self, reader: SecondReader, page: bytes, briefs: Sequence[Path]
-    ) -> tuple[list[_Answer], list[str]]:
+    ) -> tuple[list[_Heard], list[str]]:
         """What the readers answered, in the order of their briefs, and the brief names that gave no answer."""
         words = (await convert_resource(page, filename="page.html", declared_mime="text/html")).text
         asked = [self._ask(reader, words, brief.read_text(encoding="utf-8")) for brief in briefs]
-        answers: list[_Answer] = []
+        answers: list[_Heard] = []
         unread: list[str] = []
         for brief, answer in zip(
             briefs, await asyncio.gather(*asked, return_exceptions=True), strict=True
@@ -229,36 +223,23 @@ class PageReading:
                 answers.append(answer)
         return answers, unread
 
-    async def _ask(self, reader: SecondReader, words: str, brief: str) -> _Answer:
+    async def _ask(self, reader: SecondReader, words: str, brief: str) -> _Heard:
         async def billed(**request: Any) -> AssistantTurn:
             turn = await reader.model(**request)
             self.bill(turn.usage_details)
             return turn
 
-        page = _folded(words)
-        last_answer: _Answer | None = None
-
-        def settle(answer: _Answer) -> _Answer:
-            nonlocal last_answer
-            last_answer = answer
-            return _quoting(answer, page=page)
-
-        try:
-            return await inquire(
-                billed,
-                system=brief,
-                question=words,
-                answer=_Answer,
-                settle=settle,
-                # as every turn of a Run: what the model reasons over a whole report counts as output
-                max_tokens=CONTEXT_POLICY.output_allowance(
-                    reader.profile, input_tokens=estimate_tokens(brief) + estimate_tokens(words)
-                ),
-            )
-        except InquiryUnanswered:
-            if last_answer is not None and (grounded := _grounded_points(last_answer, page)):
-                return _Answer(points=grounded, retold=last_answer.retold)
-            raise
+        return await inquire(
+            billed,
+            system=brief,
+            question=words,
+            answer=_Answer,
+            settle=partial(_heard, page=_folded(words)),
+            # as every turn of a Run: what the model reasons over a whole report counts as output
+            max_tokens=CONTEXT_POLICY.output_allowance(
+                reader.profile, input_tokens=estimate_tokens(brief) + estimate_tokens(words)
+            ),
+        )
 
     async def _kept(self, record: Path) -> _Kept | None:
         async with self.scheduler.hold(PathAccess(path=str(record), kind="read")):
@@ -286,15 +267,18 @@ class PageReading:
 
 
 def _folded(text: str) -> str:
-    """A text as a quote is looked for in it: one case, ASCII punctuation, no spaces, none of the conversion's marks."""
-    return re.sub(r"[\s*|#_\\]+", "", text.translate(_PUNCTUATION)).casefold()
+    """A text as a quote is looked for in it: its letters and digits alone, in one case and one width, so that neither a mark
+    of the conversion nor the kind of a dash or a quotation mark hides a passage."""
+    return "".join(
+        char for char in unicodedata.normalize("NFKC", text).casefold() if char.isalnum()
+    )
 
 
 #: How many characters of one quote another has to hold for the two to be of one passage: a figure alone stands in many.
 _ONE_PASSAGE = 8
 
 
-def _apart(answers: Sequence[_Answer]) -> list[_Point]:
+def _apart(answers: Sequence[_Heard]) -> list[_Point]:
     """The points of the readers in their order, one that quotes what an earlier one quoted left out."""
     points: list[_Point] = []
     quoted: list[str] = []
@@ -311,33 +295,23 @@ def _same_passage(one: str, other: str) -> bool:
     return one == other or (len(shorter) >= _ONE_PASSAGE and shorter in longer)
 
 
-def _grounded_points(answer: _Answer, page: str) -> list[_Point]:
-    """The points of ``answer`` whose folded quote actually stands on the folded ``page``."""
-    return [point for point in answer.points if (words := _folded(point.words)) and words in page]
+def _heard(answer: _Answer, *, page: str) -> _Heard:
+    """``answer`` with the points that quote the folded ``page`` apart from the others; ``ValueError`` where it made points
+    and none of them does. One quote that is not there costs no second reading of the whole page, and no other point."""
+    points: list[_Point] = []
+    adrift: list[_Point] = []
+    for point in answer.points:
+        words = _folded(point.words)
+        (points if words and words in page else adrift).append(point)
+    if adrift and not points:
+        raise ValueError("none of the quoted words stand on the page: copy them as printed there")
+    return _Heard(points, adrift, answer.retold)
 
 
-def _quoting(answer: _Answer, *, page: str) -> _Answer:
-    """``answer`` when every point quotes the folded ``page``; ``ValueError`` naming any unquoted
-    phrase so the inquiry runs a repair turn rather than silently dropping findings."""
-    unquoted = [
-        point.words
-        for point in answer.points
-        if not (words := _folded(point.words)) or words not in page
-    ]
-    if unquoted:
-        shown = ", ".join(repr(phrase) for phrase in unquoted[:5])
-        more = f" (+{len(unquoted) - 5} more)" if len(unquoted) > 5 else ""
-        raise ValueError(
-            f"these quoted words do not stand on the page: {shown}{more}; "
-            "copy each quote verbatim as printed there, or remove any point not on the page"
-        )
-    return answer
-
-
-def _listed(points: list[_Point]) -> str:
+def _listed(points: list[_Point], *, first: int = 1) -> str:
     return "\n".join(
         f'{number}. "{point.words}"\n   wrong: {point.wrong}\n   should be: {point.right}'
-        for number, point in enumerate(points, 1)
+        for number, point in enumerate(points, first)
     )
 
 
