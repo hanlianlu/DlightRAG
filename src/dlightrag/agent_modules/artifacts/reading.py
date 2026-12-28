@@ -174,7 +174,7 @@ class PageReading:
             answers, unread = await self._answers(self.reader, page, briefs)
             if not answers:
                 return Reading(note=NO_READER)
-            points, retold = _apart(answers), answers[-1].retold
+            points, retold = [p for answer in answers for p in answer.points], answers[-1].retold
             unread_list = ", ".join(unread)
             if points:
                 text = _STOPPED.format(
@@ -272,27 +272,6 @@ def _folded(text: str) -> str:
     return "".join(
         char for char in unicodedata.normalize("NFKC", text).casefold() if char.isalnum()
     )
-
-
-#: How many characters of one quote another has to hold for the two to be of one passage: a figure alone stands in many.
-_ONE_PASSAGE = 8
-
-
-def _apart(answers: Sequence[_Heard]) -> list[_Point]:
-    """The points of the readers in their order, one that quotes what an earlier one quoted left out."""
-    points: list[_Point] = []
-    quoted: list[str] = []
-    for point in (point for answer in answers for point in answer.points):
-        words = _folded(point.words)
-        if not any(_same_passage(words, earlier) for earlier in quoted):
-            points.append(point)
-            quoted.append(words)
-    return points
-
-
-def _same_passage(one: str, other: str) -> bool:
-    shorter, longer = sorted((one, other), key=len)
-    return one == other or (len(shorter) >= _ONE_PASSAGE and shorter in longer)
 
 
 def _heard(answer: _Answer, *, page: str) -> _Heard:

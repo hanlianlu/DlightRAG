@@ -142,7 +142,7 @@ async def test_the_first_attach_of_a_sealed_page_is_stopped_by_what_a_second_rea
 
 
 @pytest.mark.asyncio
-async def test_the_readers_read_side_by_side_and_what_two_of_them_name_is_told_once(
+async def test_the_readers_read_side_by_side_and_each_ones_points_are_all_told(
     tmp_path: Path,
 ) -> None:
     _workspace(tmp_path)
@@ -151,7 +151,10 @@ async def test_the_readers_read_side_by_side_and_what_two_of_them_name_is_told_o
     told = {
         _BRIEF: _STOPPING,
         "Find what does not follow.": {
-            "points": [{**_QUOTING, "words": "a tenth of the price"}, argued],
+            "points": [
+                {**_QUOTING, "words": "a tenth of the price", "wrong": "of which day"},
+                argued,
+            ],
             "retold": "Sell, for the price is too high.",
         },
     }
@@ -160,9 +163,9 @@ async def test_the_readers_read_side_by_side_and_what_two_of_them_name_is_told_o
 
     result = await _attach(_attach_tool(tmp_path, model, briefs=briefs))
 
-    assert result.is_error and "(2):" in result.text_content
-    assert result.text_content.count(_QUOTING["wrong"]) == 1
-    assert "it settles nothing" in result.text_content
+    assert result.is_error and "(3):" in result.text_content
+    for wrong in (_QUOTING["wrong"], "of which day", "it settles nothing"):
+        assert result.text_content.count(wrong) == 1
     assert "Sell, for the price is too high." in result.text_content
     assert {asked.system for asked in model.asked} == set(told)
 
