@@ -98,7 +98,7 @@ events carry `child_session_id`).
 
 The activation also tells `load_skill` whether the conversation was already handed this SKILL.md: a later load of the
 same digest lists the files and does not repeat the text. The largest card is 9.2 KB and a `read` page is 50 KiB or
-2,000 lines, so a card is one call; required reads are already capped at 20,000 tokens at publication, and a
+2,000 lines, so a card is one call; required reads are already capped at 24,000 tokens at publication, and a
 declaration whose activation would not fit a result's facts is not served. The statements that a required read blocks
 (`goals/module.py`, `goal_rounds.py`) are corrected.
 

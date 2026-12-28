@@ -23,6 +23,10 @@ from presentation and wiring:
 - `html-report build SRC OUT` compiles an HTML fragment (prose, tables, KPI strips, slicers, optional
   `data-page` tabs, and ECharts option blocks over tidy rows) deterministically into one self-contained document
   (at most 20 MiB) with ECharts inlined once, the Mineral stylesheet and a responsive runtime.
+- A `[data-explore]` block lets a reader set numbers: inputs on a grid the build supplies, a result that may be a
+  weighted mix, its figures and bar, charts whose named series follow (by year, solved for a target, a contour, a
+  curve, a point) and named settings. The runtime interpolates between the stops and solves along one input, so
+  every value shown comes from the build.
 - The runtime re-applies `narrow`, `medium` or `wide` chart layouts instead of scaling graphics, and follows
   the host theme (or the OS scheme standalone). `chart-render/palette.json` defines the categorical (warns
   above 6 series), highlight, sequential and diverging palettes for both `html-report` and `echarts-render`.

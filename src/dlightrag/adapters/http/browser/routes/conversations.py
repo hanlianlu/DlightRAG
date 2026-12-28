@@ -18,6 +18,8 @@ from dlightrag.adapters.http.browser.conversation_models import (
     AgentspaceSnapshotChangesView,
     AgentspaceSnapshotDetail,
     AgentspaceSnapshotView,
+    BatchDeleteConversationsRequest,
+    BatchDeleteConversationsResponse,
     ConversationAgentspace,
     ConversationCommandRequest,
     ConversationCommandResponse,
@@ -144,6 +146,22 @@ async def delete_all_conversations(
 ) -> Response:
     await service.delete_all(_user(request))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/conversations/batch-delete",
+    response_model=BatchDeleteConversationsResponse,
+)
+async def batch_delete_conversations(
+    body: BatchDeleteConversationsRequest,
+    request: Request,
+    service: WebConversationService = Depends(get_web_conversation_service),
+) -> BatchDeleteConversationsResponse:
+    deleted_count = await service.delete_many(
+        _user(request),
+        [str(conversation_id) for conversation_id in body.conversation_ids],
+    )
+    return BatchDeleteConversationsResponse(deleted_count=deleted_count)
 
 
 @router.get(

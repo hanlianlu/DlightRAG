@@ -68,16 +68,40 @@ function pick(option) {
   return {name: palette, option: rest};
 }
 
+/** Whether a place of a bar series, by its order along the axis, has a bar: `null`, `''` and `'-'` are ECharts' gaps. */
+const standsAt = (series, place) => {
+  const item = series.data[place];
+  return !['', '-', null, undefined].includes(isObject(item) ? item.value : item);
+};
+
 /**
- * Apply the series rules the theme layer owns, on a copy of the option: from four line series up,
- * each line gets its own dash and marker, so no pair of lines is told apart by colour alone; the
- * highlight palette draws its first line heavier than the rest. What the author wrote wins.
+ * The bars that take turns along one axis: two series or more of which no two have a bar in the same place, as the
+ * years so far and the years ahead do. None where the author has laid the bars out, or where an item names its place.
+ */
+function barsInTurn(series) {
+  const bars = series.filter((s) => isObject(s) && s.type === 'bar');
+  const laidOut = (s) => s.stack || s.barGap !== undefined || s.xAxisIndex || s.yAxisIndex;
+  const inOrder = (s) => Array.isArray(s.data) && !s.data.some((item) => Array.isArray(isObject(item) ? item.value : item));
+  if (bars.length < 2 || bars.some((s) => laidOut(s) || !inOrder(s))) return [];
+  const places = Math.max(...bars.map((s) => s.data.length));
+  const meet = Array.from({length: places}, (_, place) => bars.filter((s) => standsAt(s, place)).length > 1);
+  return meet.includes(true) ? [] : bars;
+}
+
+/**
+ * Apply the series rules the theme layer owns, on a copy of the option: bars that take turns stand in one place, over
+ * their label, not each beside a gap; from four line series up, each line gets its own dash and marker, so no pair of
+ * lines is told apart by colour alone; the highlight palette draws its first line heavier than the rest. What the
+ * author wrote wins.
  */
 function decorate(option, name = 'categorical') {
   const series = asList(option.series);
-  const lines = series.filter((s) => isObject(s) && s.type === 'line' && !s.context);
-  if (lines.length < (name === 'highlight' ? 2 : 4)) return option;
+  const written = series.filter((s) => isObject(s) && s.type === 'line' && !s.context);
+  const lines = written.length < (name === 'highlight' ? 2 : 4) ? [] : written;
+  const inTurn = barsInTurn(series);
+  if (!lines.length && !inTurn.length) return option;
   const decorated = series.map((s) => {
+    if (inTurn.includes(s)) return {...s, barGap: '-100%'};
     if (!lines.includes(s)) return s;
     const at = lines.indexOf(s);
     const out = {...s, lineStyle: {...s.lineStyle}};

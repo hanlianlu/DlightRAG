@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import cast
 
+from dlightrag.agent_modules.artifacts.reading import PageReading, SecondReader
 from dlightrag.agent_modules.artifacts.tools import (
     attach_artifact_declaration,
     attach_artifact_tool,
@@ -26,6 +28,7 @@ from dlightrag.engine.agent.run.contract import (
     PromptSection,
     RunServices,
     Shape,
+    bill_tool_usage,
 )
 
 ARTIFACT_PUBLICATION_GUIDANCE = """\
@@ -102,6 +105,21 @@ class ArtifactsModule:
                     delivery_ledger=run.delivery_ledger,
                     # The one Artifact name a built-in Skill lets claim sealed, and the gate run on it.
                     sealed_artifacts=run.sealed_artifacts,
+                    page_reading=_page_reading(run),
                 )
             }
         )
+
+
+def _page_reading(run: RunServices) -> PageReading | None:
+    """The readings of the Run's sealed pages, which are kept in its workspace."""
+    if run.environment is None:
+        return None
+    return PageReading(
+        reader=run.hosts.get(SecondReader),
+        run_id=run.facts.run_id,
+        artifacts_root=cast(Path, run.artifacts_root),
+        environment=run.environment,
+        scheduler=run.access,
+        bill=partial(bill_tool_usage, run.trace),
+    )

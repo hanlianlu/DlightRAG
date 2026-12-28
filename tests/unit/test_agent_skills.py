@@ -15,6 +15,7 @@ from dlightrag.engine.agent import skills
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
+from dlightrag.engine.agent.sealed_artifact import contracts as sealed_artifact_contracts
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.skills import (
     OWNER_MAX_SKILLS,
@@ -1871,7 +1872,7 @@ async def test_publish_refuses_declared_reading_over_the_budget(tmp_path: Path) 
     result = await publish_skill_tool(tmp_path / "owner").execute(
         PublishSkillInput(
             name="heavy",
-            files={"SKILL.md": skill_md, "references/big.md": "x" * 90_000},
+            files={"SKILL.md": skill_md, "references/big.md": "x" * 110_000},
         ),
         tool_runtime(tool_name="publish_skill"),
     )
@@ -1921,6 +1922,60 @@ def test_a_sealed_declaration_naming_a_gate_the_skill_lacks_is_not_served(tmp_pa
     assert catalog.withholding().document("case-skill", "SKILL.md")
 
 
+def test_a_sealed_declaration_may_name_the_briefs_its_page_is_read_against(tmp_path: Path) -> None:
+    """The briefs reach the served metadata and the harness's contract, as files of the Skill."""
+    builtin = tmp_path / "builtin"
+    _write_skill(
+        builtin,
+        "case-skill",
+        frontmatter=(
+            "attestation: verify.py\nsealed_artifact:\n  name: case.json\n  gate: gate.py\n"
+            "  unsealed_label: Unsealed memo\n  readers: [hosts/sums.md, hosts/case.md]\n"
+        ),
+        files={
+            "verify.py": "",
+            "gate.py": "",
+            "hosts/sums.md": "Find what is wrong.",
+            "hosts/case.md": "Find what does not follow.",
+        },
+    )
+
+    catalog = SkillCatalog.discover(builtin_root=builtin, owner_root=tmp_path / "none")
+    served = next(skill for skill in catalog.metadata if skill.name == "case-skill")
+
+    assert served.sealed_artifact is not None
+    assert served.sealed_artifact.readers == ("hosts/sums.md", "hosts/case.md")
+    hosts = builtin / "case-skill" / "hosts"
+    assert sealed_artifact_contracts(catalog.metadata)[0].readers == (
+        hosts / "sums.md",
+        hosts / "case.md",
+    )
+    # A document like the others: the Run reads it and cannot hand it over.
+    assert catalog.protected_digests() >= {hashlib.sha256(b"Find what is wrong.").hexdigest()}
+
+
+@pytest.mark.parametrize(
+    "readers", ["[hosts/absent.md]", "[gate.py]", "[../reader.md]", "hosts/reader.md"]
+)
+def test_a_sealed_declaration_naming_no_brief_the_skill_carries_is_not_served(
+    tmp_path: Path, readers: str
+) -> None:
+    builtin = tmp_path / "builtin"
+    _write_skill(
+        builtin,
+        "case-skill",
+        frontmatter=(
+            "attestation: verify.py\nsealed_artifact:\n  name: case.json\n  gate: gate.py\n"
+            f"  unsealed_label: Unsealed memo\n  readers: {readers}\n"
+        ),
+        files={"verify.py": "", "gate.py": "", "hosts/reader.md": "Find what is wrong."},
+    )
+
+    catalog = SkillCatalog.discover(builtin_root=builtin, owner_root=tmp_path / "none")
+
+    assert [skill.name for skill in catalog.metadata] == []
+
+
 def test_a_sealed_declaration_without_a_verifier_is_not_served(tmp_path: Path) -> None:
     """A seal no verifier produced is not a seal, so the declaration is refused where it is made."""
     builtin = tmp_path / "builtin"
@@ -1956,16 +2011,16 @@ def test_a_sealed_declaration_without_an_unsealed_label_is_not_served(tmp_path: 
 
 
 def test_an_installed_skill_may_not_declare_a_sealed_gate(tmp_path: Path) -> None:
-    """The gate runs in the serving process, so only a built-in Skill may bring one."""
+    """The gate runs in the serving process, so only a built-in Skill may bring one, or a reader."""
     global_root = tmp_path / "global"
     _write_skill(
         global_root,
         "installed",
         frontmatter=(
             "attestation: verify.py\nsealed_artifact:\n  name: case.json\n  gate: gate.py\n"
-            "  unsealed_label: Unsealed memo\n"
+            "  unsealed_label: Unsealed memo\n  reader: reader.md\n"
         ),
-        files={"verify.py": "", "gate.py": ""},
+        files={"verify.py": "", "gate.py": "", "reader.md": "Find what is wrong."},
     )
 
     catalog = SkillCatalog.discover(global_root=global_root, owner_root=tmp_path / "none")

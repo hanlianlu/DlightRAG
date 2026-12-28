@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import socket
 import tomllib
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import openpyxl
@@ -113,6 +115,34 @@ async def test_the_header_of_an_inline_xbrl_page_is_not_its_text() -> None:
     )
     converted = await convert_resource(page, filename="report.htm", declared_mime=None)
     assert converted.text.strip() == "FORM 20-F"
+
+
+def _chart(points: Sequence[object]) -> bytes:
+    data = {"option": {"title": {"text": "Price", "subtext": "USD"}}, "tips": points}
+    return (
+        b'<html><body><p>Up two thirds in three years.</p><figure class="chart" data-chart="p"></figure>'
+        b'<script type="application/json" id="chart-p">' + json.dumps(data).encode() + b"</script>"
+        b'<script type="application/json" id="sources">{"s1": "not for the reader"}</script></body></html>'
+    )
+
+
+async def test_a_chart_of_a_built_report_is_read_as_the_figures_it_draws() -> None:
+    "Who reads a page's words sees whether a sentence and the chart beside it agree."
+    points = [["2024", ["Close", "100"], ["Market", "90"]], ["2025", ["Close", "<142>"]]]
+    text = (await convert_resource(_chart(points), filename="report.html", declared_mime=None)).text
+    assert "Price, USD" in text and "| 2024 | 100 | 90 |" in text and "| 2025 | <142> |" in text
+    assert "not for the reader" not in text
+    # a price a week for years is one week in so many, and the last
+    weeks = [[f"w{n}", ["Close", str(n)]] for n in range(261)]
+    text = (await convert_resource(_chart(weeks), filename="report.html", declared_mime=None)).text
+    assert "(261 points, one in 11)" in text and "| w260 | 260 |" in text
+    assert text.count("| w") == 24
+    # data that is not the builder's is no table and no failure
+    broken = _chart(points).replace(b'"option"', b'"other"')
+    assert (
+        "Close"
+        not in (await convert_resource(broken, filename="report.html", declared_mime=None)).text
+    )
 
 
 async def test_csv_conversion_yields_table_rows() -> None:

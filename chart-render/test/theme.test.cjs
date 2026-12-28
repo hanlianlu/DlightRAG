@@ -116,6 +116,18 @@ test('decorate leaves bars, pies and an option without series as they are', () =
   assert.equal(Theme.decorate(bare, 'highlight'), bare);
 });
 
+test('bars that take turns along the axis stand in one place, and bars that meet stand side by side', () => {
+  const bars = (...data) => ({series: data.map((d) => ({type: 'bar', data: d}))});
+  const gaps = (option) => Theme.decorate(option).series.map((s) => s.barGap);
+  assert.deepEqual(gaps(bars([10, 11, null], [null, null, {value: 12}])), ['-100%', '-100%']);
+  assert.deepEqual(gaps(bars([10, 11, '-'], [null, 0, 12])), [undefined, undefined]); // a bar of nothing is a bar
+  assert.deepEqual(gaps(bars([['2025', 10]], [['2026', 12]])), [undefined, undefined]); // each names its own place
+  const stacked = {series: [{type: 'bar', stack: 's', data: [1, null]}, {type: 'bar', stack: 's', data: [null, 2]}]};
+  assert.equal(Theme.decorate(stacked), stacked);
+  const spaced = {series: [{type: 'bar', barGap: '10%', data: [1, null]}, {type: 'bar', data: [null, 2]}]};
+  assert.equal(Theme.decorate(spaced), spaced);
+});
+
 test('merge replaces arrays and merges objects', () => {
   assert.deepEqual(Theme.merge({a: {b: 1, c: [1, 2]}, d: 1}, {a: {c: [3]}, e: 2}), {a: {b: 1, c: [3]}, d: 1, e: 2});
 });

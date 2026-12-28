@@ -386,6 +386,38 @@ test('labels that cannot wrap into two lines flip a bar chart at any width', () 
   assert.equal(plan(spec, {}, 1000).horizontal, false);
 });
 
+test('a bar chart names every bar it draws, on two lines or lying down', () => {
+  const peers = ['Microsoft Corp', 'Oracle Corp', 'Accenture plc', 'Cognizant Technology Solutions Corp', 'Hewlett Packard Enterprise', 'Cisco Systems'];
+  const spec = chart({xAxis: {type: 'category', data: peers}, yAxis: {type: 'value'}, series: [{type: 'bar', data: peers.map(() => 1)}]}, {orient: 'narrow'});
+  for (let width = 420; width <= 1160; width += 20) {
+    const drawn = plan(spec, {}, width);
+    assert.ok(drawn.horizontal || drawn.option.xAxis.axisLabel.interval === 0, `${width}`);
+  }
+});
+
+test('a label is never cut inside a word: years thin out, and the bars of longer names lie down', () => {
+  const years = Array.from({length: 20}, (_, i) => `${2021 + i}E`);
+  const line = plan(chart({xAxis: {type: 'category', data: years}, yAxis: {type: 'value'}, series: [{type: 'line', data: years.map(() => 1)}]}), {}, 900);
+  assert.equal(line.option.xAxis.axisLabel.interval, 'auto');
+  const bars = plan(chart({xAxis: {type: 'category', data: years.slice(0, 7)}, yAxis: {type: 'value'}, series: [{type: 'bar', data: years.slice(0, 7).map(() => 1)}]}), {}, 420);
+  assert.equal(bars.horizontal, false); // years stay along the axis on a phone
+  const quarters = ['2026 年四季度', '2027 年一季度', '2027 年二季度'];
+  const wrapped = plan(chart({xAxis: {type: 'category', data: quarters}, yAxis: {type: 'value'}, series: [{type: 'line', data: [1, 2, 3]}]}), {}, 340);
+  assert.equal(wrapped.option.xAxis.axisLabel.interval, 0); // Chinese breaks between its characters
+  const long = ['Pharmaceuticals', 'Semiconductors', 'Telecommunications', 'Transportation', 'Entertainment', 'Infrastructure', 'Biotechnology'];
+  const named = plan(chart({xAxis: {type: 'category', data: long}, yAxis: {type: 'value'}, series: [{type: 'bar', data: long.map(() => 1)}]}), {}, 620);
+  assert.equal(named.horizontal, true);
+});
+
+test('a lying bar keeps room past its end for the figure written there', () => {
+  const written = (figure) => ({value: 1, label: {show: true, position: 'top', formatter: figure}});
+  const spec = (figure) =>
+    chart({xAxis: {type: 'category', data: ['Down', 'Base']}, yAxis: {type: 'value'}, series: [{type: 'bar', data: [written('9'), written(figure)]}]}, {orient: 'narrow'});
+  const right = (figure, width) => plan(spec(figure), {}, width).option.grid.right;
+  assert.ok(right('1,284.53', 340) - right('9', 340) >= 35);
+  assert.equal(right('1,284.53', 900), right('9', 900)); // a standing bar writes it above itself
+});
+
 test('a bar chart written horizontally lists its first category on top', () => {
   const rows = [{k: 'a', v: 1}, {k: 'b', v: 2}];
   const p = plan(chart({dataset: {source: rows}, xAxis: {type: 'value'}, yAxis: {type: 'category'}, series: [{type: 'bar', encode: {x: 'v', y: 'k'}}]}), {}, 600);
@@ -621,4 +653,82 @@ test('a context series takes the muted ink, no colour of the palette and no mark
   assert.equal('context' in band, false);
   // three lines of its own are under the four from which lines get a dash and a marker each
   assert.equal(option.series[0].lineStyle.type, undefined);
+});
+
+const lined = (extra = {}) =>
+  chart(
+    {
+      title: {text: 'T'},
+      xAxis: {type: 'category', data: ['2025', '2026']},
+      yAxis: {type: 'value'},
+      series: [
+        {name: 'Ours', type: 'line', color: '@forecast', data: [1, 2], endLabel: {show: true, formatter: 'Ours 2'}},
+        {name: 'Price', type: 'line', itemStyle: {color: '@price'}, data: [3, 4], narrow: {data: [5, 6]}},
+      ],
+    },
+    extra,
+  );
+
+test('a mark’s name is its colour in the mode the chart is drawn in', () => {
+  const colours = (mode) => plan(lined()).option && Core.prepare(lined(), {}, 720, {themes: Core.themes(structure, palette[mode])}).option.series.map((s) => s.color ?? s.itemStyle.color);
+  assert.deepEqual(colours('light'), [palette.light.categorical[1], palette.light.categorical[4]]);
+  assert.deepEqual(colours('dark'), [palette.dark.categorical[1], palette.dark.categorical[4]]);
+});
+
+test('what an option holds for a narrow figure is taken there and nowhere else', () => {
+  assert.deepEqual(plan(lined(), {}, 800).option.series[1].data, [3, 4]);
+  const narrow = plan(lined(), {}, 360).option.series[1];
+  assert.deepEqual(narrow.data, [5, 6]);
+  assert.equal(narrow.narrow, undefined);
+});
+
+test('a line named at its end takes room at the right of a wide figure and the legend of a narrow one', () => {
+  const wide = plan(lined(), {}, 800).option;
+  assert.equal(wide.legend.show, false);
+  assert.ok(wide.grid.right > 40, String(wide.grid.right));
+  const narrow = plan(lined(), {}, 360).option;
+  assert.equal(narrow.series[0].endLabel.show, false);
+  assert.notEqual(narrow.legend.show, false);
+});
+
+test('a chart told what each point says says it, every word of it as text', () => {
+  const tips = [['2025', ['<b>Ours</b>', '1']], null];
+  const drawn = plan(lined({tips}));
+  assert.equal(drawn.option.tooltip.trigger, 'axis');
+  const said = drawn.option.tooltip.formatter([{dataIndex: 0}]);
+  assert.ok(said.startsWith('2025<br>') && said.includes('&lt;b&gt;Ours&lt;/b&gt;') && !said.includes('<b>Ours'), said);
+  assert.equal(drawn.option.tooltip.formatter([{dataIndex: 1}]), '');
+  assert.equal(Core.tipWords(tips[0]), '2025, <b>Ours</b> 1');
+  assert.deepEqual(drawn.tips, tips);
+});
+
+test('a chart told its precision says every value at it', () => {
+  const said = plan(lined({digits: 1})).option.tooltip.valueFormatter;
+  assert.equal(said(1234), '1,234.0');
+  assert.equal(said(null), '-');
+});
+
+test('bars that lie down on a narrow figure take their reference line and their items’ labels with them', () => {
+  const spec = chart(
+    {
+      xAxis: {type: 'category', data: ['a', 'b']},
+      yAxis: {type: 'value'},
+      series: [
+        {type: 'bar', label: {show: true, position: 'top'}, data: [{value: -1, label: {position: 'bottom'}}, 2], markLine: {data: [{yAxis: 1.5}]}},
+      ],
+    },
+    {orient: 'narrow'},
+  );
+  assert.equal(plan(spec, {}, 800).horizontal, false);
+  const lying = plan(spec, {}, 360);
+  assert.equal(lying.horizontal, true);
+  const [series] = lying.option.series;
+  assert.deepEqual(series.markLine.data, [{xAxis: 1.5}]);
+  assert.equal(series.label.position, 'right');
+  assert.equal(series.data[0].label.position, 'left');
+});
+
+test('categories an axis declares wrap as those of rows do', () => {
+  const spec = chart({xAxis: {type: 'category', data: ['A long name of a step', 'Another one']}, yAxis: {}, series: [{type: 'line', data: [1, 2]}]});
+  assert.equal(plan(spec, {}, 800).option.xAxis.axisLabel.overflow, 'break');
 });

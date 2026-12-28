@@ -155,6 +155,7 @@ it('confirms once with draft notice, deletes selected conversations including ac
   const c2 = makeSummary('c-2', 'Second chat', '2026-01-02T00:00:00Z');
   const c3 = makeSummary('c-3', 'Survivor chat', '2026-01-01T00:00:00Z');
   const deletedIds: string[] = [];
+  let batchRequestCount = 0;
   const toasts: ToastRequestDetail[] = [];
 
   window.fetch = async (input, init) => {
@@ -179,10 +180,11 @@ it('confirms once with draft notice, deletes selected conversations including ac
         next_cursor: null,
       });
     }
-    const deleteMatch = /^\/web\/api\/conversations\/([^/]+)$/.exec(url.pathname);
-    if (deleteMatch && init?.method === 'DELETE') {
-      deletedIds.push(deleteMatch[1]!);
-      return new Response(null, {status: 204});
+    if (url.pathname === '/web/api/conversations/batch-delete' && init?.method === 'POST') {
+      batchRequestCount += 1;
+      const body = JSON.parse(String(init.body)) as {conversation_ids: string[]};
+      deletedIds.push(...body.conversation_ids);
+      return Response.json({deleted_count: body.conversation_ids.length});
     }
     return quietSidebarFallback(url);
   };
@@ -227,6 +229,7 @@ it('confirms once with draft notice, deletes selected conversations including ac
   await waitFor(() => toasts.at(-1)?.message === 'Deleted 2 conversations.');
   await sidebar.updateComplete;
 
+  expect(batchRequestCount).to.equal(1);
   expect(deletedIds).to.deep.equal(['c-1', 'c-2']);
   expect(chat.cleared).to.equal(1);
   expect(sidebar.querySelector('.dl-bulk-bar') === null).to.equal(true);
@@ -258,10 +261,10 @@ it('selects all, deletes all selected conversations, and navigates to new chat w
         next_cursor: null,
       });
     }
-    const deleteMatch = /^\/web\/api\/conversations\/([^/]+)$/.exec(url.pathname);
-    if (deleteMatch && init?.method === 'DELETE') {
-      deletedIds.push(deleteMatch[1]!);
-      return new Response(null, {status: 204});
+    if (url.pathname === '/web/api/conversations/batch-delete' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as {conversation_ids: string[]};
+      deletedIds.push(...body.conversation_ids);
+      return Response.json({deleted_count: body.conversation_ids.length});
     }
     return quietSidebarFallback(url);
   };

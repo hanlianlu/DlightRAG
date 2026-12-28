@@ -154,7 +154,8 @@ _SPILLS = """
     if (inScroller(el)) continue;
     const box = el.getBoundingClientRect();
     if (box.width === 0 && box.height === 0) continue;
-    const parent = el.parentElement;
+    let parent = el.parentElement;
+    while (getComputedStyle(parent).display === 'contents') parent = parent.parentElement; // no box of its own to hold it
     const own = getComputedStyle(parent);
     const edge = el.matches('.tabs, .slicer-bar, .page-index')
       ? vw

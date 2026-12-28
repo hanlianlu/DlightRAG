@@ -35,6 +35,7 @@ from dlightrag.engine.agent.run.children.runner import (
     bound_child_runner,
     durable_child_usage,
 )
+from dlightrag.engine.agent.run.contract import TOOL_USAGE
 from dlightrag.engine.agent.run.effects import (
     FetchedResourceBuffer,
     RunRuntimeEffects,
@@ -831,6 +832,17 @@ class AgentRunDriver:
         await session.emit_token(final)
         await session.flush_tokens()
 
+    def _settled_usage(self) -> dict[str, int]:
+        """What the Run's own Operations billed, with what its tools billed on calls of their own."""
+        usages = [item["usage"] for item in self._operations]
+        if self._prepared is not None:
+            usages.append(self._prepared.trace.get(TOOL_USAGE, {}))
+        total: dict[str, int] = {}
+        for usage in usages:
+            for key, value in usage.items():
+                total[key] = total.get(key, 0) + int(value)
+        return total
+
     async def partial_usage(self) -> dict[str, dict[str, int]] | None:
         """Cumulative token usage accrued so far, including any in-flight Operation and Children.
 
@@ -839,10 +851,7 @@ class AgentRunDriver:
         """
         context = self._context
         session = context.session
-        root_usage: dict[str, int] = {}
-        for item in self._operations:
-            for key, value in item["usage"].items():
-                root_usage[key] = root_usage.get(key, 0) + int(value)
+        root_usage = self._settled_usage()
         if self._active_usage_floor is not None:
             snapshot = await context.repository.load(context.session_id)
             in_flight = (
@@ -877,10 +886,7 @@ class AgentRunDriver:
         context = self._context
         session = context.session
         trace = dict(self._require_prepared().trace)
-        root_usage: dict[str, int] = {}
-        for item in self._operations:
-            for key, value in item["usage"].items():
-                root_usage[key] = root_usage.get(key, 0) + int(value)
+        root_usage = self._settled_usage()
         child_usage = await durable_child_usage(
             context.store.list_child_sessions,
             owner_id=session.owner_id,

@@ -11,9 +11,9 @@ const {asList, isObject} = Theme;
 
 // A figure's profile follows the width of its own container, never the viewport.
 const PROFILES = [
-  {name: 'narrow', below: 420, axis: 11, legend: 11, tooltip: 12, line: 2, symbol: 5, barMax: 24, gutter: 8},
-  {name: 'medium', below: 720, axis: 12, legend: 12, tooltip: 12, line: 2.5, symbol: 6, barMax: 32, gutter: 12},
-  {name: 'wide', below: Infinity, axis: 12, legend: 12, tooltip: 12, line: 2.5, symbol: 6, barMax: 36, gutter: 16},
+  {name: 'narrow', below: 420, axis: 11, legend: 11, legendGap: 10, tooltip: 12, line: 2, symbol: 5, barMax: 24, gutter: 8},
+  {name: 'medium', below: 720, axis: 12, legend: 12, legendGap: 14, tooltip: 12, line: 2.5, symbol: 6, barMax: 32, gutter: 12},
+  {name: 'wide', below: Infinity, axis: 12, legend: 12, legendGap: 14, tooltip: 12, line: 2.5, symbol: 6, barMax: 36, gutter: 16},
 ];
 
 // Series that read rows from a dataset, and series drawn on a cartesian grid.
@@ -41,6 +41,17 @@ function textWidth(text, size) {
   for (const ch of String(text)) width += isCjk(ch) ? size : /[ ,.:;'|!i`l]/.test(ch) ? size * 0.32 : size * 0.58;
   return width;
 }
+
+/** The width a label has under a figure of `count` places, and whether it fits there on two lines. */
+const labelBand = (count, width, profile) => Math.max(24, ((width - 2 * profile.gutter - 48) / Math.max(count, 1)) * 0.84);
+const onTwoLines = (text, band, profile) => textWidth(text, profile.axis) <= band * 2;
+/** Whether a label wraps into its two lines with no word cut: Chinese breaks between characters, others at their spaces.
+ * A word has a tenth to spare, as its width is an estimate and one just too wide is cut. */
+const wrapsWhole = (text, band, profile) =>
+  onTwoLines(text, band, profile) &&
+  String(text).split(/\s+/).every((word) => [...word].some(isCjk) || textWidth(word, profile.axis) * 1.1 <= band);
+/** Whether a label is a year with a mark about it (`2026`, `2026E`, `FY2026`): a reader counts on past one left out. */
+const isYear = (text) => /^\D{0,2}\d{4}\D{0,2}$/.test(String(text));
 
 function parseAspect(aspect) {
   const [w, h] = String(aspect ?? '16:9').split(':').map(Number);
@@ -392,12 +403,15 @@ const hasData = (series) =>
     return Array.isArray(value) ? value.some((v) => v !== null && v !== undefined) : value !== null && value !== undefined;
   });
 
+/** A legend's own margin, in pixels; its entries stand `legendGap` apart, side by side and one row from the next. */
+const LEGEND_PADDING = 5;
+
 /** How many rows a legend of `names` wraps onto in `width` pixels. */
-function legendRows(names, width, size) {
+function legendRows(names, width, {legend: size, legendGap}) {
   let rows = 1;
   let x = 0;
   for (const name of names) {
-    const item = 12 + 6 + textWidth(name, size) + 14;
+    const item = 12 + 6 + textWidth(name, size) + legendGap;
     if (x > 0 && x + item > width) {
       rows += 1;
       x = 0;
@@ -422,12 +436,33 @@ function flipHorizontal(option) {
   option.xAxis = {...y[0], type: 'value'};
   option.yAxis = {...x[0], type: 'category', inverse: true};
   const edge = {top: 'right', insideTop: 'insideRight', bottom: 'left', insideBottom: 'insideLeft'};
+  const turned = (entry) => (entry?.label?.position in edge ? {...entry, label: {...entry.label, position: edge[entry.label.position]}} : entry);
   option.series = series.map((s) => {
-    const flipped = {...s, itemStyle: {borderRadius: [0, 4, 4, 0], ...s.itemStyle}};
-    if (s.label?.position in edge) flipped.label = {...s.label, position: edge[s.label.position]};
+    const flipped = {...turned(s), itemStyle: {borderRadius: [0, 4, 4, 0], ...s.itemStyle}};
+    if (Array.isArray(s.data)) flipped.data = s.data.map(turned);
+    // A reference line across the value axis goes on standing across it.
+    if (Array.isArray(s.markLine?.data)) {
+      flipped.markLine = {...s.markLine, data: s.markLine.data.map((d) => (isObject(d) && 'yAxis' in d ? (({yAxis, ...rest}) => ({...rest, xAxis: yAxis}))(d) : d))};
+    }
     return flipped;
   });
   return true;
+}
+
+/** The size a bar's figure is written in where its option names none. */
+const BAR_LABEL = 12;
+
+/** The room the longest figure written past the end of a lying bar takes. */
+function pastTheBars(option, size) {
+  const written = asList(option.series).flatMap((s) =>
+    asList(s.data).map((d) => ({...s.label, ...(isObject(d) ? d.label : null)}))
+  );
+  return Math.max(
+    0,
+    ...written
+      .filter((label) => label.show && label.position === 'right' && typeof label.formatter === 'string')
+      .map((label) => textWidth(label.formatter, size) + 5)
+  );
 }
 
 function describe(option) {
@@ -512,6 +547,17 @@ function layout(option, ctx) {
   const narrow = profile.name === 'narrow';
   const horizontal = ctx.horizontal;
 
+  // A line named at its end is named there on a figure with room, and by the legend on a narrow one.
+  const ended = info.series.filter((s) => s.endLabel?.show);
+  let endRoom = 0;
+  if (ended.length && !narrow) {
+    endRoom = Math.max(...ended.map((s) => textWidth(s.endLabel.formatter ?? s.name, profile.axis))) + 8;
+    option.legend = false;
+  } else if (ended.length) {
+    option.series = option.series.map((s) => (s.endLabel ? {...s, endLabel: {show: false}} : s));
+  }
+  if (horizontal) endRoom = pastTheBars(option, BAR_LABEL);
+
   // Legend: top left on a wide figure, along the bottom of a narrow one; it wraps, and scrolls past a few rows.
   const names = seriesNames(info.series, option.legend);
   let legend = option.legend === false ? {show: false} : isObject(option.legend) ? {...option.legend} : null;
@@ -520,10 +566,10 @@ function layout(option, ctx) {
   let legendBottom = false;
   if (legend && legend.show !== false) {
     for (const key of LEGEND_KEYS) delete legend[key];
-    const wanted = legendRows(names, width - 2 * gutter, profile.legend);
+    const wanted = legendRows(names, width - 2 * gutter, profile);
     const cap = narrow ? 6 : 3;
     const rows = Math.min(wanted, cap);
-    legendHeight = rows * 20 + 4;
+    legendHeight = rows * (profile.legend + 2) + (rows - 1) * profile.legendGap + 2 * LEGEND_PADDING;
     legendBottom = narrow;
     const {data: alignedData, defaultIcon} = alignLegend(info.series, legend);
     const nextLegend = {
@@ -534,7 +580,8 @@ function layout(option, ctx) {
       right: gutter,
       itemWidth: 12,
       itemHeight: 10,
-      itemGap: 14,
+      itemGap: profile.legendGap,
+      padding: LEGEND_PADDING,
       textStyle: {fontSize: profile.legend},
       pageIconSize: 10,
       pageTextStyle: {fontSize: profile.legend},
@@ -590,7 +637,7 @@ function layout(option, ctx) {
   option.grid = {
     ...grid,
     left: gutter,
-    right: gutter + 4,
+    right: gutter + 4 + Math.round(endRoom),
     top: gutter + topReserve + (namesOnAxes ? 6 : 0),
     bottom: gutter + bottomReserve,
     outerBoundsMode: 'same',
@@ -601,7 +648,9 @@ function layout(option, ctx) {
   // Axes: label size, a width that wrapping can honour, and no overlap ever.
   const labelBudget = Math.max(64, Math.round(width * (horizontal ? (narrow ? 0.3 : 0.28) : 1)));
   const style = {fontSize: profile.axis};
-  const bandWidth = categories?.x?.length ? Math.max(24, ((width - 2 * gutter - 48) / categories.x.length) * 0.84) : null;
+  const declared = asList(option.xAxis)[0]?.data;
+  const across = categories?.x ?? (Array.isArray(declared) && declared.every((c) => typeof c === 'string') ? declared : null);
+  const bandWidth = across?.length ? labelBand(across.length, width - endRoom, profile) : null;
   const fixAxis = (axis, dim) => {
     if (!isObject(axis)) return axis;
     const type = axisType(axis, dim === 'x' ? 'category' : 'value');
@@ -610,7 +659,7 @@ function layout(option, ctx) {
     if (type === 'category') {
       if (dim === 'y') {
         Object.assign(label, {width: labelBudget, overflow: 'break', lineHeight: profile.axis + 3, interval: 0});
-      } else if (bandWidth !== null && bandWidth >= profile.axis * 3 && categories.x.every((c) => textWidth(c, profile.axis) <= bandWidth * 2)) {
+      } else if (bandWidth !== null && bandWidth >= profile.axis * 3 && across.every((c) => wrapsWhole(c, bandWidth, profile))) {
         Object.assign(label, {width: bandWidth, overflow: 'break', lineHeight: profile.axis + 3, interval: 0});
       } else {
         label.interval ??= 'auto';
@@ -673,8 +722,8 @@ function chartHeight(spec, option, ctx) {
   if (horizontal) {
     const count = categories?.y?.length ?? 0;
     const series = info.series.filter((s) => s.type === 'bar').length;
-    const stacked = info.series.some((s) => s.stack);
-    const band = (stacked ? 1 : Math.max(series, 1)) * 14 + 22;
+    const onePlace = info.series.some((s) => s.stack || s.barGap === '-100%');
+    const band = (onePlace ? 1 : Math.max(series, 1)) * 14 + 22;
     height = Math.max(height, count * band + 2 * profile.gutter + reserve + 36);
   }
   return Math.round(Math.max(height, minHeight));
@@ -705,6 +754,44 @@ function inkContext(series, ink) {
 }
 
 /**
+ * What an option holds for a narrow figure alone, `narrow` over the option and over each series: merged as a theme is (an
+ * object key by key, a list as a whole). A wide figure takes none of it.
+ */
+function fitNarrow(option, narrow) {
+  const fitted = ({narrow: own, ...rest}) => (narrow && own ? Theme.merge(rest, own) : rest);
+  const {narrow: own, ...rest} = option;
+  const out = narrow && own ? Theme.merge(rest, own) : rest;
+  if (out.series !== undefined) out.series = asList(out.series).map((s) => (isObject(s) ? fitted(s) : s));
+  return out;
+}
+
+/** A colour written `@record` (or `@forecast`, `@price`, ...) is that mark's colour in the mode the chart is drawn in. */
+function inkMarks(node, marks) {
+  if (typeof node === 'string') return node.startsWith('@') && Object.hasOwn(marks, node.slice(1)) ? marks[node.slice(1)] : node;
+  if (Array.isArray(node)) return node.map((item) => inkMarks(item, marks));
+  if (isObject(node)) return Object.fromEntries(Object.entries(node).map(([key, value]) => [key, inkMarks(value, marks)]));
+  return node;
+}
+
+const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
+
+/**
+ * A tooltip the chart was given point by point (`tips`: at each category a head and then a name and a figure a line),
+ * every word of it written as text. A point with none says nothing.
+ */
+function tipText(tips, params) {
+  const at = asList(params)[0]?.dataIndex;
+  const tip = tips[at];
+  if (!tip) return '';
+  const [head, ...rows] = tip;
+  const lines = rows.map(([name, value]) => `<span>${escapeHtml(name)}</span><b style="float:right;margin-left:18px">${escapeHtml(value)}</b>`);
+  return [escapeHtml(head), ...lines].join('<br>');
+}
+
+/** The words of one tip in one line, as a screen reader is told them. */
+const tipWords = (tip) => (tip ? [tip[0], ...tip.slice(1).map(([name, value]) => `${name} ${value}`)].join(', ') : '');
+
+/**
  * Build everything the runtime needs to draw one chart at one width:
  * `{option, height, theme, caption, empty, profile, horizontal}`.
  *
@@ -715,7 +802,8 @@ function inkContext(series, ink) {
  */
 function prepare(spec, state = {}, width = 720, env = {}) {
   const profile = profileFor(width);
-  const {name: paletteName, option} = Theme.pick(clone(spec.option ?? {}));
+  const {name: paletteName, option: written} = Theme.pick(clone(spec.option ?? {}));
+  const option = fitNarrow(written, profile.name === 'narrow');
   const defs = {...env.slicers, ...spec.slicers};
 
   applyTokens(option, {
@@ -756,15 +844,17 @@ function prepare(spec, state = {}, width = 720, env = {}) {
   if (!horizontal && info.onlyBars && spec.orient !== 'keep') {
     const labels = categories.x ?? asList(asList(option.xAxis)[0]?.data);
     const longest = Math.max(0, ...labels.map((c) => [...String(c)].length));
-    const band = Math.max(1, (width - 2 * profile.gutter - 48) / Math.max(labels.length, 1) - 6);
-    const lines = Math.max(0, ...labels.map((c) => Math.ceil(textWidth(c, profile.axis) / band)));
-    if ((profile.name === 'narrow' && (labels.length > MANY_CATEGORIES || longest > LONG_LABEL)) || lines > 2) {
+    const band = labelBand(labels.length, width, profile);
+    // `narrow` lies the bars of any narrow figure down, however short their labels.
+    const many = spec.orient === 'narrow' || labels.length > MANY_CATEGORIES || longest > LONG_LABEL;
+    if ((profile.name === 'narrow' && many) || labels.some((c) => !(isYear(c) ? onTwoLines : wrapsWhole)(c, band, profile))) {
       horizontal = flipHorizontal(option);
       finalCategories = {x: null, y: labels};
     }
   }
   const reserve = layout(option, {profile, width, categories: finalCategories, horizontal});
   if (option.tooltip === undefined) option.tooltip = defaultTooltip(describe(option));
+  if (spec.tips) option.tooltip = {trigger: 'axis', axisPointer: {type: info.onlyBars ? 'shadow' : 'line'}, ...option.tooltip};
   option.tooltip = {...option.tooltip, confine: true, textStyle: {fontSize: profile.tooltip, ...option.tooltip.textStyle}};
 
   const height = chartHeight(spec, option, {
@@ -777,14 +867,22 @@ function prepare(spec, state = {}, width = 720, env = {}) {
   if (describe(option).circular) {
     placePies(option, {width, height, top: reserve.topReserve, bottom: reserve.bottomReserve, labels: reserve.pieLabels});
   }
+  const drawn = clone(inkMarks(option, env.themes?.[paletteName]?.marks ?? {}));
+  // A function does not survive a copy of the option, so what says the values is set on the copy.
+  if (spec.tips) drawn.tooltip.formatter = (params) => tipText(spec.tips, params);
+  else if (Number.isInteger(spec.digits)) {
+    const places = {minimumFractionDigits: spec.digits, maximumFractionDigits: spec.digits};
+    drawn.tooltip.valueFormatter = (value) => (typeof value === 'number' ? value.toLocaleString('en-US', places) : '-');
+  }
   return {
-    option: clone(option),
+    option: drawn,
     height,
     theme: paletteName,
     caption,
     empty,
     profile: profile.name,
     horizontal,
+    tips: spec.tips,
   };
 }
 
@@ -808,9 +906,23 @@ function filterValues(def, charts) {
 function themes(structure, colors, font = structure.textStyle.fontFamily) {
   const roles = {...colors.roles, background: colors.roles.surface, gap: colors.roles.surface};
   const built = Theme.build(Theme.merge(structure, {textStyle: {fontFamily: font}}), {...colors, roles});
+  // The colour of each mark a chart's option names, in this mode.
+  const [record, forecast, third, fourth, price] = colors.categorical;
+  const marks = {
+    record,
+    forecast,
+    third,
+    fourth,
+    price,
+    muted: roles.textMuted,
+    faint: roles.inactive,
+    ink: roles.text,
+    ground: roles.surface,
+  };
   const out = {};
   for (const [name, theme] of Object.entries(built)) {
     const {title, grid, ...rest} = theme;
+    rest.marks = marks;
     const {top, left, ...legend} = rest.legend;
     out[name] = Theme.merge({...rest, legend}, {
       backgroundColor: 'transparent',
@@ -832,4 +944,4 @@ function themes(structure, colors, font = structure.textStyle.fontFamily) {
   return out;
 }
 
-module.exports = {filterValues, formatSlider, prepare, slicerDefault, snapSlider, sourceRows, themes, tokenIds};
+module.exports = {filterValues, formatSlider, prepare, slicerDefault, snapSlider, sourceRows, themes, tipWords, tokenIds};

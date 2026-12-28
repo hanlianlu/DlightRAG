@@ -1083,6 +1083,19 @@ export async function renameConversation(
   return parseWire(response, conversationSummary);
 }
 
+export const BATCH_DELETE_CONVERSATIONS_MAX = 200;
+
+const batchDeleteConversationsResponse = v.pipe(
+  v.object({
+    deleted_count: v.number(),
+  }),
+  v.transform((w) => ({
+    deletedCount: w.deleted_count,
+  })),
+);
+
+export type BatchDeleteConversationsResult = v.InferOutput<typeof batchDeleteConversationsResponse>;
+
 export async function deleteConversation(
   conversationId: string,
   signal?: AbortSignal,
@@ -1094,6 +1107,19 @@ export async function deleteConversation(
     signal,
   });
   if (!response.ok) throw await apiError(response);
+}
+
+export async function deleteConversations(
+  conversationIds: readonly string[],
+  signal?: AbortSignal,
+): Promise<BatchDeleteConversationsResult> {
+  const response = await fetch('/web/api/conversations/batch-delete', {
+    method: 'POST',
+    headers: csrfHeaders('application/json'),
+    body: JSON.stringify({conversation_ids: conversationIds}),
+    signal,
+  });
+  return parseWire(response, batchDeleteConversationsResponse);
 }
 
 export async function deleteAllConversations(signal?: AbortSignal): Promise<void> {

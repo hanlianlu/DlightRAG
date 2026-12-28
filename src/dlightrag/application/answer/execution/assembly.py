@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
 
+from dlightrag.agent_modules.artifacts.reading import SecondReader
 from dlightrag.agent_modules.corpus.module import CorpusHost
 from dlightrag.agent_modules.resources.tools import (
     make_admitted_bytes_reader,
@@ -253,9 +254,14 @@ async def prepare_orchestrated_run(
             admitted_bytes_reader = make_admitted_bytes_reader(
                 resolved.registry, lineage=lineage_loader
             )
+        # The second reader of a sealed page takes the default role as a Child of the Run would.
+        reader_model, _, reader_profile = resolve_child_model("default")
         orchestrator = RunOrchestrator(
             context_factory=partial(ContextAssembler, began=began, timezone=timezone),
-            hosts=Hosts.of(CorpusHost(retrieve_knowledge_base, read_passage=corpus_passage_reader)),
+            hosts=Hosts.of(
+                CorpusHost(retrieve_knowledge_base, read_passage=corpus_passage_reader),
+                SecondReader(reader_model, reader_profile),
+            ),
             web=resolved.web_sources,
             registry=resolved.registry,
             browsing=browsing,

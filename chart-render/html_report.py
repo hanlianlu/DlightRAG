@@ -631,12 +631,13 @@ def _check_chart(report: _Report, chart: _Chart) -> None:
     name = f'chart "{chart.id}"'
     spec = chart.spec
     unknown = sorted(
-        set(spec) - {"option", "filters", "unfiltered", "aspect", "minHeight", "orient"}
+        set(spec)
+        - {"option", "filters", "unfiltered", "aspect", "minHeight", "orient", "tips", "digits"}
     )
     if unknown:
         report.warn(
             f"{name}: unknown key {', '.join(map(repr, unknown))}; the block takes option, "
-            "filters, unfiltered, aspect, minHeight and orient"
+            "filters, unfiltered, aspect, minHeight, orient, tips and digits"
         )
     filters = spec.get("filters", [])
     if not isinstance(filters, list) or not all(isinstance(f, str) for f in filters):
@@ -660,8 +661,8 @@ def _check_chart(report: _Report, chart: _Chart) -> None:
                 f'{name} lists slicer "{slicer_id}", which has no data-field to filter its rows by'
             )
     _check_unfiltered(report, chart, name)
-    if spec.get("orient", "auto") not in ("auto", "keep"):
-        report.error(f'{name}: "orient" must be auto or keep')
+    if spec.get("orient", "auto") not in ("auto", "keep", "narrow"):
+        report.error(f'{name}: "orient" must be auto, keep or narrow')
     aspect = spec.get("aspect", "16:9")
     if not re.fullmatch(r"\d+(\.\d+)?:\d+(\.\d+)?", str(aspect)):
         report.error(f'{name}: "aspect" must look like "16:9", not {json.dumps(aspect)}')
@@ -1174,13 +1175,14 @@ def _escape_script(text: str) -> str:
 
 
 def _runtime() -> str:
-    """The runtime script: theme.js, core.js and runtime.js in one function, plus the theme data."""
+    """The runtime script: theme.js, core.js, explore.js and runtime.js in one function, plus the theme data."""
     data = {
         "structure": json.loads((_HERE / "theme.json").read_text(encoding="utf-8")),
         "palette": json.loads((_HERE / "palette.json").read_text(encoding="utf-8")),
     }
     theme = (_HERE / "theme.js").read_text(encoding="utf-8")
     core = (_REPORT / "core.js").read_text(encoding="utf-8")
+    explore = (_REPORT / "explore.js").read_text(encoding="utf-8")
     runtime = (_REPORT / "runtime.js").read_text(encoding="utf-8")
     return _escape_script(
         "(function(){'use strict';\n"
@@ -1190,6 +1192,7 @@ def _runtime() -> str:
         "__mods[name]=module.exports;};\n"
         f"__def('theme.js',(module,exports)=>{{{theme}\n}});\n"
         f"__def('core.js',(module,exports)=>{{{core}\n}});\n"
+        f"__def('explore.js',(module,exports)=>{{{explore}\n}});\n"
         f"const DATA={echarts_render.embed_json(data)};\n"
         f"{runtime}\n"
         "})();"

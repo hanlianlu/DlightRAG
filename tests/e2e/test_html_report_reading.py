@@ -1,7 +1,8 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Chromium coverage for how a long report reads and what its figures open: the section index of a page, the measure of
-its prose, the wide tables that become cards on a phone, a figure that opens the source it rests on, and a slider over values
-someone worked out beforehand. Each is a primitive of the report design system (``chart-render/report``), found in the built
+its prose, the wide tables that become cards on a phone, a figure that opens the source it rests on, a slider over values
+someone worked out beforehand, the reader's own numbers over a grid of them (`[data-explore]`) and the bar charts written as
+tables (`table.bars`). Each is a primitive of the report design system (``chart-render/report``), found in the built
 document in the product's artifact sandbox, as a long report of many sections, tables and figures uses them.
 """
 
@@ -14,7 +15,7 @@ from typing import Any
 import html_report
 import pytest
 from PIL import Image
-from playwright.sync_api import Browser
+from playwright.sync_api import Browser, FloatRect
 
 from tests.e2e import report_probe as probe
 from tests.e2e.report_frame import ReportPage
@@ -103,7 +104,7 @@ def current(page: ReportPage) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("width", "form"), [(1440, "rail"), (1280, "strip"), (768, "strip"), (390, "strip")]
+    ("width", "form"), [(1440, "rail"), (1100, "rail"), (1024, "strip"), (390, "strip")]
 )
 def test_a_page_with_sections_has_an_index_as_a_rail_on_a_wide_screen_and_a_strip_under_the_tabs_on_a_narrow_one(
     report: Path, open_report, width: int, form: str
@@ -183,6 +184,151 @@ def test_the_strip_is_pinned_under_the_tabs_and_leaves_the_headings_it_jumps_to_
     assert boxes["stripTop"] == pytest.approx(boxes["tabsBottom"], abs=1.5)
     assert boxes["heading"] >= boxes["stripBottom"]
     assert boxes["heading"] <= boxes["stripBottom"] + 40
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_a_page_left_halfway_opens_where_it_was_left_and_an_unread_one_at_its_first_line(
+    report: Path, open_report, width: int
+) -> None:
+    page = open_report(report, width)
+
+    def choose(tab: str) -> dict[str, float]:
+        page.frame.click(f'button[role="tab"][data-tab="{tab}"]')
+        settle(page, 300)
+        return page.eval(
+            """() => {
+              const shown = document.querySelector('[data-page]:not([hidden])');
+              const bars = [...document.querySelectorAll('.tabs, .page-index[data-form=strip]')].filter((e) => e.offsetParent);
+              return {
+                y: window.scrollY,
+                heading: shown.querySelector('h2').getBoundingClientRect().top,
+                under: Math.max(...bars.map((e) => e.getBoundingClientRect().bottom)),
+              };
+            }"""
+        )
+
+    page.eval("() => window.scrollTo(0, 1500)")
+    settle(page, 200)
+
+    unread = choose("model")
+    assert unread["under"] <= unread["heading"] <= unread["under"] + 40
+    page.eval("() => window.scrollTo(0, 900)")
+    settle(page, 200)
+    assert choose("memo")["y"] == pytest.approx(1500, abs=1)
+    assert choose("model")["y"] == pytest.approx(900, abs=1)
+    # the tab of the page in view takes the reader back to its start
+    assert choose("model")["y"] == pytest.approx(unread["y"], abs=1)
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_a_reader_past_the_head_is_not_thrown_back_above_the_tabs(
+    report: Path, open_report, width: int
+) -> None:
+    page = open_report(report, width)
+
+    def choose(tab: str) -> None:
+        page.frame.click(f'button[role="tab"][data-tab="{tab}"]')
+        settle(page, 300)
+
+    # the first page is left at the head of the document, then the reader goes deep into another
+    choose("model")
+    page.eval("() => window.scrollTo(0, 1500)")
+    settle(page, 200)
+    choose("memo")
+
+    tabs = page.eval("() => document.querySelector('.tabs').getBoundingClientRect().top")
+    heading = page.eval(
+        "() => document.querySelector('[data-page=memo] h2').getBoundingClientRect().top"
+    )
+    assert tabs == pytest.approx(0, abs=1)
+    assert 0 < heading < 200
+
+
+# ---- links within the report ------------------------------------------------------------------------------------
+
+
+_LINKED = (
+    '<header class="report-head"><h1>链接</h1></header>\n<main data-index>\n'
+    '<section data-page="first" data-title="判断">'
+    + f"<p>{_LINE}</p>" * 8
+    + '<p><a class="jump" href="#there">看依据</a></p>'
+    + '<p><a href="#there">另一个链接</a></p>'
+    + f"<p>{_LINE}</p>" * 20
+    + "</section>\n"
+    '<section data-page="second" data-title="依据">'
+    + "".join(f"<h2>第{at}节</h2>" + f"<p>{_LINE}</p>" * 6 for at in (1, 2, 3))
+    + '<details><summary>明细</summary><p id="there">依据在这里</p></details>'
+    + f"<p>{_LINE}</p>" * 20
+    + "</section>\n</main>\n"
+)
+
+
+@pytest.fixture(scope="module")
+def linked(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    folder = tmp_path_factory.mktemp("linked")
+    source, out = folder / "linked.src.html", folder / "linked.html"
+    source.write_text(_LINKED, encoding="utf-8")
+    assert html_report.main(["build", str(source), str(out)]) == 0
+    return out
+
+
+def _standing(page: ReportPage) -> dict[str, Any]:
+    return page.eval(
+        """() => ({
+          page: document.querySelector('[data-page]:not([hidden])').dataset.page,
+          y: Math.round(scrollY),
+          entries: history.length,
+        })"""
+    )
+
+
+@pytest.mark.parametrize("link", ["看依据", "另一个链接"])
+def test_back_after_a_link_returns_to_where_it_stood_and_forward_goes_there_again(
+    linked: Path, open_report, link: str
+) -> None:
+    # the product's sandbox, which refuses a URL through its history
+    page = open_report(linked, 1440)
+    page.frame.locator(f'a:has-text("{link}")').scroll_into_view_if_needed()
+    settle(page, 200)
+    before = _standing(page)
+
+    page.frame.click(f'a:has-text("{link}")')
+    settle(page)
+    there = _standing(page)
+    assert there["page"] == "second"
+    assert page.eval("() => document.querySelector('details').open")
+    assert page.eval(
+        "() => document.getElementById('there').getBoundingClientRect().top"
+    ) < page.eval("() => innerHeight")
+
+    # the browser's own button, pressed on the page that frames the report
+    page.page.evaluate("() => history.back()")
+    settle(page)
+    back = _standing(page)
+    assert (back["page"], back["y"]) == ("first", pytest.approx(before["y"], abs=1))
+
+    page.page.evaluate("() => history.forward()")
+    settle(page)
+    again = _standing(page)
+    assert (again["page"], again["y"]) == ("second", pytest.approx(there["y"], abs=1))
+    assert page.observed.clean(), page.observed
+
+
+def test_neither_a_tab_nor_an_index_link_writes_an_entry_of_the_history(
+    linked: Path, open_report
+) -> None:
+    page = open_report(linked, 1440)
+    entries = _standing(page)["entries"]
+
+    page.frame.click('button[role="tab"][data-tab="second"]')
+    settle(page, 300)
+    page.frame.click('[data-page=second] .page-index a:has-text("第3节")')
+    settle(page)
+    page.frame.click('button[role="tab"][data-tab="first"]')
+    settle(page, 300)
+
+    assert _standing(page)["entries"] == entries
+    assert page.eval("() => location.hash") == "#first"
 
 
 def test_a_link_jumps_to_its_section_moves_focus_there_and_marks_it_current(
@@ -291,6 +437,132 @@ def test_the_index_is_not_printed_and_the_page_prints_whole(report: Path, open_r
     )
 
 
+# ---- a table of years, and print ---------------------------------------------------------------------------------
+
+
+def _exhibit(heads: list[str]) -> str:
+    cells = "".join(f"<th>{head}</th>" for head in heads)
+    row = "".join('<td class="num">1,234,567.0</td>' for _ in heads[1:])
+    return (
+        '<figure class="exhibit"><table><thead><tr>'
+        f"{cells}</tr></thead><tbody><tr><td>营业收入</td>{row}</tr></tbody></table></figure>"
+    )
+
+
+@pytest.mark.parametrize(("width", "columns"), [(390, 6), (1000, 14)])
+def test_a_wide_record_opens_at_its_latest_a_forecast_at_its_last_reported_year_and_others_at_the_start(
+    tmp_path: Path, open_report, width: int, columns: int
+) -> None:
+    """Wherever it opens, the names of its rows are in view: scrolled to the last years a statement without them is a
+    block of figures."""
+    years = ["项目", *[str(2010 + at) for at in range(columns)]]
+    ahead = ["项目", "2024", "2025", "2026 年四季度", *[f"{2027 + at}E" for at in range(columns)]]
+    other = ["项目", *[f"指标{at}" for at in range(columns)]]
+    source, out = tmp_path / "years.src.html", tmp_path / "years.html"
+    tables = "".join(_exhibit(heads) for heads in (years, other, ahead))
+    source.write_text(f"<main>{tables}</main>", encoding="utf-8")
+    assert html_report.main(["build", str(source), str(out)]) == 0
+
+    page = open_report(out, width)
+    settle(page, 300)
+    stands = page.eval(
+        """() => [...document.querySelectorAll('.table-wrap')].map((wrap) => ({
+          room: wrap.scrollWidth - wrap.clientWidth, left: wrap.scrollLeft, fade: wrap.dataset.overflow,
+          names: wrap.querySelector('tbody td').getBoundingClientRect().left - wrap.getBoundingClientRect().left,
+          first: [...wrap.querySelectorAll('thead th')].slice(1).find((head) => head.getBoundingClientRect().left
+            >= wrap.querySelector('tbody td').getBoundingClientRect().right - 1).textContent,
+        }))"""
+    )
+
+    assert [table["room"] > 1 for table in stands] == [True] * 3
+    assert stands[0]["left"] == pytest.approx(stands[0]["room"], abs=1)
+    assert stands[0]["fade"] == "start"
+    assert (stands[1]["left"], stands[1]["fade"]) == (0, "end")
+    assert (stands[2]["first"], stands[2]["fade"]) == ("2025", "start end")
+    assert [table["names"] for table in stands] == [pytest.approx(0, abs=1)] * 3
+
+
+def test_a_table_shown_whole_opens_at_its_left_end_with_the_names_of_its_rows(
+    tmp_path: Path, open_report
+) -> None:
+    "A statement of a report read top to bottom is read from its first year on."
+    heads = ["项目", *[str(2010 + at) for at in range(8)], *[f"{2018 + at}E" for at in range(8)]]
+    source, out = tmp_path / "whole.src.html", tmp_path / "whole.html"
+    whole = _exhibit(heads).replace("<table>", "<table data-whole>")
+    source.write_text(f"<main>{whole}</main>", encoding="utf-8")
+    assert html_report.main(["build", str(source), str(out)]) == 0
+
+    for width in (1280, 390):
+        page = open_report(out, width)
+        settle(page, 300)
+        room, left, names = page.eval(
+            """() => {
+              const wrap = document.querySelector('.table-wrap');
+              const cell = wrap.querySelector('tbody td').getBoundingClientRect();
+              return [wrap.scrollWidth - wrap.clientWidth, wrap.scrollLeft,
+                      cell.left - wrap.getBoundingClientRect().left];
+            }"""
+        )
+        assert room > 1 and left == 0, (width, room, left)
+        assert names == pytest.approx(0, abs=1)
+
+
+_DRAWN = """() => {
+  const boxes = [...document.querySelectorAll('.chart-body svg')].map((svg) => {
+    const drawing = svg.getBoundingClientRect();
+    const card = svg.closest('figure').getBoundingClientRect();
+    return {left: drawing.left, right: drawing.right, top: drawing.top, bottom: drawing.bottom,
+            room: card.width, inside: drawing.left >= card.left - 1 && drawing.right <= card.right + 1};
+  });
+  return {
+    charts: boxes.length,
+    outside: boxes.filter((box) => !box.inside).length,
+    short: boxes.filter((box) => box.right - box.left < box.room * 0.8).length,
+    over: boxes.filter((a, at) => boxes.slice(at + 1).some((b) =>
+      a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1)).length,
+  };
+}"""
+
+
+@pytest.mark.parametrize("width", [700, 390])
+def test_printed_from_a_narrow_window_every_chart_is_drawn_at_the_width_of_its_card(
+    tmp_path: Path, browser: Browser, width: int
+) -> None:
+    years = {
+        "xAxis": {"type": "category", "data": ["2024", "2025", "2026E"]},
+        "yAxis": {"type": "value"},
+        "series": [_line("收入", [3, 5, 8])],
+    }
+    source, out = tmp_path / "printed.src.html", tmp_path / "printed.html"
+    source.write_text(
+        '<main><section data-page="a" data-title="甲"><div class="columns" data-columns="2">'
+        + _figure("left", years)
+        + _figure("right", years)
+        + '</div></section><section data-page="b" data-title="乙">'
+        + _figure("unread", years)
+        + "</section></main>",
+        encoding="utf-8",
+    )
+    assert html_report.main(["build", str(source), str(out)]) == 0
+
+    # A real print, on its own: the media is emulated by no test double, and no frame runs before the page is taken.
+    context = browser.new_context(viewport={"width": width, "height": 900})
+    try:
+        page = context.new_page()
+        page.goto(out.as_uri())
+        page.wait_for_function("() => document.documentElement.dataset.reportReady === 'true'")
+        page.evaluate(
+            f"() => matchMedia('print').addEventListener('change', (e) => {{ if (e.matches) window.printed = ({_DRAWN})(); }})"
+        )
+        page.pdf(format="A4")
+        printed = page.evaluate("() => window.printed")
+    finally:
+        context.close()
+
+    # the chart of the page never read is drawn too
+    assert printed == {"charts": 3, "outside": 0, "short": 0, "over": 0}
+
+
 # ---- the measure of the prose -----------------------------------------------------------------------------------
 
 
@@ -319,7 +591,7 @@ def test_a_line_of_prose_runs_no_wider_than_forty_chinese_characters_and_a_table
     assert widths["p"] == pytest.approx(40 * widths["em"], abs=1)
     assert widths["ul"] == pytest.approx(40 * widths["em"], abs=1)
     assert widths["callout"] <= 40 * widths["em"] + 1
-    # The tables fill the column, which the rail did not make narrower than the report's own column.
+    # The tables fill the column, which on this screen is as wide beside the rail as without it.
     assert widths["table"] == pytest.approx(widths["column"], abs=1)
     assert widths["column"] >= 1072 - 1
 
@@ -977,3 +1249,692 @@ def test_the_readings_under_the_slider_stand_on_one_line_each_name_beside_its_fi
     assert desktop["count"] == 2 and desktop["rows"] == 1 and desktop["beside"]
     assert desktop["height"] <= 32  # a line of text, not a strip of cards
     assert open_report(whatif, 390).eval(lines)["beside"]
+
+
+# ---- explore: the reader's own numbers, and the bar charts of a table ------------------------------------------------
+
+# Two results over growth (1, 2, 3) and margin (10, 20, 30): base is 10 growth + 5 margin, the other twice that. At the
+# block's own weights the result at (growth, margin, chance) is 121 (1 + chance) (10 growth + 5 margin) / 120.
+_GRID = [10 * g + 5 * m for g in (1, 2, 3) for m in (10, 20, 30)]
+_COMPARE = 180
+
+
+def _value(growth: float, margin: float, chance: float = 0.3) -> float:
+    return 121 * (1 + chance) * (10 * growth + 5 * margin) / 120
+
+
+def _margin_at_compare(growth: float, chance: float = 0.3) -> float:
+    return (_COMPARE * 120 / (121 * (1 + chance)) - 10 * growth) / 5
+
+
+def _years(factor: int) -> list[list[int]]:
+    return [[factor * m, factor * m + 1] for m in (10, 20, 30)]
+
+
+_EXPLORE = {
+    "title": "自定义假设",
+    "hint": "向右为更乐观",
+    "inputs": [
+        {
+            "id": "growth",
+            "label": "增长",
+            "levels": [1, 2, 3],
+            "start": 1,
+            "format": {"suffix": " 倍"},
+            "ends": ["每股 133", "每股 184"],
+            "say": ["增长放缓。", "照我们的预测。", "增长加快。"],
+        },
+        {
+            "id": "margin",
+            "label": "利润率",
+            "levels": [10, 20, 30],
+            "start": 1,
+            "format": {"suffix": "%"},
+            "ends": ["每股 92", "每股 223"],
+            "say": ["利润率下行。", "照我们的预测。", "利润率上行。"],
+        },
+    ],
+    "chance": {
+        "id": "chance",
+        "label": "乐观情景的概率",
+        "of": 1,
+        "from": 0.1,
+        "to": 0.5,
+        "ends": ["每股 133", "每股 182"],
+    },
+    "results": [
+        {"weight": 0.7, "mean": 121, "start": 120, "rows": _GRID},
+        {"weight": 0.3, "mean": 242, "start": 240, "rows": [2 * v for v in _GRID]},
+    ],
+    "figures": ["自定义假设下的每股价值", "较现价", "对应评级"],
+    "compare": _COMPARE,
+    "calls": [{"below": 150, "text": "回避"}, {"below": 200, "text": "持有"}, {"text": "买入"}],
+    "bar": {
+        "end": 300,
+        "ticks": [0, 100, 200, 300],
+        "marks": [
+            {"at": 157.3, "label": "我们的每股价值", "tone": "own"},
+            {"at": _COMPARE, "label": "现价", "tone": "price"},
+        ],
+    },
+    "note": "每股价值升至 200 以上转为买入。",
+    "solve": "margin",
+    "charts": [
+        {
+            "chart": "years",
+            "series": "预测",
+            "inputs": ["margin"],
+            "lead": [None, 5],
+            "rows": _years(1),
+        },
+        {
+            "chart": "years",
+            "series": "加权",
+            "inputs": ["margin"],
+            "of": "mix",
+            "rows": [_years(1), _years(2)],
+            "lead": [None, None],
+        },
+        {"chart": "years", "series": "现价隐含", "solved": 0, "lead": [None, None]},
+        {
+            "chart": "plane",
+            "series": "等于现价",
+            "contour": {"x": "growth", "y": "margin", "target": "compare"},
+        },
+        {
+            "chart": "plane",
+            "series": "买入线",
+            "contour": {"x": "growth", "y": "margin", "target": 200},
+        },
+        {
+            "chart": "plane",
+            "series": "自定义",
+            "point": {"x": "growth", "y": "margin"},
+            "drag": True,
+        },
+        {"chart": "curve", "series": "读者概率", "curve": {"x": "margin"}},
+        {"chart": "curve", "series": "必然乐观", "curve": {"x": "margin"}, "chance": 1},
+        {"chart": "curve", "series": "所在位置", "point": {"x": "margin", "y": "result"}},
+    ],
+    "settings": [
+        {"label": "现价隐含假设", "to": {"growth": 3, "margin": 25}},
+        {"label": "仅调整利润率", "solve": "margin"},
+        {"label": "仅调整概率", "solve": "chance"},
+        {"label": "恢复我们的预测", "to": "start"},
+    ],
+}
+
+
+def _figure(chart_id: str, option: dict[str, Any]) -> str:
+    block = json.dumps(
+        {"option": {"title": {"text": chart_id, "subtext": "单位：元"}, **option}},
+        ensure_ascii=False,
+    )
+    return (
+        f'<figure class="chart" data-chart="{chart_id}"></figure>\n'
+        f'<script type="application/json" id="chart-{chart_id}">{block}</script>'
+    )
+
+
+def _line(name: str, data: list[Any], **extra: Any) -> dict[str, Any]:
+    return {"name": name, "type": "line", "data": data, **extra}
+
+
+def _values(x: str, y: str) -> dict[str, Any]:
+    bounds = {"growth": (1, 3), "margin": (10, 30)}
+    axes: dict[str, dict[str, Any]] = {
+        "xAxis": {"type": "value", "name": x},
+        "yAxis": {"type": "value", "name": y},
+    }
+    for key, name in (("xAxis", x), ("yAxis", y)):
+        if name in bounds:
+            axes[key] |= {"min": bounds[name][0], "max": bounds[name][1]}
+    return axes
+
+
+_PLOT = "\n".join(f'<i class="tick" style="--at:{at}%"></i>' for at in (25, 50, 75)) + (
+    '<i class="line" data-line="own" style="--at:40%"></i><i class="line" data-line="price" style="--at:88%"></i>'
+)
+
+
+def _bar_row(name: str, small: str, to: float, value: str, gap: str, own: bool = False) -> str:
+    return (
+        f'<tr{" class=own" if own else ""}><th scope="row"><b>{name}</b><em>概率 20%</em><small>{small}</small></th>'
+        f'<td class="plot">{_PLOT}<i class="bar" style="--to:{to}%"></i><span class="value" style="--at:{to}%">{value}</span></td>'
+        f"<td>{gap}</td></tr>"
+    )
+
+
+_BARS = (
+    '<table class="bars">'
+    "<caption><strong>假设变动后的每股价值</strong> <small>美元</small>"
+    '<p class="legend"><span><i data-key="changed"></i>假设变动后</span><span><i data-key="own"></i>我们的预测</span>'
+    '<span><i data-key="price"></i>现价</span></p></caption>'
+    '<thead><tr><th></th><th class="plot"><span class="mark" data-line="own" data-side="start" style="--at:40%">我们的每股价值<b>127.62</b></span>'
+    '<span class="mark" data-line="price" data-side="start" style="--at:88%">现价<b>284.53</b></span></th><th>较现价</th></tr></thead>'
+    "<tbody>"
+    + _bar_row("我们的预测", "", 40, "127.62", "−55%", own=True)
+    + f'<tr class="group"><th scope="rowgroup">市场观点成立的情形</th><td class="plot">{_PLOT}</td><td></td></tr>'
+    + _bar_row("增长不消耗现金", "每年 67 亿 → 0，这是一句比较长的说明文字。", 66, "210.97", "−26%")
+    + _bar_row("另加软件与利润率均达区间上限", "软件每年增长 9.7%", 100, "290.57", "+2%")
+    + "</tbody>"
+    '<tfoot><tr><td></td><td class="plot ticks"><span style="--at:0%">0</span><span style="--at:50%">150</span><span style="--at:100%">300</span></td><td></td></tr></tfoot>'
+    "</table>"
+)
+_TORNADO = (
+    '<table class="bars" data-kind="range">'
+    "<caption><strong>单项假设的敏感性</strong> <small>每股价值，美元</small></caption>"
+    '<thead><tr><th></th><th class="plot"><span class="mark" data-line="own" data-side="end" style="--at:50%">我们的每股价值<b>127.62</b></span></th></tr></thead>'
+    '<tbody><tr><th scope="row"><b>2030 年软件收入</b></th><td class="plot">'
+    '<i class="line" data-line="own" style="--at:50%"></i>'
+    '<i class="bar" data-side="low" style="--from:0%;--to:50%"></i><i class="bar" data-side="high" style="--from:50%;--to:100%"></i>'
+    '<span class="end" data-end="low" style="--at:0%"><b>97.89</b>36,500</span><span class="end" data-end="high" style="--at:100%"><b>156.96</b>47,500</span>'
+    "</td></tr></tbody>"
+    '<tfoot><tr><td></td><td class="plot ticks"><span style="--at:0%">97</span><span style="--at:100%">157</span></td></tr></tfoot>'
+    "</table>"
+)
+_YEARS = {
+    "xAxis": {"type": "category", "data": ["2024", "2025", "2026E", "2027E"]},
+    "yAxis": {"type": "value"},
+    "series": [
+        _line("已披露", [3, 5, None, None]),
+        _line("预测", [None, 5, 20, 21]),
+        _line("加权", []),
+        _line("现价隐含", []),
+    ],
+}
+_PLANE = {
+    **_values("growth", "margin"),
+    "series": [
+        _line("等于现价", [], showSymbol=False),
+        _line("买入线", [], showSymbol=False),
+        {"name": "历年", "type": "scatter", "data": [[1.5, 15]]},
+        {"name": "自定义", "type": "scatter", "symbolSize": 12, "data": [[2, 20]]},
+    ],
+}
+_CURVE = {
+    **_values("margin", "value"),
+    "series": [
+        _line("读者概率", [], showSymbol=False),
+        _line("必然乐观", [], showSymbol=False),
+        {"name": "所在位置", "type": "scatter", "data": [[20, 157.3]]},
+    ],
+}
+_EXPLORED = (
+    '<header class="report-head"><h1>自定义假设</h1></header>\n<main>\n<section><h2>主要分歧</h2>\n<div class="card">\n'
+    + _figure("years", _YEARS)
+    + _figure("plane", _PLANE)
+    + _figure("curve", _CURVE)
+    + f'<div data-explore><script type="application/json">{json.dumps(_EXPLORE, ensure_ascii=False)}</script></div>\n'
+    + "</div></section>\n<section><h2>风险与反方观点</h2>\n"
+    + _BARS
+    + _TORNADO
+    + "\n</section>\n</main>\n"
+)
+
+
+@pytest.fixture(scope="module")
+def explored(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    folder = tmp_path_factory.mktemp("explored")
+    source, out = folder / "explored.src.html", folder / "explored.html"
+    source.write_text(_EXPLORED, encoding="utf-8")
+    assert html_report.main(["build", str(source), str(out)]) == 0
+    return out
+
+
+_STATE = """() => {
+  const block = document.querySelector('.explore');
+  return {
+    figures: [...block.querySelectorAll('.explore-figure b')].map((b) => b.textContent),
+    levels: [...block.querySelectorAll('.explore-level')].map((o) => o.textContent),
+    says: [...block.querySelectorAll('.explore-say')].map((p) => p.textContent),
+    positions: [...block.querySelectorAll('input[type=range]')].map((i) => Number(i.value)),
+    disabled: [...block.querySelectorAll('.explore-setting')].filter((b) => b.disabled).map((b) => b.textContent),
+  };
+}"""
+
+
+def explore_state(page: ReportPage) -> dict[str, Any]:
+    return page.eval(_STATE)
+
+
+def series(page: ReportPage, chart_id: str, name: str) -> list[Any]:
+    return page.eval(
+        "([id, name]) => Report.chart(id).instance.getOption().series.find((s) => s.name === name).data",
+        [chart_id, name],
+    )
+
+
+def press_setting(page: ReportPage, label: str) -> None:
+    page.frame.locator(f'.explore-setting:has-text("{label}")').click()
+    page.page.wait_for_timeout(120)
+
+
+def drive(page: ReportPage, control: int, key: str) -> None:
+    page.frame.locator(".explore input[type=range]").nth(control).focus()
+    page.page.keyboard.press(key)
+    page.page.wait_for_timeout(120)
+
+
+def test_the_block_builds_its_parts_in_order_at_the_start(explored: Path, open_report) -> None:
+    page = open_report(explored, 1440)
+
+    parts = page.eval(
+        """() => [...document.querySelector('.explore').children].map((c) => c.tagName === 'SCRIPT' ? 'script' : c.className)"""
+    )
+    assert parts == [
+        "script",
+        "explore-head",
+        "explore-inputs",
+        "explore-figures",
+        "explore-bar",
+        "explore-note",
+        "explore-status",
+    ]
+    head = page.eval(
+        """() => ({
+          title: document.querySelector('.explore-head h3 span').textContent,
+          hint: document.querySelector('.explore-head h3 small').textContent,
+          buttons: [...document.querySelectorAll('.explore-setting')].map((b) => b.textContent),
+          names: [...document.querySelectorAll('.explore-figure span')].map((s) => s.textContent),
+          ends: [...document.querySelectorAll('.explore-ends')].map((e) => e.textContent),
+          note: document.querySelector('.explore-note').textContent,
+          marks: [...document.querySelectorAll('.explore-bar .mark')].map((m) => m.textContent),
+          columns: getComputedStyle(document.querySelector('.explore-inputs')).gridTemplateColumns.split(' ').filter((c) => c !== '0px').length,
+        })"""
+    )
+    assert head["title"] == "自定义假设" and head["hint"] == "向右为更乐观"
+    assert head["buttons"] == ["现价隐含假设", "仅调整利润率", "仅调整概率", "恢复我们的预测"]
+    assert head["names"] == ["自定义假设下的每股价值", "较现价", "对应评级"]
+    assert head["ends"][0] == "1 倍每股 1333 倍每股 184"
+    assert head["ends"][2].startswith("10%") and "50%" in head["ends"][2]
+    assert head["note"] == "每股价值升至 200 以上转为买入。"
+    assert head["marks"] == ["我们的每股价值157.30", "现价180.00"]
+    assert head["columns"] == 3
+    state = explore_state(page)
+    assert state["figures"] == ["157.30", "−13%", "持有"]
+    assert state["levels"] == ["2 倍", "20%", "30%"]
+    assert state["says"] == ["照我们的预测。", "照我们的预测。", ""]
+    assert state["positions"] == [1, 1, 0.3]
+    assert page.violations() == [] and page.observed.clean(), page.observed
+
+
+def test_a_moved_slider_reads_out_its_level_its_line_and_the_three_figures(
+    explored: Path, open_report
+) -> None:
+    page = open_report(explored, 1440)
+
+    drive(page, 1, "End")
+
+    state = explore_state(page)
+    assert state["figures"] == [f"{_value(2, 30):.2f}", "+24%", "买入"]
+    assert state["levels"][1] == "30%" and state["says"][1] == "利润率上行。"
+    assert (
+        page.eval(
+            "() => document.querySelectorAll('.explore input[type=range]')[1].getAttribute('aria-valuetext')"
+        )
+        == f"30%, 自定义假设下的每股价值 {_value(2, 30):.2f}, 较现价 +24%, 对应评级 买入"
+    )
+    # The arrow keys move a hundredth of the track, so a slider looks continuous; reaching the start again is exact.
+    drive(page, 1, "ArrowLeft")
+    assert explore_state(page)["positions"][1] == pytest.approx(1.98)
+    for _ in range(3):
+        drive(page, 1, "Home")
+        drive(page, 0, "ArrowRight")
+    assert explore_state(page)["positions"][0] == pytest.approx(1.06)
+    drive(page, 2, "End")
+    assert explore_state(page)["levels"][2] == "50%"
+    assert explore_state(page)["figures"][0] == f"{_value(2.06, 10, 0.5):.2f}"
+
+
+def test_each_kind_of_setting_names_levels_solves_one_number_or_goes_back(
+    explored: Path, open_report
+) -> None:
+    page = open_report(explored, 1440)
+
+    press_setting(page, "现价隐含假设")
+    assert explore_state(page)["positions"] == [2, 1.5, 0.3]
+    assert explore_state(page)["figures"][0] == f"{_value(3, 25):.2f}"
+
+    drive(page, 0, "Home")
+    press_setting(page, "仅调整利润率")
+    state = explore_state(page)
+    assert state["positions"][0] == 0, "the other numbers stay where the reader has them"
+    assert state["figures"] == ["180.00", "持平", "持有"]
+
+    press_setting(page, "恢复我们的预测")
+    press_setting(page, "仅调整概率")
+    state = explore_state(page)
+    assert state["positions"][:2] == [1, 1]
+    assert state["figures"][:2] == ["180.00", "持平"]
+    assert state["positions"][2] == pytest.approx(_COMPARE / _value(2, 20, 0) - 1)
+
+    # Where nothing inside the levels reaches the price, the button says so by being off, at that moment only.
+    drive(page, 0, "Home")
+    drive(page, 2, "Home")
+    drive(page, 1, "Home")
+    assert explore_state(page)["disabled"] == ["仅调整利润率", "仅调整概率"]
+    drive(page, 2, "End")
+    drive(page, 0, "End")
+    assert explore_state(page)["disabled"] == ["仅调整概率"]
+    press_setting(page, "恢复我们的预测")
+    assert explore_state(page) == explore_state(open_report(explored, 1440))
+
+
+def test_each_kind_of_entry_moves_its_series_of_a_real_chart(explored: Path, open_report) -> None:
+    page = open_report(explored, 1440)
+
+    assert series(page, "years", "预测") == [None, 5, 20, 21]
+    assert series(page, "years", "加权") == [None, None, pytest.approx(26), pytest.approx(27)]
+    for name, target in (("等于现价", _COMPARE), ("买入线", 200)):
+        points = series(page, "plane", name)
+        assert len(points) > 10
+        assert all(_value(x, y) == pytest.approx(target) for x, y in points), name
+        assert (points[0][0], points[-1][0]) == (1, 3), name
+    assert series(page, "plane", "自定义") == [[2, 20]]
+    assert series(page, "curve", "读者概率") == [
+        [m, pytest.approx(_value(2, m))] for m in (10, 20, 30)
+    ]
+    assert series(page, "curve", "必然乐观") == [
+        [m, pytest.approx(_value(2, m, 1))] for m in (10, 20, 30)
+    ]
+    assert series(page, "curve", "所在位置") == [[20, pytest.approx(157.3)]]
+    # What the reader set follows into every one of them.
+    drive(page, 1, "End")
+    assert series(page, "years", "预测") == [None, 5, 30, 31]
+    assert series(page, "plane", "自定义") == [[2, 30]]
+    assert series(page, "curve", "所在位置") == [[30, pytest.approx(_value(2, 30))]]
+    drive(page, 2, "End")
+    assert series(page, "years", "加权") == [None, None, pytest.approx(45), pytest.approx(46)]
+    assert all(
+        _value(x, y, 0.5) == pytest.approx(_COMPARE) for x, y in series(page, "plane", "等于现价")
+    )
+
+
+def test_the_solved_marks_meet_the_row_exactly_when_the_result_is_the_price(
+    explored: Path, open_report
+) -> None:
+    page = open_report(explored, 1440)
+    implied = series(page, "years", "现价隐含")
+    at_price = _margin_at_compare(2)
+    assert implied == [None, None, pytest.approx(at_price), pytest.approx(at_price + 1)]
+    assert series(page, "years", "预测")[2] != implied[2]
+
+    # The marks are the reader's other numbers' own: where the reader has the solved number does not move them.
+    drive(page, 1, "Home")
+    assert series(page, "years", "现价隐含") == implied
+    press_setting(page, "仅调整利润率")
+
+    assert explore_state(page)["figures"][1] == "持平"
+    assert series(page, "years", "预测")[2:] == pytest.approx(series(page, "years", "现价隐含")[2:])
+
+    # And there are none while nothing reaches the price.
+    drive(page, 0, "Home")
+    drive(page, 2, "Home")
+    assert series(page, "years", "现价隐含") == []
+
+
+def _handle_box(page: ReportPage) -> FloatRect:
+    handle = page.frame.locator(".explore-handle")
+    handle.scroll_into_view_if_needed()
+    page.page.wait_for_timeout(120)
+    box = handle.bounding_box()
+    assert box
+    return box
+
+
+def _pixel_of(page: ReportPage, x: float, y: float) -> tuple[float, float]:
+    "Where the plane draws (x, y), in the host page's own pixels."
+    local = page.eval(
+        "([x, y]) => Report.chart('plane').instance.convertToPixel({seriesIndex: 3}, [x, y])",
+        [x, y],
+    )
+    body = page.frame.locator('figure[data-chart="plane"] .chart-body').bounding_box()
+    assert body
+    return body["x"] + local[0], body["y"] + local[1]
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_the_point_is_dragged_on_the_plane_and_both_sliders_follow(
+    explored: Path, open_report, width: int
+) -> None:
+    page = open_report(explored, width)
+    box = _handle_box(page)
+    centre = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    assert centre == pytest.approx(_pixel_of(page, 2, 20), abs=1)
+
+    page.page.mouse.move(*centre)
+    page.page.mouse.down()
+    page.page.mouse.move(*_pixel_of(page, 2.5, 25), steps=5)
+    page.page.mouse.up()
+    page.page.wait_for_timeout(200)
+
+    state = explore_state(page)
+    assert state["positions"][:2] == pytest.approx([1.5, 1.5], abs=0.05)
+    assert float(state["figures"][0]) == pytest.approx(_value(2.5, 25), abs=2)
+    moved = _handle_box(page)
+    assert (moved["x"] + moved["width"] / 2, moved["y"] + moved["height"] / 2) == pytest.approx(
+        _pixel_of(page, 2.5, 25), abs=4
+    )
+    # A drag past the plot stops at the ends of the levels.
+    moved_centre = (moved["x"] + moved["width"] / 2, moved["y"] + moved["height"] / 2)
+    page.page.mouse.move(*moved_centre)
+    page.page.mouse.down()
+    page.page.mouse.move(moved_centre[0] + 2000, moved_centre[1] - 2000, steps=3)
+    page.page.mouse.up()
+    page.page.wait_for_timeout(200)
+    assert explore_state(page)["positions"][:2] == [2, 2]
+
+
+def test_the_point_is_moved_by_the_arrow_keys_when_focused(explored: Path, open_report) -> None:
+    page = open_report(explored, 1440)
+    handle = page.frame.locator(".explore-handle")
+    handle.focus()
+    assert probe.focus_ring(page)["width"] == 2  # type: ignore[index]
+
+    for key in ("ArrowRight", "ArrowRight", "ArrowUp", "ArrowDown", "ArrowDown", "ArrowLeft"):
+        page.page.keyboard.press(key)
+        page.page.wait_for_timeout(100)
+
+    # Right is up the levels of x, up is up the levels of y: each a hundredth of its track.
+    assert explore_state(page)["positions"][:2] == pytest.approx([1.02, 0.98])
+    name = handle.get_attribute("aria-label")
+    assert (
+        name and "增长 2 倍" in name and "利润率 20%" in name and "自定义假设下的每股价值" in name
+    )
+    assert page.eval("() => document.querySelector('.explore-status').textContent").startswith(
+        "自定义假设下的每股价值"
+    )
+
+
+def test_a_change_of_mode_and_of_width_keeps_what_the_reader_set(
+    explored: Path, open_report
+) -> None:
+    page = open_report(explored, 1440)
+    drive(page, 1, "End")
+
+    page.switch_color_mode("dark")
+    page.page.wait_for_timeout(400)
+    page.page.set_viewport_size({"width": 768, "height": 900})
+    page.page.wait_for_timeout(600)
+
+    assert series(page, "years", "预测") == [None, 5, 30, 31]
+    assert series(page, "plane", "自定义") == [[2, 30]]
+    box = _handle_box(page)
+    assert (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2) == pytest.approx(
+        _pixel_of(page, 2, 30), abs=1
+    )
+
+
+def test_printed_the_block_keeps_what_the_reader_set_and_drops_its_buttons_and_handle(
+    explored: Path, open_report
+) -> None:
+    page = open_report(explored, 1440)
+    drive(page, 1, "End")
+
+    page.page.emulate_media(media="print")
+    page.page.wait_for_timeout(600)
+
+    shown = page.eval(
+        """() => {
+          const of = (s) => getComputedStyle(document.querySelector(s));
+          return {
+            actions: of('.explore-actions').display,
+            handle: of('.explore-handle').display,
+            bar: of('.explore-bar i.bar').printColorAdjust,
+            tables: of('table.bars').display,
+          };
+        }"""
+    )
+    assert shown == {"actions": "none", "handle": "none", "bar": "exact", "tables": "block"}
+    # Paginated printing misplaces positioned children of a grid cell, so the marks of a plot are all in the flow.
+    assert page.eval(
+        "() => [...new Set([...document.querySelectorAll(':is(table.bars, .explore-bar) .plot > *')].map((e) => getComputedStyle(e).position))]"
+    ) == ["static"]
+    assert series(page, "years", "预测") == [None, 5, 30, 31]
+    assert explore_state(page)["figures"][0] == f"{_value(2, 30):.2f}"
+
+
+@pytest.mark.parametrize("width", [1440, 768, 390])
+def test_neither_block_nor_table_spills_and_their_words_keep_their_contrast(
+    explored: Path, open_report, width: int
+) -> None:
+    for scheme in ("light", "dark"):
+        page = open_report(explored, width, scheme=scheme)  # type: ignore[arg-type]
+        assert probe.spills(page) == [], scheme
+        assert probe.failing_text(page) == [], scheme
+        # Nothing to reach the price with is off, and still readable.
+        for control in (0, 1, 2):
+            drive(page, control, "Home")
+        assert probe.spills(page) == [], scheme
+        assert probe.failing_text(page) == [], scheme
+        assert page.observed.clean(), page.observed
+
+
+def test_on_a_phone_the_figures_stand_above_the_sliders_and_stay_in_sight_while_they_are_moved(
+    explored: Path, open_report
+) -> None:
+    page = open_report(explored, 390)
+    stands = """() => {
+      const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+      return {figures: box('.explore-figures'), first: box('.explore-input'), title: box('.explore-head'),
+              stack: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--stack')) || 0};
+    }"""
+
+    facts = page.eval(stands)
+    assert facts["title"]["bottom"] <= facts["figures"]["top"]
+    assert facts["figures"]["bottom"] <= facts["first"]["top"]
+
+    page.frame.locator(".explore input[type=range]").last.evaluate(
+        "(input) => input.scrollIntoView({block: 'center'})"
+    )
+    settle(page, 300)
+    facts = page.eval(stands)
+    assert facts["figures"]["top"] == pytest.approx(facts["stack"], abs=1.5)
+
+    wide = open_report(explored, 1440)
+    facts = wide.eval(stands)
+    assert facts["figures"]["top"] >= facts["first"]["bottom"]
+
+
+def test_the_slider_is_reached_and_named_for_a_screen_reader(explored: Path, open_report) -> None:
+    page = open_report(explored, 390)
+    page.frame.locator(".explore input[type=range]").first.focus()
+
+    assert probe.focus_ring(page)["width"] == 2  # type: ignore[index]
+    assert page.eval(
+        "() => [...document.querySelectorAll('.explore input[type=range]')].map((i) => i.labels[0].textContent)"
+    ) == ["增长", "利润率", "乐观情景的概率"]
+
+
+def test_on_a_phone_the_inputs_are_one_column_and_the_assumption_has_a_row_above_its_plot(
+    explored: Path, open_report
+) -> None:
+    page = open_report(explored, 390)
+
+    facts = page.eval(
+        """() => {
+          const box = (el) => el.getBoundingClientRect();
+          const row = document.querySelector('table.bars tbody tr');
+          const [name, plot, gap] = row.children;
+          return {
+            columns: getComputedStyle(document.querySelector('.explore-inputs')).gridTemplateColumns.split(' ').length,
+            above: box(name).bottom <= box(plot).top + 1,
+            beside: box(plot).right <= box(gap).left && Math.abs(box(plot).top - box(gap).top) < box(plot).height,
+            head: getComputedStyle(document.querySelector('table.bars thead th:first-child')).display,
+            group: getComputedStyle(document.querySelector('table.bars tr.group .plot')).display,
+          };
+        }"""
+    )
+
+    assert facts == {"columns": 1, "above": True, "beside": True, "head": "none", "group": "none"}
+
+
+def test_the_bars_stand_on_their_percentages_with_every_value_outside_them(
+    explored: Path, open_report
+) -> None:
+    for width in (1440, 390):
+        page = open_report(explored, width)
+        facts = page.eval(
+            """() => [...document.querySelectorAll('table.bars')].flatMap((table) =>
+              [...table.querySelectorAll('tbody tr:not(.group)')].map((row) => {
+                const cell = row.querySelector('.plot');
+                // Positions are of the plot's column; the columns beside it are the room for the values.
+                const columns = getComputedStyle(cell).gridTemplateColumns.split(' ').map(parseFloat);
+                const range = columns.length === 3;
+                const left = cell.getBoundingClientRect().left + (range ? columns[0] : 0);
+                const share = (x) => (x - left) / columns[range ? 1 : 0];
+                const bars = [...row.querySelectorAll('i.bar')].map((b) => b.getBoundingClientRect());
+                const words = [...row.querySelectorAll('.value, .end')].map((w) => w.getBoundingClientRect());
+                return {
+                  from: share(bars[0].left), to: share(bars[bars.length - 1].right),
+                  clear: words.every((w) => bars.every((b) => w.right <= b.left + 1 || w.left >= b.right - 1)),
+                  inside: words.every((w) => w.left >= table.getBoundingClientRect().left && w.right <= table.getBoundingClientRect().right),
+                };
+              }))"""
+        )
+        assert [(round(r["from"], 2), round(r["to"], 2)) for r in facts] == [
+            (0, 0.4),
+            (0, 0.66),
+            (0, 1),
+            (0, 1),
+        ], width
+        assert all(r["clear"] and r["inside"] for r in facts), width
+
+
+def test_without_script_the_block_takes_no_room_and_the_tables_still_read(
+    explored: Path, browser: Browser
+) -> None:
+    context = browser.new_context(
+        viewport={"width": 1440, "height": 900}, java_script_enabled=False
+    )
+    try:
+        page = context.new_page()
+        page.goto(explored.resolve().as_uri())
+        assert (
+            page.locator("[data-explore]").evaluate("(e) => e.getBoundingClientRect().height") == 0
+        )
+        assert page.locator("table.bars").first.bounding_box()["height"] > 100  # type: ignore[index]
+        assert page.locator("table.bars .value").first.is_visible()
+    finally:
+        context.close()
+
+
+def test_a_block_that_cannot_be_read_says_why_and_the_page_stands(
+    tmp_path: Path, open_report
+) -> None:
+    source, out = tmp_path / "broken.src.html", tmp_path / "broken.html"
+    source.write_text(
+        '<header class="report-head"><h1>坏的</h1></header>\n<main><div data-explore>'
+        '<script type="application/json">{"inputs": [{"id": "a", "levels": [1, 1], "start": 0}], "results": [{}]}</script>'
+        "</div><p>后面的正文。</p></main>\n",
+        encoding="utf-8",
+    )
+    assert html_report.main(["build", str(source), str(out)]) == 0
+
+    page = open_report(out, 1280)
+
+    said = page.eval("() => document.querySelector('[data-explore] .chart-error').textContent")
+    assert said.startswith("这一块无法显示") and "inputs[0].levels" in said
+    assert page.frame.locator("main p").is_visible()
+    assert page.observed.clean(), page.observed

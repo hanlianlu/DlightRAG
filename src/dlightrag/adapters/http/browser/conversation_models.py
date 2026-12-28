@@ -363,6 +363,17 @@ class ReorderQueueRequest(ClientContractModel):
     message_ids: list[UUID] = Field(min_length=1)
 
 
+BATCH_DELETE_CONVERSATIONS_MAX = 200
+
+
+class BatchDeleteConversationsRequest(ClientContractModel):
+    conversation_ids: list[UUID] = Field(min_length=1, max_length=BATCH_DELETE_CONVERSATIONS_MAX)
+
+
+class BatchDeleteConversationsResponse(ClientContractModel):
+    deleted_count: int = Field(ge=0)
+
+
 class RenameConversationRequest(ClientContractModel):
     title: str = Field(min_length=1, max_length=120)
 
@@ -379,6 +390,9 @@ __all__ = [
     "AcceptedAnswer",
     "AnswerDeliveryReceipt",
     "AnswerSubmissionResponse",
+    "BATCH_DELETE_CONVERSATIONS_MAX",
+    "BatchDeleteConversationsRequest",
+    "BatchDeleteConversationsResponse",
     "ConversationAttachmentReference",
     "ConversationCommand",
     "ConversationCommandRequest",

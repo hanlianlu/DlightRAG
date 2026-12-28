@@ -2,8 +2,10 @@
 """Model-facing attachment of completed Agent Workspace artifacts."""
 
 import asyncio
+import contextlib
 import hashlib
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple, Self, cast
 
@@ -15,6 +17,7 @@ from dlightrag.agent_modules.artifacts.publication import (
     prepare_artifact_attachment,
     run_artifact_check,
 )
+from dlightrag.agent_modules.artifacts.reading import NO_READER, PageReading
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
     AgentspaceAccess,
@@ -159,6 +162,7 @@ def attach_artifact_tool(
     protected_index: Callable[[], ProtectedTextIndex] | None = None,
     delivery_ledger: DeliveryLedger | None = None,
     sealed_artifacts: Sequence[SealedArtifact] = (),
+    page_reading: PageReading | None = None,
 ) -> AgentTool:
     """Build the optional parent publication-intent tool.
 
@@ -180,6 +184,9 @@ def attach_artifact_tool(
     (ADR 0080). An Artifact under a declared name — directly, or as a member of the zip
     it is — is put to that Skill's gate on its bytes; its refusal withholds this one file and says
     what to do. A file under no declared name is an ordinary document, not a claim.
+
+    ``page_reading`` has an HTML root delivered with an attested sealed artifact read by the readers
+    the artifact's Skill declares, and what they found stops that attach (ADR 0138).
     """
 
     async def restore_sources(
@@ -339,6 +346,18 @@ def attach_artifact_tool(
                 )
             sealed_candidates: list[tuple[str, bytes]] = []
             unjudged = None
+            briefs = {
+                contract.skill: contract.readers
+                for contract in sealed_artifacts
+                if contract.readers
+            }
+            html_root = PurePosixPath(attachment.relative_path).suffix.lower() in {".html", ".htm"}
+            page: bytes | None = None
+            if page_reading is not None and briefs and html_root:
+                with contextlib.suppress(OSError, PathRejected):
+                    page, _st = read_confined_file(
+                        artifacts_root, parse_relative_parts(attachment.relative_path)
+                    )
             if sealed_artifacts:
                 # Inside the same hold: the gate must judge the bytes the check accepted, not a
                 # later read a parallel tool could have changed. A read that fails after the check
@@ -385,6 +404,22 @@ def attach_artifact_tool(
             attested[relative] = verdict.skill
         if refused is not None:
             return refuse(refused)
+        read_note = ""
+        owed = next((path for path, skill in attested.items() if skill in briefs), None)
+        if page_reading is not None and html_root and owed is not None:
+            if page is None:
+                read_note = NO_READER
+            else:
+                reading = await page_reading.of(
+                    page,
+                    sealed_digest=attachment.files[owed],
+                    briefs=briefs[attested[owed]],
+                    call=runtime.intent_id.value,
+                )
+                effects = _with_written(effects, reading.written)
+                if reading.refusal:
+                    return ToolResult.text(reading.refusal, is_error=True, effects=effects)
+                read_note = reading.note
         for relative, digest in attachment.files.items():
             resource_id, skill = artifact_resource_id(relative), attested.get(relative)
             # Only a live update reaches the durable ``tool_progress`` event, and that event is the
@@ -431,7 +466,7 @@ def attach_artifact_tool(
         return ToolResult.text(
             f"{restored}attached {attachment.relative_path} ({attachment.size_bytes} bytes); "
             f"place it with {link}; a later turn continues from this published version "
-            f"with {read_call}.{built_from}{record}",
+            f"with {read_call}.{built_from}{read_note}{record}",
             details={
                 "artifact_attachment": {
                     "relative_path": attachment.relative_path,
@@ -447,6 +482,16 @@ def attach_artifact_tool(
         )
 
     return attach_artifact_declaration().bind(execute)
+
+
+def _with_written(effects: ToolEffects, written: tuple[AgentspacePathFact, ...]) -> ToolEffects:
+    """``effects`` with the workspace files ``written`` beside what they already hold."""
+    if not written:
+        return effects
+    inventory = effects.workspace_inventory or AgentspaceInventoryFacts()
+    return replace(
+        effects, workspace_inventory=replace(inventory, upserts=(*inventory.upserts, *written))
+    )
 
 
 def _changed_skill_files(

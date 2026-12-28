@@ -490,6 +490,8 @@ class WebConversationService:
         self._cursor_codec = ConversationCursorCodec(cursor_secret)
         self._history_cursor_codec = ConversationHistoryCursorCodec(cursor_secret)
         self._prune_task: asyncio.Task[None] | None = None
+        self._reclaim_tasks: set[asyncio.Task[None]] = set()
+        self._reclaim_semaphore = asyncio.Semaphore(4)
 
     @property
     def cursor_codec(self) -> ConversationCursorCodec:
@@ -522,15 +524,21 @@ class WebConversationService:
             while await self._prune_empty_batch() >= _PRUNE_BATCH_SIZE:
                 await asyncio.sleep(0)
 
+    async def drain_reclaims(self) -> None:
+        """Await any scheduled background Agentspace disk-reclaim tasks."""
+        while self._reclaim_tasks:
+            pending = tuple(self._reclaim_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def aclose(self) -> None:
-        """Stop periodic retention. Safe to call more than once."""
+        """Stop periodic retention and drain in-flight disk cleanup. Safe to call more than once."""
         task = self._prune_task
         self._prune_task = None
-        if task is None:
-            return
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        await self.drain_reclaims()
 
     # ------------------------------------------------------------------
     # Conversation lifecycle
@@ -771,14 +779,43 @@ class WebConversationService:
     async def delete(self, user: UserContext | None, conversation_id: str) -> bool:
         principal_id = owner_id_from_user(user)
         deletion = await self._store.delete_conversation(principal_id, conversation_id)
-        await self._reclaim_deleted_session_heads(deletion)
+        self._schedule_reclaim_deleted_session_heads(deletion)
         return deletion.conversations > 0
+
+    async def delete_many(self, user: UserContext | None, conversation_ids: Sequence[str]) -> int:
+        principal_id = owner_id_from_user(user)
+        deletion = await self._store.delete_conversations(principal_id, conversation_ids)
+        self._schedule_reclaim_deleted_session_heads(deletion)
+        return deletion.conversations
 
     async def delete_all(self, user: UserContext | None) -> int:
         principal_id = owner_id_from_user(user)
         deletion = await self._store.delete_all_conversations(principal_id)
-        await self._reclaim_deleted_session_heads(deletion)
+        self._schedule_reclaim_deleted_session_heads(deletion)
         return deletion.conversations
+
+    def _schedule_reclaim_deleted_session_heads(self, deletion: ConversationDeletion) -> None:
+        """Reclaim removed Session workspace trees asynchronously after PG commits.
+
+        The database rows are already gone and unreachable, and the periodic orphan sweep
+        remains the fallback if the process exits before background disk cleanup finishes.
+        Running disk ``rmtree`` off the HTTP response path keeps single and bulk deletions
+        responsive even when Sessions hold large Agentspace trees.
+        """
+        if self._workspace_heads is None or not deletion.sessions:
+            return
+        task = asyncio.create_task(self._reclaim_deleted_session_heads_bounded(deletion))
+        self._reclaim_tasks.add(task)
+        task.add_done_callback(self._reclaim_tasks.discard)
+
+    async def _reclaim_deleted_session_heads_bounded(self, deletion: ConversationDeletion) -> None:
+        async def _one(owner_id: str, session_id: str) -> None:
+            async with self._reclaim_semaphore:
+                await self._reclaim_session_heads(owner_id, session_id)
+
+        await asyncio.gather(
+            *(_one(session.owner_id, session.session_id) for session in deletion.sessions)
+        )
 
     async def _reclaim_deleted_session_heads(self, deletion: ConversationDeletion) -> None:
         """Remove the head trees of the Sessions this deletion itself removed, and no others.

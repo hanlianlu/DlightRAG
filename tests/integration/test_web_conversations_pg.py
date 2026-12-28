@@ -606,6 +606,7 @@ async def test_the_service_deletes_one_conversation_and_only_its_sessions_head_t
     )
 
     assert await service.delete(user, doomed) is True
+    await service.drain_reclaims()
 
     assert not session_heads_root(tmp_path, owner, doomed).exists()
     for holder, session_id in ((owner, kept), (_OTHER_OWNER, others)):
@@ -613,6 +614,7 @@ async def test_the_service_deletes_one_conversation_and_only_its_sessions_head_t
         assert (tree / "run-1" / "workspace" / "model.py").is_file()
 
     assert await service.delete_all(user) == 1
+    await service.drain_reclaims()
     assert not session_heads_root(tmp_path, owner, kept).exists()
     assert session_heads_root(tmp_path, _OTHER_OWNER, others).is_dir()
 
@@ -1710,3 +1712,43 @@ async def test_a_conversation_is_independent_as_its_newest_turns_run_was_accepte
     # A conversation with no turn has not chosen, and another owner's reads nothing of it.
     assert await independent(untouched) == (False, False)
     assert await _history(store, asked, limit=10, owner=_OTHER_OWNER) is None
+
+
+async def test_delete_conversations_deletes_selected_batch_with_runs_and_ignores_other_owners(
+    store: PGWebConversationStore,
+) -> None:
+    """Batch deletion removes owned conversations and their linked runs atomically in one txn,
+    ignoring foreign and already-missing IDs while leaving unselected conversations intact."""
+    first = await _conversation(store)
+    second = await _conversation(store)
+    survivor = await _conversation(store)
+    other_owner_cid = await _conversation(store, owner=_OTHER_OWNER)
+    missing_cid = str(uuid.uuid4())
+
+    for cid in (first, second, survivor):
+        request = {**_request(f"q-{cid}"), "agent_session_id": cid}
+        submission_id = str(uuid.uuid4())
+        created = await store.create_answer_turn(
+            principal_id=_OWNER,
+            conversation_id=cid,
+            submission_id=submission_id,
+            envelope=_turn_envelope(
+                owner=_OWNER,
+                request=request,
+                submission_id=submission_id,
+                fingerprint=run_request_fingerprint(request),
+            ),
+            run_id=str(uuid.uuid7()),
+            title_hint=None,
+        )
+        assert created is not None
+
+    deletion = await store.delete_conversations(
+        _OWNER,
+        [second, first, first, other_owner_cid, missing_cid],
+    )
+    assert deletion.conversations == 2
+    assert await _history(store, first, limit=10) is None
+    assert await _history(store, second, limit=10) is None
+    assert await _history(store, survivor, limit=10) is not None
+    assert await _history(store, other_owner_cid, limit=10, owner=_OTHER_OWNER) is not None

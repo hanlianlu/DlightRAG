@@ -57,6 +57,7 @@ from dlightrag.engine.agent.tools.files import (
     SpillWriter,
 )
 from dlightrag.engine.ai.capacity import ModelProfile
+from dlightrag.engine.ai.providers.base import usage_counters
 from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.web_sources.service import WebChains
 
@@ -67,6 +68,18 @@ BROWSER = "browser"
 ENVIRONMENT = "environment"
 ARTIFACTS = "artifacts"
 SKILLS = "skills"
+
+
+#: The key of a Run's trace under which stands what its tools billed on model calls of their own.
+TOOL_USAGE: Final = "tool_usage"
+
+
+def bill_tool_usage(trace: dict[str, Any], usage: object) -> None:
+    """Add what a tool's own model call billed to the Run's trace, which the Run's usage takes in:
+    the Session records only the turns of its agents."""
+    total = trace.setdefault(TOOL_USAGE, {})
+    for key, value in (usage_counters(usage) or {}).items():
+        total[key] = total.get(key, 0) + value
 
 
 def stating[T: ToolDeclaration](tool: T, fact: str) -> T:
@@ -436,6 +449,7 @@ __all__ = [
     "EVERY_REQUEST",
     "RESOURCES",
     "NO_FACTS",
+    "TOOL_USAGE",
     "Accepted",
     "Admission",
     "Bound",
@@ -458,5 +472,6 @@ __all__ = [
     "ResolvingModule",
     "ToolGroup",
     "ToolTraits",
+    "bill_tool_usage",
     "stating",
 ]

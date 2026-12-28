@@ -3748,6 +3748,7 @@ async def test_deleting_a_conversation_reclaims_the_head_trees_of_the_session_it
     service = _delivery_service(store, answers_double(), heads)
 
     assert await service.delete(None, _CID) is True
+    await service.drain_reclaims()
 
     from dlightrag.application.access.principal import (
         owner_id_from_user,
@@ -3804,7 +3805,8 @@ async def test_a_reclaim_failure_never_undoes_the_deletion_nor_skips_the_next_se
     service = _delivery_service(store, answers_double(), _FailsOnce())
 
     assert await service.delete_all(None) == 2
-    assert attempted == ["session-1", "session-2"]
+    await service.drain_reclaims()
+    assert sorted(attempted) == ["session-1", "session-2"]
 
 
 async def test_deleting_every_conversation_reclaims_each_session_it_removed_and_no_others() -> None:
@@ -3818,8 +3820,71 @@ async def test_deleting_every_conversation_reclaims_each_session_it_removed_and_
     service = _delivery_service(store, answers_double(), heads)
 
     assert await service.delete_all(None) == 3
+    await service.drain_reclaims()
 
-    assert heads.sessions == [("owner-1", "session-1"), ("owner-1", "session-2")]
+    assert sorted(heads.sessions) == [("owner-1", "session-1"), ("owner-1", "session-2")]
+
+
+async def test_delete_many_returns_before_slow_disk_reclaim_finishes() -> None:
+    """HTTP batch deletion returns as soon as PostgreSQL commits; disk cleanup runs asynchronously."""
+    import asyncio
+
+    cid_a = "00000000-0000-7000-8000-000000000001"
+    cid_b = "00000000-0000-7000-8000-000000000002"
+    store = AsyncMock()
+    store.delete_conversations.return_value = ConversationDeletion(
+        conversations=2, sessions=_gone("owner-1", "session-1", "session-2")
+    )
+    release = asyncio.Event()
+    reclaimed: list[str] = []
+
+    class _SlowReclaimer:
+        async def reclaim_session(self, *, owner_id: str, session_id: str) -> None:
+            del owner_id
+            await release.wait()
+            reclaimed.append(session_id)
+
+        async def read_snapshot_file(self, **_kwargs: Any) -> bytes | None:
+            return None
+
+    service = _delivery_service(store, answers_double(), _SlowReclaimer())
+
+    assert await service.delete_many(None, [cid_a, cid_b]) == 2
+    assert reclaimed == []  # Did not block the caller waiting on disk rmtree.
+
+    release.set()
+    await service.drain_reclaims()
+    assert sorted(reclaimed) == ["session-1", "session-2"]
+
+
+async def test_batch_delete_route_deletes_selected_conversations_and_validates_bounds(
+    conversation_client: AsyncClient,
+    conversation_service: Any,
+) -> None:
+    cid_a = "00000000-0000-7000-8000-000000000001"
+    cid_b = "00000000-0000-7000-8000-000000000002"
+    conversation_service.delete_many = AsyncMock(return_value=2)
+
+    ok = await conversation_client.post(
+        "/web/api/conversations/batch-delete",
+        json={"conversation_ids": [cid_a, cid_b]},
+    )
+    assert ok.status_code == 200
+    assert ok.json() == {"deleted_count": 2}
+    conversation_service.delete_many.assert_awaited_once()
+    assert conversation_service.delete_many.call_args.args[1] == [cid_a, cid_b]
+
+    empty = await conversation_client.post(
+        "/web/api/conversations/batch-delete",
+        json={"conversation_ids": []},
+    )
+    assert empty.status_code == 422
+
+    bad_uuid = await conversation_client.post(
+        "/web/api/conversations/batch-delete",
+        json={"conversation_ids": ["not-a-uuid"]},
+    )
+    assert bad_uuid.status_code == 422
 
 
 async def test_the_empty_conversation_sweep_reclaims_the_sessions_it_removed_for_every_owner() -> (

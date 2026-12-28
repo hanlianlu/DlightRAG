@@ -38,7 +38,8 @@ required_reads:
   `SKILL.md` ([ADR 0046](0046-a-skills-documents-are-its-authors-to-publish.md) bounds the total).
 - **`attestation`**: the verifier entry point the Run is told to run.
 - **`sealed_artifact`** (built-in only, with `attestation`): the one artifact name that may claim to be sealed, the
-  gate script that judges it, and the label for an answer without it (§4).
+  gate script that judges it, the label for an answer without it (§4), and optionally a `reader` brief
+  ([ADR 0138](0138-a-page-a-skill-seals-is-read-before-it-goes-out-by-a-model-that-had-no-part-in-it.md)).
 - **`source_access`**: an optional workspace JSON file under `artifacts/` mirroring the Session's public-source
   reach.
 

@@ -495,17 +495,11 @@ export class DlConversationSidebar extends LightElement {
       if (currentActiveId !== null && ids.includes(currentActiveId)) {
         this.routes?.beforeDeleting();
       }
-      for (const id of ids) {
-        if (signal.aborted) return;
-        const result = await this.handles.conversations.delete(id, signal);
-        if (signal.aborted) return;
-        if (result === 'error') {
-          failedCount += 1;
-        } else {
-          deletedCount += 1;
-          if (id === currentActiveId) activeDeleted = true;
-        }
-      }
+      const {deletedIds, failedIds} = await this.handles.conversations.deleteMany(ids, signal);
+      if (signal.aborted) return;
+      deletedCount = deletedIds.length;
+      failedCount = failedIds.length;
+      activeDeleted = currentActiveId !== null && deletedIds.includes(currentActiveId);
       if (activeDeleted) {
         this.routes?.afterDeleting();
         const fallback = this.handles.conversations.fallbackConversationId;

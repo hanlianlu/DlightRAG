@@ -36,6 +36,7 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
 )
 from dlightrag.engine.agent.tools.files import (
+    MaterializeArgs,
     ReadResourceArgs,
     RenderedReadResourceArgs,
     ViewArgs,
@@ -84,6 +85,16 @@ from tests.unit.conftest import answer_model_profile
 def test_view_rejects_ambiguous_or_legacy_arguments(args):
     with pytest.raises(ValidationError):
         ViewArgs.model_validate(args)
+
+
+def test_an_address_beside_an_id_is_read_as_the_id_by_every_tool_that_takes_a_resource() -> None:
+    both = {"resource_id": "res-a", "url": "https://example.com/a.pdf"}
+    found = [
+        ReadResourceArgs.model_validate(both),
+        ViewArgs.model_validate(both),
+        MaterializeArgs.model_validate({**both, "path": "a.pdf"}),
+    ]
+    assert [(args.resource_id, args.url) for args in found] == [("res-a", None)] * 3
 
 
 @pytest.mark.parametrize(

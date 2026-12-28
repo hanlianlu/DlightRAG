@@ -23,7 +23,9 @@ import asyncio
 import base64
 import binascii
 import codecs
+import html
 import io
+import json
 import os
 import re
 import time
@@ -64,6 +66,12 @@ _MAX_OOXML_EXPANSION_RATIO = 100
 #: The header of an inline XBRL document (a listed company's annual report): contexts, units and hidden facts for a machine,
 #: which the standard has no browser show. It stands before the first page of the report and can be as long as dozens of them.
 _INLINE_XBRL_HEADER = re.compile(rb"<ix:header\b.*?</ix:header\s*>", re.DOTALL | re.IGNORECASE)
+#: The data of a chart of a page that ``html-report`` built (``chart-render/html_report.py``): a script the browser draws.
+_REPORT_CHART = re.compile(
+    rb'<script type="application/json" id="chart-[^"]+">(.*?)</script>', re.DOTALL
+)
+#: The rows a chart is told in at the most: of a longer one, a price a week for years, one in so many and the last.
+_CHART_ROWS = 24
 #: One conversion's budget, shared across preflight, candidate and (at most one)
 #: fallback. It is an adoption/start-work deadline, not a native thread kill.
 MAX_CONVERSION_SECONDS = 120.0
@@ -260,10 +268,34 @@ def _convert_sync(
         return _convert_anydoc(content, route, budget, charset)
     if route.mimetype == "text/html":
         content = _INLINE_XBRL_HEADER.sub(b"", content)
+        content = _REPORT_CHART.sub(_chart_table, content)
     budget.check()
     result = _convert_markitdown(content, route, charset)
     budget.check()
     return result
+
+
+def _chart_table(chart: re.Match[bytes]) -> bytes:
+    """A built report's chart as a table, its title over the figures its tooltip shows at each point, so that who reads the
+    page's words reads what it draws. Nothing where its data is not the builder's."""
+    try:
+        data = json.loads(chart[1])
+        title = data["option"].get("title") or {}
+        points = [(str(at), dict(shown)) for at, *shown in data.get("tips") or ()]
+    except KeyError, TypeError, ValueError, AttributeError:
+        return b""
+    step = -(-len(points) // _CHART_ROWS) or 1
+    kept = points[::-step][::-1]
+    names = list(dict.fromkeys(name for _, shown in kept for name in shown))
+    rows = [["", *names], *([at, *(shown.get(name, "") for name in names)] for at, shown in kept)]
+    heading = ", ".join(str(part) for part in (title.get("text"), title.get("subtext")) if part)
+    if step > 1:
+        heading += f" ({len(points)} points, one in {step})"
+    body = "".join(
+        f"<tr>{''.join(f'<td>{html.escape(str(cell))}</td>' for cell in row)}</tr>" for row in rows
+    )
+    table = f"<table>{body}</table>" if points else ""
+    return f"<p>{html.escape(heading)}</p>{table}".encode()
 
 
 def _load_anydoc() -> ModuleType:

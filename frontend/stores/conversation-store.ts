@@ -1,11 +1,14 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import {
+  BATCH_DELETE_CONVERSATIONS_MAX,
   deleteAllConversations,
   deleteConversation,
+  deleteConversations,
   getConversationHistory,
   listConversations,
   renameConversation,
+  type BatchDeleteConversationsResult,
   type ConversationCommand,
   type ConversationMessage,
   type ConversationHistory,
@@ -37,6 +40,10 @@ export interface ConversationApi {
     signal?: AbortSignal,
   ): Promise<ConversationSummary>;
   delete(conversationId: string, signal?: AbortSignal): Promise<void>;
+  deleteMany?(
+    conversationIds: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<BatchDeleteConversationsResult>;
   deleteAll(signal?: AbortSignal): Promise<void>;
 }
 
@@ -45,6 +52,7 @@ const browserConversationApi: ConversationApi = {
   history: getConversationHistory,
   rename: renameConversation,
   delete: deleteConversation,
+  deleteMany: deleteConversations,
   deleteAll: deleteAllConversations,
 };
 
@@ -417,6 +425,74 @@ export class ConversationStore extends Store {
     });
   }
 
+  async deleteMany(
+    conversationIds: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<{readonly deletedIds: readonly string[]; readonly failedIds: readonly string[]}> {
+    const uniqueIds = [...new Set(conversationIds)];
+    if (uniqueIds.length === 0) return {deletedIds: [], failedIds: []};
+    return this.#runMutation(async () => {
+      const targetSet = new Set(uniqueIds);
+      if (this.#activeConversationId !== null && targetSet.has(this.#activeConversationId)) {
+        this.#abortView();
+      }
+      const deletedIds: string[] = [];
+      const failedIds: string[] = [];
+      const batchDelete = this.#api.deleteMany;
+      if (batchDelete) {
+        for (let start = 0; start < uniqueIds.length; start += BATCH_DELETE_CONVERSATIONS_MAX) {
+          if (signal?.aborted) break;
+          const chunk = uniqueIds.slice(start, start + BATCH_DELETE_CONVERSATIONS_MAX);
+          try {
+            await batchDelete(chunk, signal);
+            deletedIds.push(...chunk);
+          } catch (error) {
+            if (isAbortError(error) || signal?.aborted) break;
+            failedIds.push(...chunk);
+          }
+        }
+      } else {
+        for (const id of uniqueIds) {
+          if (signal?.aborted) break;
+          try {
+            await this.#api.delete(id, signal);
+            deletedIds.push(id);
+          } catch (error) {
+            if (isAbortError(error) || signal?.aborted) break;
+            if (this.#isMissing(error)) {
+              deletedIds.push(id);
+            } else {
+              failedIds.push(id);
+            }
+          }
+        }
+      }
+      if (deletedIds.length > 0) {
+        const deletedSet = new Set(deletedIds);
+        const before = this.#conversations.length;
+        this.#conversations = this.#conversations.filter(
+          (item) => !deletedSet.has(item.conversationId),
+        );
+        for (const id of deletedIds) {
+          this.#historyCache.delete(id);
+          this.#unloadedCommands.delete(id);
+        }
+        if (this.#conversations.length !== before) {
+          this.#listRevision += 1;
+          this.changed();
+        }
+        if (this.#activeConversationId !== null && deletedSet.has(this.#activeConversationId)) {
+          this.#abortView();
+          this.#history = null;
+          this.#olderMessages.reset(null);
+          this.#viewState = 'unavailable';
+          this.#publishView();
+        }
+      }
+      return {deletedIds, failedIds};
+    }, {deletedIds: [], failedIds: uniqueIds});
+  }
+
   async deleteAll(signal?: AbortSignal): Promise<ConversationMutationResult> {
     return this.#mutate(async () => {
       this.#abortView();
@@ -450,10 +526,8 @@ export class ConversationStore extends Store {
     }
   }
 
-  async #mutate(
-    operation: () => Promise<ConversationMutationResult>,
-  ): Promise<ConversationMutationResult> {
-    if (this.#mutationPending) return 'error';
+  async #runMutation<T>(operation: () => Promise<T>, onBusy: T): Promise<T> {
+    if (this.#mutationPending) return onBusy;
     this.#mutationPending = true;
     this.changed();
     try {
@@ -462,6 +536,12 @@ export class ConversationStore extends Store {
       this.#mutationPending = false;
       this.changed();
     }
+  }
+
+  async #mutate(
+    operation: () => Promise<ConversationMutationResult>,
+  ): Promise<ConversationMutationResult> {
+    return this.#runMutation(operation, 'error');
   }
 
   #publishView(): void {

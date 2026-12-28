@@ -758,6 +758,9 @@ class WebConversationStore(Protocol):
     async def delete_conversation(
         self, principal_id: str, conversation_id: str
     ) -> ConversationDeletion: ...
+    async def delete_conversations(
+        self, principal_id: str, conversation_ids: Sequence[str]
+    ) -> ConversationDeletion: ...
     async def delete_all_conversations(self, principal_id: str) -> ConversationDeletion: ...
     async def history_page(
         self,

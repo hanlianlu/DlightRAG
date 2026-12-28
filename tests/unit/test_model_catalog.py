@@ -48,7 +48,12 @@ _GEMINI_LEVELS = {
 }
 # OpenRouter documents no xhigh for Gemini, so the routed entry stays at high.
 _GEMINI_ROUTER_LEVELS = {**_GEMINI_LEVELS, "xhigh": None}
-_GEMINI_HELIUM_LEVELS = {**_GEMINI_LEVELS, "minimal": "minimal"}
+_GEMINI_HELIUM_LEVELS = {
+    **_GEMINI_LEVELS,
+    "minimal": "minimal",
+    "low": "medium",
+    "max": "xhigh",
+}
 _GEMINI_HELIUM_ROUTER_LEVELS = {**_GEMINI_ROUTER_LEVELS, "minimal": "minimal"}
 _KIMI_LEVELS = {
     "off": None,

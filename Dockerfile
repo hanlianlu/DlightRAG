@@ -104,7 +104,7 @@ RUN npm ci --omit=dev --no-audit --no-fund \
     && cp node_modules/echarts/LICENSE node_modules/echarts/NOTICE node_modules/echarts/licenses/LICENSE-d3 /out/licenses/ \
     && cp node_modules/zrender/LICENSE /out/licenses/LICENSE-zrender
 COPY chart-render/echarts_render.py chart-render/html_report.py chart-render/ssr.cjs chart-render/theme.js chart-render/theme.json chart-render/palette.json /out/
-COPY chart-render/report/core.js chart-render/report/runtime.js chart-render/report/report.css chart-render/report/preview.cjs /out/report/
+COPY chart-render/report/core.js chart-render/report/explore.js chart-render/report/runtime.js chart-render/report/report.css chart-render/report/preview.cjs /out/report/
 RUN chmod 755 /out/echarts_render.py /out/html_report.py
 
 # The font set (OFL-1.1) charts and documents draw in: Noto Sans SC, JP and KR for those scripts,

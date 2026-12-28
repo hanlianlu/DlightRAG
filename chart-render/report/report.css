@@ -61,8 +61,8 @@
      prose may run where a container asks for it (`[data-measure]`): about forty Chinese characters, which are one em
      each, and for a script of narrower letters the em count that holds about as many characters. A table and a figure
      are not prose and keep the whole column. The section index (`[data-index]`) is a rail of `--index-width` and
-     `--index-gap` beside the column where the screen is wide enough to leave the column as wide as it was, and a
-     strip under the tabs where it is not. */
+     `--index-gap` beside the column where the screen leaves room for both, and a strip under the tabs where it does
+     not. */
   --report-width: 1120px;
   --kpi-width: 150px;
   --kpi-width-wide: 12rem;
@@ -327,7 +327,7 @@ main {
 
 /* A line of prose in a container that holds a measure. A rule here names no table, figure or card: prose in one of
    those is not a direct line of the container's text. */
-[data-measure] :is(p, ul, ol, dl, .callout):not(:where(.table-wrap, .kpi, figure, .timeline, .tabs, .slicer-bar, .page-index) *, .timeline) {
+[data-measure] :is(p, ul, ol, dl, .callout):not(:where(.table-wrap, .kpi, figure, .timeline, .tabs, .slicer-bar, .page-index) *, .timeline, .chain) {
   max-width: var(--measure);
 }
 
@@ -377,7 +377,9 @@ figure.chart,
   padding: 14px 16px;
 }
 
-.kpi span {
+/* The label is the card's own line: a span inside a figure or the line under it (a marked source, a change) is that
+   line's text. */
+.kpi > span {
   color: var(--color-text-muted);
   font-size: var(--font-size-detail);
   order: -1;
@@ -646,8 +648,8 @@ figure.chart[data-profile='narrow'] .chart-title {
   scroll-margin-top: calc(var(--stack, 0px) + 16px);
 }
 
-/* The rail is for a screen wide enough to leave the column as wide as it is without one, which the runtime decides
-   once, in one place (`RAIL_QUERY`: the column, the rail and the gap between them, and the gutters), and says in
+/* The rail is for a screen that leaves a column wide enough for the tables beside it, which the runtime decides
+   once, in one place (`RAIL_QUERY`: that column, the rail and the gap between them, and the gutters), and says in
    `data-indexed` on the report and `data-form` on each index. The stylesheet follows the attribute and states no
    breakpoint of its own. */
 .report[data-indexed='rail'] {
@@ -1571,6 +1573,655 @@ table[data-whatif] tr[data-current] td {
   padding-left: 12px;
 }
 
+/* ---- explore: the reader's numbers, and what they come to (`[data-explore]`, built by the runtime) ------------- */
+
+/* The block is no card of its own: the runtime gives it `.explore` once it has built, so that without script it takes no
+   room, and an author sets it in a `.card` under the chart it moves, where a hairline parts the two. */
+.explore {
+  container-type: inline-size;
+  margin: 1rem 0;
+}
+
+.card > * + .explore {
+  border-top: 1px solid var(--color-divider);
+  margin-top: 16px;
+  padding-top: 16px;
+}
+
+/* A chart in the same card as the reader's numbers is part of that card, not a card inside it. */
+.card:has(> .explore) > figure.chart {
+  background: transparent;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.explore-head {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.report .explore-head h3 {
+  margin: 0;
+}
+
+.explore-head small {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-detail);
+  font-weight: 400;
+  margin-left: 8px;
+}
+
+.explore-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.explore-setting {
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-control);
+  color: var(--color-text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--font-size-detail);
+  line-height: 1.35;
+  min-height: 36px;
+  padding: 6px 14px;
+}
+
+.explore-setting:hover:enabled {
+  border-color: var(--color-border-strong);
+}
+
+/* A setting that has nothing to reach from where the reader stands. */
+.explore-setting:disabled {
+  background: transparent;
+  border: 1px dashed var(--color-border-strong);
+  color: var(--color-text-muted);
+  cursor: default;
+}
+
+.explore-inputs {
+  display: grid;
+  gap: 20px 24px;
+  align-items: end; /* the sliders of a row stand level, whichever of their names takes two lines */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); /* the report's four stand side by side */
+  margin-top: 14px;
+}
+
+.explore-input {
+  --thumb: 20px;
+}
+
+.explore-label {
+  color: var(--color-text-secondary);
+  display: block;
+  font-size: var(--font-size-detail);
+}
+
+.explore-level {
+  color: var(--color-text-primary);
+  display: block;
+  font-size: 1.1875rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.explore-ends {
+  color: var(--color-text-muted);
+  display: flex;
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+  gap: 8px;
+  justify-content: space-between;
+  line-height: 1.45;
+  margin-top: -6px;
+}
+
+.explore-ends > span {
+  max-width: 48%;
+}
+
+.explore-ends > span:last-child {
+  text-align: right;
+}
+
+.explore-ends b,
+.explore-ends small {
+  display: block;
+  font-size: inherit;
+}
+
+.report .explore-ends b {
+  color: var(--color-text-secondary);
+}
+
+.report .explore-say {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-detail);
+  line-height: 1.55;
+  margin: 8px 0 0;
+  min-height: 3.1em; /* two lines, so that what follows does not move as the line under a slider changes */
+}
+
+/* A control with no line to say keeps no room for one. */
+.report .explore-say:empty {
+  margin: 0;
+  min-height: 0;
+}
+
+.explore-figures {
+  border-top: 1px solid var(--color-divider);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 44px;
+  margin-top: 18px;
+  padding-top: 14px;
+}
+
+.explore-figure span {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-detail);
+}
+
+.explore-figure b {
+  display: block;
+  font-size: 1.5rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+}
+
+.explore-bar {
+  font-size: var(--font-size-caption);
+  margin-top: 10px;
+}
+
+.report .explore-note {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-detail);
+  line-height: 1.55;
+  margin: 8px 0 0;
+}
+
+/* What a button or a dragged point changed, said to a screen reader; a slider says it itself. */
+.report .explore-status {
+  clip-path: inset(50%);
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  position: absolute;
+  width: 1px;
+}
+
+@container (max-width: 35rem) {
+  .explore-actions {
+    margin-left: 0;
+  }
+
+  .explore-figures {
+    column-gap: 24px;
+  }
+
+  .report .explore-say {
+    min-height: 0;
+  }
+}
+
+/* On a phone the figures stand above the sliders (the runtime seats them there) and stay under the sticky bars while the
+   card is on screen. A sticky box stays only within its parent, so there the block gives the card its parts, and the card
+   is what its narrow rules are asked of. */
+@media screen and (max-width: 719px) {
+  .card:has(> .explore) {
+    container-type: inline-size;
+  }
+
+  .card > .explore {
+    display: contents;
+  }
+
+  .card > * + .explore > .explore-head {
+    border-top: 1px solid var(--color-divider);
+    margin-top: 16px;
+    padding-top: 16px;
+  }
+
+  .card > .explore + * {
+    margin-top: 1rem;
+  }
+
+  .explore-figures {
+    background: var(--color-bg-surface);
+    border-bottom: 1px solid var(--color-divider);
+    padding-block: 8px;
+    position: sticky;
+    top: var(--stack, 0px);
+    z-index: 3;
+  }
+
+  .explore-figure b {
+    font-size: 1.25rem;
+  }
+}
+
+/* The handle over a point of a chart the reader moves: a ring, a wider area a finger finds, and the page's focus ring. */
+.explore-handled {
+  position: relative;
+}
+
+.explore-handle {
+  background: transparent;
+  border: 2px solid var(--color-text-primary);
+  border-radius: 50%;
+  cursor: grab;
+  height: 22px;
+  padding: 0;
+  position: absolute;
+  touch-action: none;
+  transform: translate(-50%, -50%);
+  width: 22px;
+  z-index: 2;
+}
+
+.explore-handle::before {
+  content: '';
+  inset: -11px;
+  position: absolute;
+}
+
+.explore-handle:active {
+  cursor: grabbing;
+}
+
+/* ---- bar charts: a value against two lines, and a tornado ------------------------------------------------------ */
+
+/* `table.bars` is static markup the page's author writes (the explore block's bar above is one row of the same plot); no
+   script draws it, so it prints and reads without one. Every position is a percentage of the plot, given as a custom
+   property on the element it places:
+   - `caption`: `strong` the title, `small` the unit, `p.legend` holding a `span` a key with `i[data-key="own|changed|price"]`.
+   - `thead th.plot`: `span.mark[data-line="own|price"][data-side="start|end"]` (`--at`), the name of a line with its
+     figure in `b`, ending at the line (`start`) or starting at it (`end`), whichever side has room.
+   - `tbody tr`: `tr.own` the report's own row (the forecast's colour), `tr.group` a group's name; in the first cell `b`
+     the assumption, `em` a muted word, `small` the line beneath.
+   - `td.plot`: `i.tick` (`--at`), `i.line[data-line="own|price"]` (`--at`), `i.bar` (`--from`, `--to`), `span.value`
+     (`--at`, the end of the bar). A tornado (`table.bars[data-kind="range"]`, two cells a row) has `i.bar[data-side="low|high"]`
+     either side of the own line and `span.end[data-end="low|high"]` (`--at`) holding the value in `b` and its level after.
+   - `tfoot td.plot.ticks`: `span` (`--at`) a tick's label.
+   The plot keeps room past its ends for what is written there, so a scale may end at its longest bar. */
+
+table.bars,
+.explore-bar {
+  --bar-neutral: color-mix(in srgb, var(--color-text-muted) 55%, var(--color-bg-surface));
+  --bar-low: color-mix(in srgb, var(--color-text-muted) 45%, var(--color-bg-surface));
+  --bar-high: color-mix(in srgb, var(--color-text-muted) 80%, var(--color-bg-surface));
+  --ink-own: color-mix(in srgb, var(--tone-1) calc(100% - var(--tone-ink)), var(--color-text-primary));
+  --ink-price: color-mix(in srgb, var(--tone-5) calc(100% - var(--tone-ink)), var(--color-text-primary));
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact; /* a bar and a line are what the chart says */
+}
+
+table.bars {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-card);
+  display: block;
+  font-size: var(--font-size-detail);
+  font-variant-numeric: tabular-nums;
+  margin: 1rem 0;
+  padding: 16px 18px;
+}
+
+table.bars :is(caption, thead, tbody, tfoot) {
+  display: block;
+}
+
+table.bars tr {
+  column-gap: 20px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.6fr) 4.5rem;
+}
+
+table.bars[data-kind='range'] tr {
+  grid-template-columns: minmax(0, 0.62fr) minmax(0, 2fr);
+}
+
+table.bars :is(th, td) {
+  font-weight: 400;
+  padding: 0;
+  text-align: left;
+}
+
+table.bars caption {
+  color: var(--color-text-muted);
+  margin-bottom: 14px;
+  text-align: left;
+}
+
+table.bars caption strong {
+  color: var(--color-text-primary);
+  font-size: 1rem;
+}
+
+table.bars caption small {
+  font-size: var(--font-size-detail);
+  margin-left: 6px;
+}
+
+table.bars .legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 4px 0 0;
+}
+
+table.bars .legend i {
+  display: inline-block;
+  margin-right: 6px;
+  vertical-align: -1px;
+}
+
+table.bars .legend i:is([data-key='changed'], [data-key='own']) {
+  background: var(--bar-neutral);
+  border-radius: 2px;
+  height: 10px;
+  width: 16px;
+}
+
+table.bars .legend i[data-key='own'] {
+  background: var(--tone-1);
+}
+
+table.bars .legend i[data-key='price'] {
+  border-left: 2px solid var(--tone-5);
+  height: 13px;
+}
+
+/* The first cell of a row: the assumption, a muted word and the line beneath it. */
+table.bars tr > :first-child {
+  align-self: center;
+  padding: 9px 0;
+}
+
+table.bars :is(th, td) b {
+  font-size: 0.875rem;
+}
+
+table.bars tbody th em {
+  color: var(--color-text-muted);
+  font-style: normal;
+  margin-left: 7px;
+  white-space: nowrap;
+}
+
+table.bars tbody th small {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-detail);
+  line-height: 1.5;
+}
+
+table.bars tr > :nth-child(3) {
+  align-self: center;
+  color: var(--color-text-secondary);
+  text-align: right;
+}
+
+table.bars thead tr > :nth-child(3) {
+  align-self: end;
+  color: var(--color-text-muted);
+  padding-bottom: 4px;
+}
+
+table.bars tr.group > :first-child {
+  color: var(--color-accent-text);
+  font-weight: 600;
+  padding: 16px 0 4px;
+}
+
+/* A plot is one grid area that all its marks share, each placed by a margin in percent of it: in the flow, not
+   positioned, since paginated printing misplaces positioned children of a grid cell. The columns beside that area are
+   the room for the values written past a plot's ends. Ticks and lines are behind the bars, and every word is in front
+   of them. */
+:is(table.bars, .explore-bar) .plot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+:is(table.bars, .explore-bar) .plot > * {
+  grid-area: 1 / 1 / 2 / 2;
+}
+
+table.bars .plot {
+  grid-template-columns: minmax(0, 1fr) 4rem;
+}
+
+table.bars[data-kind='range'] .plot {
+  grid-template-columns: 4rem minmax(0, 1fr) 4rem;
+}
+
+table.bars[data-kind='range'] .plot > * {
+  grid-area: 1 / 2 / 2 / 3;
+}
+
+table.bars tbody .plot {
+  min-height: 40px;
+}
+
+table.bars tr.group .plot,
+.explore-bar .plot {
+  min-height: 34px;
+}
+
+:is(table.bars, .explore-bar) .plot i:is(.tick, .line) {
+  justify-self: start;
+  margin-left: var(--at);
+  width: 0;
+}
+
+:is(table.bars, .explore-bar) .plot i.tick {
+  border-left: 1px solid var(--color-divider);
+}
+
+:is(table.bars, .explore-bar) .plot i.line {
+  margin-left: calc(var(--at) - 1px);
+  z-index: 1;
+}
+
+:is(table.bars, .explore-bar) .plot i.line[data-line='own'] {
+  border-left: 2px dashed var(--tone-1);
+}
+
+:is(table.bars, .explore-bar) .plot i.line[data-line='price'] {
+  border-left: 2px solid var(--tone-5);
+}
+
+:is(table.bars, .explore-bar) .plot i.bar {
+  align-self: center;
+  background: var(--bar-neutral);
+  border-radius: 0 4px 4px 0;
+  height: 16px;
+  justify-self: start;
+  margin-left: var(--from, 0%);
+  width: calc(var(--to) - var(--from, 0%));
+  z-index: 2;
+}
+
+:is(table.bars tr.own, .explore-bar) .plot i.bar {
+  background: var(--tone-1);
+}
+
+table.bars .plot i.bar[data-side] {
+  height: 14px;
+}
+
+table.bars .plot i.bar[data-side='low'] {
+  background: var(--bar-low);
+  border-radius: 4px 0 0 4px;
+}
+
+table.bars .plot i.bar[data-side='high'] {
+  background: var(--bar-high);
+}
+
+table.bars .plot :is(.value, .end) {
+  align-self: center;
+  background: var(--color-bg-surface);
+  border-radius: 3px;
+  justify-self: start;
+  line-height: 1.35;
+  white-space: nowrap;
+  z-index: 3;
+}
+
+table.bars .plot .value {
+  color: var(--color-text-primary);
+  font-weight: 600;
+  margin-left: var(--at);
+  padding: 0 5px 0 7px;
+}
+
+table.bars .plot .end {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
+}
+
+table.bars .plot .end[data-end='low'] {
+  justify-self: end;
+  margin-right: calc(100% - var(--at));
+  padding-right: 8px;
+  text-align: right;
+}
+
+table.bars .plot .end[data-end='high'] {
+  margin-left: var(--at);
+  padding-left: 8px;
+}
+
+table.bars .plot .end b {
+  display: block;
+}
+
+/* The row that names the lines above the plot. */
+table.bars thead .plot,
+.explore-bar .plot.head {
+  min-height: 42px;
+}
+
+.explore-bar .plot.head[data-stacked] {
+  min-height: 82px;
+}
+
+:is(table.bars, .explore-bar) .plot .mark {
+  align-self: end;
+  font-size: var(--font-size-caption);
+  line-height: 1.35;
+  margin-bottom: 4px;
+  white-space: nowrap;
+}
+
+.explore-bar .plot .mark[data-raised] {
+  margin-bottom: 44px;
+}
+
+.explore-bar .plot .mark > * {
+  display: block;
+}
+
+table.bars .plot .mark b {
+  display: block;
+}
+
+:is(table.bars, .explore-bar) .plot .mark[data-side='start'] {
+  justify-self: end;
+  margin-right: calc(100% - var(--at));
+  padding-right: 7px;
+  text-align: right;
+}
+
+/* A name to the left of its line never runs out of the plot's own left edge, which on a phone is the card's. The runtime
+   moves a name of its own bar to the other side instead. */
+table.bars .plot .mark[data-side='start'] {
+  justify-self: safe end;
+}
+
+:is(table.bars, .explore-bar) .plot .mark[data-side='end'] {
+  justify-self: start;
+  margin-left: var(--at);
+  padding-left: 7px;
+}
+
+:is(table.bars, .explore-bar) .plot .mark[data-line='own'] {
+  color: var(--ink-own);
+}
+
+:is(table.bars, .explore-bar) .plot .mark[data-line='price'] {
+  color: var(--ink-price);
+}
+
+:is(table.bars, .explore-bar) .plot .mark b {
+  color: inherit;
+}
+
+/* The labels of the ticks: each shifted by its own place, so that the first starts at the plot and the last ends at it. */
+:is(table.bars, .explore-bar) .plot.ticks {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
+  min-height: 22px;
+}
+
+:is(table.bars, .explore-bar) .plot.ticks span {
+  align-self: start;
+  justify-self: start;
+  margin: 4px 0 0 var(--at);
+  translate: calc(-1 * var(--at)) 0;
+  white-space: nowrap;
+}
+
+/* On a phone the first cell takes the whole row above the plot. */
+@media screen and (max-width: 719px) {
+  table.bars {
+    padding: 14px;
+  }
+
+  table.bars tr {
+    column-gap: 10px;
+    grid-template-columns: minmax(0, 1fr) 3.75rem;
+  }
+
+  table.bars[data-kind='range'] tr {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  table.bars tr > :first-child {
+    grid-column: 1 / -1;
+  }
+
+  table.bars tbody tr > :first-child {
+    padding-bottom: 0;
+  }
+
+  table.bars :is(thead, tfoot) tr > :first-child,
+  table.bars tr.group > :not(:first-child) {
+    display: none;
+  }
+
+  table.bars tbody .plot {
+    min-height: 34px;
+  }
+
+  table.bars[data-kind='range'] tbody .plot {
+    min-height: 48px;
+  }
+}
+
 /* ---- print and motion --------------------------------------------------------------------------- */
 
 @media print {
@@ -1582,8 +2233,19 @@ table[data-whatif] tr[data-current] td {
   .slicer-bar,
   .slicer-reset,
   .page-index,
-  .source-pop {
+  .source-pop,
+  .explore-actions,
+  .explore-handle {
     display: none !important;
+  }
+
+  .explore-inputs {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  table.bars tr {
+    break-inside: avoid;
   }
 
   .src-open {
@@ -1596,6 +2258,13 @@ table[data-whatif] tr[data-current] td {
 
   .report[data-indexed] [data-page].has-index {
     display: block;
+  }
+
+  /* A drawing made for the screen is no wider on paper than what holds it: one that were would widen the whole page it is
+     laid out on, and set side by side charts that have no room to be. */
+  .chart-body > div,
+  .chart-body svg {
+    max-width: 100%;
   }
 
   figure.chart,
@@ -1623,5 +2292,1024 @@ table[data-whatif] tr[data-current] td {
     animation: none !important;
     scroll-behavior: auto !important;
     transition: none !important;
+  }
+}
+
+/* ---- a research report that argues: its header, its text, its sources and its exhibits ------------------------- */
+
+/* What a report made of a company's facts, figures and sources needs beyond the cards, tables and charts above:
+   the markets side by side, facts with a hairline between them, a citation that reads as a small button, an exhibit with the
+   line that reads it and where its figures come from, and the blocks of its argument. Positions are the fragment's;
+   every colour is a token. */
+
+/* A figure of the header breaks only between its words: a number stays with its sign and its word (`以下`) whole. */
+.report .kpis[data-report='readings'] .kpi b {
+  font-size: clamp(1.3125rem, 0.9rem + 1.8vw, 1.625rem);
+  word-break: keep-all;
+}
+
+.report .lead {
+  color: var(--color-text-secondary);
+  font-size: 1.0625rem;
+  line-height: 1.6;
+}
+
+/* Topics side by side where each has room to be read: two or three to a row, and one column on a phone. */
+.columns {
+  column-gap: 32px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.columns[data-columns='2'] {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+}
+
+.columns[data-columns='3'] {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+}
+
+/* The same questions of several markets side by side, a column each, the questions level across them; a narrow page
+   reads one market after another. */
+.compare {
+  column-gap: 24px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  margin: 1rem 0 1.5rem;
+}
+
+.compare > div {
+  display: grid;
+  grid-row: span var(--rows);
+  grid-template-rows: subgrid;
+}
+
+.report .compare h3 {
+  align-self: end;
+  border-bottom: 2px solid var(--color-divider);
+  margin: 1rem 0 0;
+  padding-bottom: 8px;
+}
+
+.compare > div > div {
+  border-top: 1px solid var(--color-divider);
+  padding: 10px 0;
+}
+
+.compare h3 + div {
+  border-top: 0;
+}
+
+.compare small {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-detail);
+}
+
+.report .compare p {
+  margin: 2px 0 0;
+}
+
+.report ul.facts {
+  list-style: none;
+  padding-left: 0;
+}
+
+.report ul.facts > li {
+  border-top: 1px solid var(--color-divider);
+  margin: 0;
+  padding: 8px 0;
+}
+
+.report ul.facts[data-columns='2'] {
+  column-gap: 32px;
+  columns: 2 22rem;
+  max-width: none;
+}
+
+.report ul.facts[data-columns='2'] > li {
+  break-inside: avoid;
+}
+
+/* A citation: the document's short name as a small button after the sentence that rests on it. */
+/* A rule's standing beside its name. */
+.report small.tag {
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-pill);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
+  font-weight: 400;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.report .src.doc {
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--color-text-muted);
+  display: inline-block;
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  line-height: 1.5;
+  margin-inline: 3px;
+  max-width: min(100%, 22em);
+  padding: 0 7px;
+  vertical-align: 0.08em;
+  white-space: nowrap;
+}
+
+/* The marks that close after a document's button stay on its line. */
+.report .held {
+  white-space: nowrap;
+}
+
+.report .held > .src.doc {
+  max-width: min(100% - 2em, 22em);
+}
+
+/* A long name is cut here and read whole in its popover; `clip` keeps the line's baseline, where `hidden` would not. */
+.report .src.doc > .src-open {
+  border-radius: var(--radius-pill);
+  display: block;
+  max-width: 100%;
+  overflow: clip;
+  padding: 0;
+  text-decoration: none;
+  text-overflow: ellipsis;
+}
+
+.report .src.doc:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+/* A document's address is read in its popover on screen and printed on paper. */
+.report .address {
+  display: none;
+}
+
+.report .sr-only {
+  clip-path: inset(50%);
+  height: 1px;
+  overflow: hidden;
+  position: absolute;
+  white-space: nowrap;
+  width: 1px;
+}
+
+/* A table of a report read top to bottom is shown whole: a statement is not read through a window. */
+.table-wrap:has(> table[data-whole]) {
+  max-height: none;
+}
+
+/* A statement's total and the figures given beneath it. */
+.report tr.sum > td {
+  border-top: 1px solid var(--color-border-strong);
+  color: var(--color-text-primary);
+  font-weight: 600;
+}
+
+.report tr.dim > td {
+  color: var(--color-text-muted);
+}
+
+@media screen and (max-width: 719px) {
+  .report .table-wrap[data-rows] tbody tr.sum td {
+    border-top: 0;
+  }
+
+  .report .table-wrap[data-rows] tbody tr.sum {
+    border-color: var(--color-border-strong);
+  }
+}
+
+@media print {
+  .report .address {
+    color: var(--color-text-muted);
+    display: block;
+    font-size: var(--font-size-caption);
+  }
+
+  .compare > div > div {
+    break-inside: avoid;
+  }
+
+  .report .src.doc {
+    border-color: var(--color-border-subtle);
+    max-width: none;
+    white-space: normal;
+  }
+}
+
+/* ---- an exhibit: a chart or a table, the line that reads it and where its figures come from ---------------------- */
+
+figure.exhibit {
+  font-variant-numeric: tabular-nums;
+}
+
+figure.exhibit:not(.chart) {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-card);
+  margin: 1rem 0;
+  min-width: 0;
+  padding: 16px;
+}
+
+/* The panels of an exhibit in two units stand one above the other in its card. */
+figure.exhibit > figure {
+  margin: 0;
+}
+
+figure.exhibit > figure ~ figure {
+  margin-top: 12px;
+}
+
+/* A table stands in its exhibit's card, not in one of its own, and is read whole. */
+figure.exhibit > .table-wrap {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  margin: 0;
+  max-height: none;
+}
+
+figure.exhibit .table-wrap th,
+figure.exhibit .table-wrap td {
+  padding: 8px 10px;
+}
+
+figure.exhibit .table-wrap th:first-child,
+figure.exhibit .table-wrap td:first-child {
+  padding-left: 0;
+}
+
+figure.exhibit .table-wrap th:last-child,
+figure.exhibit .table-wrap td:last-child {
+  padding-right: 0;
+}
+
+figure.exhibit .table-wrap thead th {
+  white-space: normal;
+}
+
+figure.exhibit .table-wrap thead th.num {
+  white-space: normal;
+}
+
+.report figure.exhibit .reading {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-detail);
+  line-height: 1.6;
+  margin: 12px 0 0;
+}
+
+.report .basis {
+  margin-top: 8px;
+}
+
+.report .basis summary {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+}
+
+.report .basis p {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
+  line-height: 1.6;
+  margin: 4px 0 0;
+}
+
+/* A column of the forecast and one of the price are told apart by their ink as by their head. */
+.report :is(th, td)[data-ink='forecast'] {
+  color: color-mix(in srgb, var(--tone-1) calc(100% - var(--tone-ink)), var(--color-text-primary));
+}
+
+.report :is(th, td)[data-ink='price'] {
+  color: color-mix(in srgb, var(--tone-5) calc(100% - var(--tone-ink)), var(--color-text-primary));
+}
+
+.report td[data-ink] {
+  font-weight: 600;
+}
+
+/* A table of words wraps in every cell but a figure's, between its words and not inside them (`break-word` still
+   breaks a word no column could hold), and its first column keeps room for a name. */
+.report table.words :is(th, td) {
+  overflow-wrap: break-word;
+  white-space: normal;
+}
+
+.report table.words :is(.num, .label) {
+  white-space: nowrap;
+}
+
+/* A short head of a table of words (a mark, a rank, a day's move) is not broken by the character: four of them, and the
+   cell's own padding. */
+.report table.words th {
+  min-width: calc(4.2em + 22px);
+}
+
+.report time[datetime] {
+  white-space: nowrap;
+}
+
+.report .line {
+  display: block;
+}
+
+.report table.words td:first-child {
+  color: var(--color-text-primary);
+  font-weight: 600;
+  min-width: 7.5em;
+}
+
+/* The row the reader's case is in, and the name of the rows under it. */
+.report tr.mine > td {
+  background: color-mix(in srgb, var(--tone-1) 12%, transparent);
+  color: var(--color-text-primary);
+}
+
+.report tr.group > td {
+  color: var(--color-accent-text);
+  font-weight: 600;
+  padding-top: 16px;
+}
+
+@media screen and (max-width: 719px) {
+  .report .table-wrap[data-rows] tbody tr.mine {
+    background: color-mix(in srgb, var(--tone-1) 10%, var(--color-bg-surface));
+  }
+
+  .report .table-wrap[data-rows] tbody tr.mine > td {
+    background: transparent;
+  }
+
+  .report :where(figure.exhibit) .table-wrap[data-rows] tbody tr {
+    background: var(--color-bg-base);
+    padding: 4px 12px;
+  }
+
+  .report figure.exhibit .table-wrap[data-rows] tbody tr td {
+    padding-inline: 0;
+  }
+
+  /* A row's name under an unnamed column is the card's title. */
+  .report .table-wrap[data-rows] tbody tr td[data-label=''] {
+    display: block;
+  }
+
+  .report .table-wrap[data-rows] tbody tr td[data-label='']::before {
+    content: none;
+  }
+
+  .report .table-wrap[data-rows] tbody tr.group {
+    background: transparent;
+    border: 0;
+    padding: 0;
+  }
+
+  .report .table-wrap[data-rows] tbody tr.group td:not(:empty) {
+    border: 0;
+    display: block;
+    padding: 8px 0 0;
+  }
+
+  .report .table-wrap[data-rows] tbody tr.group td::before {
+    content: none;
+  }
+}
+
+/* ---- what to do, a scenario, what a chapter settles, the other side and the walk -------------------------------- */
+
+.advice {
+  display: grid;
+  gap: 16px 22px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  margin: 1.25rem 0;
+}
+
+.advice > div {
+  border-top: 2px solid var(--color-accent-action);
+  padding-top: 10px;
+}
+
+.report .advice b {
+  display: block;
+}
+
+.report .advice p {
+  font-size: var(--font-size-detail);
+  line-height: 1.65;
+  margin: 2px 0 0;
+  max-width: none;
+}
+
+.card.scenario {
+  margin: 0;
+}
+
+.columns:has(> .scenario) {
+  align-items: start;
+  gap: 14px;
+  margin: 1.25rem 0;
+}
+
+.scenario-head {
+  align-items: baseline;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  justify-content: space-between;
+}
+
+.report .scenario-head h3 {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.scenario-head span {
+  color: var(--color-accent-text);
+  font-size: var(--font-size-detail);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* The figures of a row stand level, whichever of their names takes two lines. */
+.scenario dl {
+  align-items: end;
+  display: grid;
+  gap: 8px 18px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 10px 0 12px;
+}
+
+.scenario dt {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
+  text-wrap: balance;
+}
+
+.scenario dd {
+  color: var(--color-text-primary);
+  font-size: 1.0625rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  margin: 0;
+}
+
+.report .scenario p {
+  font-size: var(--font-size-detail);
+  line-height: 1.65;
+}
+
+.report .scenario p.aside {
+  color: var(--color-text-secondary);
+}
+
+.settles {
+  background: color-mix(in srgb, var(--tone-1) 7%, var(--color-bg-base));
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-card);
+  margin: 1.25rem 0;
+  padding: 16px 18px;
+}
+
+.report .settles h3 {
+  margin: 0 0 10px;
+}
+
+.settles .ends {
+  display: grid;
+  gap: 16px 22px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+}
+
+.settles small {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-caption);
+}
+
+.report .settles .ends b {
+  display: block;
+  font-size: 1.25rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.report .settles .ends .ours b {
+  color: color-mix(in srgb, var(--tone-1) calc(100% - var(--tone-ink)), var(--color-text-primary));
+}
+
+.report .settles .ends b .beneath {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-caption);
+  font-weight: 400;
+}
+
+.settles .ends span {
+  color: var(--color-text-primary);
+  font-size: var(--font-size-detail);
+  font-variant-numeric: tabular-nums;
+}
+
+.report .settles .ends p {
+  font-size: var(--font-size-detail);
+  line-height: 1.6;
+  margin: 4px 0 0;
+}
+
+.report .settles .turn {
+  border-top: 1px solid var(--color-divider);
+  font-size: var(--font-size-detail);
+  margin: 14px 0 0;
+  max-width: none;
+  padding-top: 12px;
+}
+
+blockquote.side {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-card);
+  color: var(--color-text-primary);
+  margin: 1.25rem 0;
+  padding: 16px 18px;
+}
+
+blockquote.side small {
+  color: var(--color-accent-text);
+  display: block;
+  font-size: var(--font-size-detail);
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.report blockquote.side p:last-child {
+  margin-bottom: 0;
+}
+
+.report ol.chain {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 0;
+  list-style: none;
+  margin: 1rem 0;
+  max-width: none;
+  padding: 0;
+}
+
+.report .chain li {
+  border-left: 2px solid var(--color-divider);
+  flex: 1 1 8rem;
+  line-height: 1.45;
+  margin: 0;
+  padding: 2px 14px;
+}
+
+.chain small {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-caption);
+}
+
+.report .chain b {
+  font-size: 1.0625rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.report .chain a {
+  color: inherit;
+  display: block;
+  text-decoration: none;
+}
+
+.report .chain a:hover b {
+  text-decoration: underline;
+}
+
+/* A step of a walk: its number stands before its title, and a link to it lands below the sticky bars. */
+.report .beneath {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-caption);
+  font-weight: 400;
+}
+
+/* Under a figure of a table of words a line of more than a few words wraps, or it takes the width the sentences beside
+   it need. */
+.report table.words .num .beneath {
+  margin-left: auto;
+  max-width: 12em;
+  white-space: normal;
+  width: max-content;
+}
+
+.report h2 .step-no {
+  color: var(--color-accent-text);
+  margin-right: 0.25rem;
+}
+
+/* ---- a block of the company part: closed, scanned by its title and its effect on the value ----------------------- */
+
+details.fold {
+  border-top: 1px solid var(--color-divider);
+}
+
+details.fold:last-of-type {
+  border-bottom: 1px solid var(--color-divider);
+}
+
+/* The title at the left, what it does to the value at the right, and a sign that it opens. */
+.report details.fold > summary {
+  align-items: baseline;
+  color: var(--color-text-primary);
+  display: grid;
+  font-size: var(--font-size-body);
+  gap: 4px 28px;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) 1rem;
+  list-style: none;
+  padding: 14px 2px;
+  width: auto;
+}
+
+.report details.fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.report details.fold > summary::after {
+  color: var(--color-text-muted);
+  content: '+';
+  content: '+' / '';
+  justify-self: end;
+}
+
+.report details.fold[open] > summary::after {
+  content: '\2212';
+  content: '\2212' / '';
+}
+
+.report details.fold[open] > summary {
+  margin: 0;
+}
+
+.report details.fold > summary:hover .fold-title {
+  color: var(--color-accent-text);
+}
+
+.fold-title {
+  font-weight: 600;
+}
+
+.fold-effect {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-detail);
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+
+.fold-body {
+  padding: 0 2px 14px;
+}
+
+/* Text that follows the closed block stands clear of its line. */
+.report details.fold + p {
+  margin-top: 14px;
+}
+
+/* A block a link opens comes to stand clear of the bars that stay at the top. */
+details.fold {
+  scroll-margin-top: calc(var(--stack, 0px) + 12px);
+}
+
+@media screen and (max-width: 719px) {
+  .report details.fold > summary {
+    grid-template-columns: minmax(0, 1fr) 1rem;
+  }
+
+  .fold-effect {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .report details.fold > summary::after {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
+/* ---- a question taken apart: each sub-question with its answer in sight, what it rests on, and under it the rest --- */
+
+.sub-questions {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-card);
+  margin: 1.25rem 0;
+  padding: 16px 18px 4px;
+}
+
+.report .sub-questions h3 {
+  margin: 0 0 10px;
+}
+
+.sub-questions h3 small {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-detail);
+  font-weight: 400;
+}
+
+.sub {
+  border-top: 1px solid var(--color-divider);
+}
+
+/* The number, the question small over the answer, what the answer rests on, and a sign where the row opens. */
+.report .sub > summary,
+.sub > .sub-line {
+  align-items: start;
+  color: var(--color-text-primary);
+  display: grid;
+  font-size: var(--font-size-body);
+  font-weight: 400;
+  gap: 2px 12px;
+  grid-template-columns: 1.25rem minmax(0, 1fr) auto 1rem;
+  list-style: none;
+  padding: 12px 0;
+  width: auto;
+}
+
+.report details.sub > summary::-webkit-details-marker {
+  display: none;
+}
+
+.report details.sub > summary::after {
+  color: var(--color-text-muted);
+  content: '+';
+  content: '+' / '';
+  justify-self: end;
+}
+
+.report details.sub[open] > summary::after {
+  content: '\2212';
+  content: '\2212' / '';
+}
+
+.report details.sub[open] > summary {
+  margin: 0;
+}
+
+.sub i {
+  color: var(--color-accent-text);
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.sub-said > span {
+  color: var(--color-text-muted);
+  display: block;
+  font-size: var(--font-size-detail);
+}
+
+.report .sub-said > b {
+  display: block;
+  line-height: 1.6;
+}
+
+.report .sub > summary:hover .sub-said > b {
+  color: var(--color-accent-text);
+}
+
+/* What the answer rests on: a document or a measurement stands on a tint, a judgement and what nobody has published
+   on an outline alone, weaker. */
+.sub em {
+  background: color-mix(in srgb, var(--tone-1) 13%, transparent);
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-style: normal;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.sub em:is([data-basis='judgement'], [data-basis='open']) {
+  background: transparent;
+  border-color: var(--color-border-subtle);
+  color: var(--color-text-muted);
+}
+
+.sub-body {
+  padding: 0 0 14px 2rem;
+}
+
+.sub-body > :last-child {
+  margin-bottom: 0;
+}
+
+@media screen and (max-width: 719px) {
+  .report .sub > summary,
+  .sub > .sub-line {
+    grid-template-columns: 1.25rem minmax(0, 1fr) 1rem;
+  }
+
+  .sub em {
+    grid-column: 2;
+    justify-self: start;
+    margin-top: 4px;
+  }
+
+  .report details.sub > summary::after {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .sub-body {
+    padding-left: 0;
+  }
+}
+
+/* A piece of evidence against an explanation: a sign and a word, the contradiction outlined. */
+.report .assessment {
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  display: inline-block;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.report .assessment[data-mark='C'] {
+  background: color-mix(in srgb, var(--tone-1) 12%, transparent);
+  color: var(--color-text-primary);
+}
+
+.report .assessment[data-mark='I'] {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+  font-weight: 600;
+}
+
+.report .assessment[data-mark='N'] {
+  color: var(--color-text-muted);
+}
+
+/* ---- an exhibit's table that is wider than its card -------------------------------------------------------------- */
+
+/* A table of figures keeps them whole and scrolls inside its card, on a wide page as on a phone: the names of its rows
+   are held, and wrap before the table has to scroll. */
+.report figure.exhibit table:not(.words, .listed) :is(th, td):not(:first-child) {
+  white-space: nowrap;
+}
+
+.report figure.exhibit table:not(.words, .listed) thead th:not(:first-child) {
+  white-space: normal;
+}
+
+.report figure.exhibit table:not(.words, .listed) :is(th, td):first-child {
+  background: var(--color-bg-surface);
+  left: 0;
+  min-width: 5.5em;
+  position: sticky;
+  white-space: normal;
+  z-index: 2;
+}
+
+.report figure.exhibit table:not(.words, .listed) thead th:first-child {
+  z-index: 3;
+}
+
+.report figure.exhibit table:not(.words, .listed):has(th:nth-child(5)) :is(th, td):first-child {
+  min-width: 8.5em;
+}
+
+.report figure.exhibit table:not(.words, .listed) tr.mine > td:first-child {
+  background: color-mix(in srgb, var(--tone-1) 12%, var(--color-bg-surface));
+}
+
+/* A statement of nine columns and more stands closer, so that most fit a page. */
+.report figure.exhibit table:not(.words, .listed):has(th:nth-child(9)) :is(th, td):not(:first-child, :last-child) {
+  padding-inline: 5px;
+}
+
+.report figure.exhibit table:not(.words, .listed):has(th:nth-child(9)) :is(th, td):first-child {
+  min-width: 7em;
+}
+
+/* An edge that has more columns behind it fades: a figure cut there is not read as a whole one. */
+.report figure.exhibit .table-wrap[data-overflow~='end'] {
+  mask-image: linear-gradient(to right, black calc(100% - 28px), transparent);
+}
+
+.report figure.exhibit .table-wrap[data-overflow~='start'] table:not(.words, .listed) :is(th, td):first-child::after {
+  background: linear-gradient(to right, var(--color-bg-surface) 35%, transparent);
+  content: '';
+  inset-block: 0;
+  left: 100%;
+  pointer-events: none;
+  position: absolute;
+  width: 48px;
+}
+
+@media screen and (max-width: 719px) {
+  .report figure.exhibit table:not(.words, .listed) thead th:not(:first-child) {
+    min-width: 5.5em;
+  }
+
+  .report figure.exhibit table:not(.words, .listed) :is(th, td):first-child {
+    padding-right: 8px;
+  }
+
+  /* Words in more than three columns, and the figures of a table that says so, are a list of the rows: the first cell a
+     small heading, each other cell under the name of its column. */
+  .report .table-wrap[data-rows] table:is(.words:has(th:nth-child(4)), .listed) tbody tr {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    border-top: 1px solid var(--color-divider);
+    margin: 0;
+    padding: 10px 0;
+  }
+
+  .report .table-wrap[data-rows] table:is(.words:has(th:nth-child(4)), .listed) tbody tr td:not(:empty) {
+    border: 0;
+    display: block;
+    padding: 0 0 6px;
+    text-align: left;
+  }
+
+  .report .table-wrap[data-rows] table:is(.words:has(th:nth-child(4)), .listed) tbody tr td::before {
+    display: block;
+    font-weight: 500;
+  }
+
+  .report .table-wrap[data-rows] table:is(.words:has(th:nth-child(4)), .listed) tbody tr td:first-child {
+    color: var(--color-text-primary);
+    font-weight: 600;
+  }
+
+  .report .table-wrap[data-rows] table:is(.words:has(th:nth-child(4)), .listed) tbody tr td:first-child::before,
+  .report .table-wrap[data-rows] table:is(.words:has(th:nth-child(4)), .listed) tbody tr.group td::before {
+    content: none;
+  }
+
+  .report .table-wrap[data-rows] table:is(.words:has(th:nth-child(4)), .listed) tbody tr.group td {
+    color: var(--color-accent-text);
+  }
+
+  /* A listed figure stands at the right of its column's name. */
+  .report .table-wrap[data-rows] table.listed:has(th:nth-child(4)) tbody tr td:not(:first-child, :empty) {
+    align-items: baseline;
+    display: flex;
+    gap: 12px;
+    justify-content: space-between;
+    text-align: right;
+  }
+
+  /* The name wraps beside the figure, which is held whole however long the name is. */
+  .report .table-wrap[data-rows] table.listed:has(th:nth-child(4)) tbody tr td > .cell-value {
+    flex: none;
+  }
+}
+
+/* Small charts that move with the reader's numbers stand in the card of those numbers. */
+.card > .explore + .columns figure.exhibit {
+  background: transparent;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.card:has(> .explore) > .columns {
+  border-top: 1px solid var(--color-divider);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+
+/* On paper everything folded is open: a block of the company part and where an exhibit's figures come from. */
+@media print {
+  .report details::details-content {
+    content-visibility: visible;
+    display: block;
+  }
+
+  .report details.fold,
+  .report details.sub,
+  .settles,
+  .card.scenario,
+  .advice,
+  blockquote.side,
+  figure.exhibit {
+    break-inside: avoid;
+  }
+
+  .report details.fold > summary::after,
+  .report details.sub > summary::after {
+    content: none;
+  }
+
+  .sub-questions h3 small {
+    display: none;
   }
 }

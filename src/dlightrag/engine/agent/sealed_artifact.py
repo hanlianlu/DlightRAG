@@ -51,12 +51,15 @@ class SealedArtifact:
     ``name`` is a plain file name, not a path: an Artifact under it (or a zip member under it) is a
     candidate for the gate. ``gate`` is the absolute path of the Skill's read-only gate script,
     already checked to be a file inside the Skill directory at discovery. The harness runs it; it
-    does not read the Skill's documents to decide what sealed means.
+    does not read the Skill's documents to decide what sealed means. ``readers`` are the absolute
+    paths of the briefs a page delivered with such an artifact is read against (ADR 0138), where the
+    Skill declares any.
     """
 
     skill: str
     name: str
     gate: Path
+    readers: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +100,7 @@ def contracts(metadata: Iterable[object]) -> tuple[SealedArtifact, ...]:
         root = getattr(skill, "root", None)
         name = getattr(declaration, "name", None)
         gate = getattr(declaration, "gate", None)
+        readers = getattr(declaration, "readers", ())
         if not name or not gate or source != "builtin":
             continue
         if not isinstance(root, Path):
@@ -109,6 +113,7 @@ def contracts(metadata: Iterable[object]) -> tuple[SealedArtifact, ...]:
                 skill=str(getattr(skill, "name", "?")),
                 name=name,
                 gate=root / gate,
+                readers=tuple(root / reader for reader in readers),
             )
         )
     return tuple(found)

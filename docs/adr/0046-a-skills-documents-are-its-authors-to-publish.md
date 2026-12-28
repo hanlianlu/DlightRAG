@@ -40,7 +40,7 @@ or frontmatter-invalid Skills — because protection follows authorship rather t
 
 `SKILL.md`, loaded into context, is capped at 500 lines, 8,000 estimated tokens and a 1,024-character
 description; declared `required_reads` ([ADR 0057](0057-a-skill-names-what-a-run-must-read.md)) total at most
-20,000 tokens (the largest branch of each `any_of`); references and scripts are uncapped. These are checked at
+24,000 tokens (the largest branch of each `any_of`); references and scripts are uncapped. These are checked at
 publication and by the built-in test suite, never as runtime read failures. Laying a Skill into the workspace
 has its own depth, count and byte caps (`skill_oversized`), an owner may publish 20 Skills and 20 MiB, and
 `load_skill` returns the first page of `SKILL.md`.

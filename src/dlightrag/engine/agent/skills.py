@@ -93,7 +93,7 @@ _MAX_DESCRIPTION_CHARS = 1024
 #: tests flag one over 3,000 characters, and publication does not refuse it. The documents a Skill
 #: declares as required reading are short gate cards (ADR 0057).
 _MAX_HUB_TOKENS = 8_000
-_MAX_REQUIRED_READING_TOKENS = 20_000
+_MAX_REQUIRED_READING_TOKENS = 24_000
 OWNER_MAX_SKILLS = 20
 _OWNER_MAX_TOTAL_BYTES = 20 * 1024 * 1024
 _SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -179,11 +179,15 @@ class SealedArtifactDeclaration:
     ``unsealed_label`` is the Skill's own words for an answer delivered without a gate-attested
     artifact; the harness prefixes it and never states what sealed means itself. Declaring this
     without an ``attestation`` is refused, because a seal no verifier produced is not a seal.
+    ``readers`` are the Skill-relative markdown briefs of the readings a page with such an artifact
+    gets, side by side, before it is delivered, and the first of them again once it is mended (ADR 0138): none for a Skill that asks for
+    none.
     """
 
     name: str
     gate: str
     unsealed_label: str
+    readers: tuple[str, ...] = ()
 
 
 def _protected_body(relative: str, content: bytes) -> bytes:
@@ -2426,11 +2430,11 @@ def _sealed_artifact(declared: object) -> SealedArtifactDeclaration | None:
         raise SkillFrontmatterError(
             "'sealed_artifact' must be a mapping with 'name', 'gate' and 'unsealed_label'"
         )
-    unknown = sorted(set(declared) - {"name", "gate", "unsealed_label"})
+    unknown = sorted(set(declared) - {"name", "gate", "unsealed_label", "readers"})
     if unknown:
         raise SkillFrontmatterError(
             f"'sealed_artifact' carries unknown key(s) {unknown}; "
-            "it states 'name', 'gate' and 'unsealed_label'"
+            "it states 'name', 'gate', 'unsealed_label' and, optionally, 'readers'"
         )
     name, gate = declared.get("name"), declared.get("gate")
     label = declared.get("unsealed_label")
@@ -2459,8 +2463,21 @@ def _sealed_artifact(declared: object) -> SealedArtifactDeclaration | None:
             "'sealed_artifact.unsealed_label' must be the text an answer without a sealed artifact "
             "opens with"
         )
+    readers = declared.get("readers", [])
+    if not isinstance(readers, list) or any(
+        not isinstance(reader, str)
+        or _validate_relative_path(reader) is not None
+        or PurePosixPath(reader).suffix != ".md"
+        for reader in readers
+    ):
+        raise SkillFrontmatterError(
+            f"'sealed_artifact.readers' {readers!r} must list Skill-relative markdown files"
+        )
     return SealedArtifactDeclaration(
-        name=name, gate=PurePosixPath(gate).as_posix(), unsealed_label=label.strip()
+        name=name,
+        gate=PurePosixPath(gate).as_posix(),
+        unsealed_label=label.strip(),
+        readers=tuple(dict.fromkeys(PurePosixPath(reader).as_posix() for reader in readers)),
     )
 
 
@@ -2863,6 +2880,11 @@ def _undeliverable_declaration(
             return "its sealed_artifact gate is reserved for built-in Skills"
         if not _skill_file_present(root, sealed.gate):
             return f"its sealed_artifact gate names {sealed.gate!r}, which the Skill does not carry"
+        for reader in sealed.readers:
+            if not _skill_file_present(root, reader):
+                return (
+                    f"its sealed_artifact readers name {reader!r}, which the Skill does not carry"
+                )
     for entry in frontmatter.required_reads:
         for path in entry.paths:
             if not _skill_file_present(root, path):

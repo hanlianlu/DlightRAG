@@ -198,11 +198,11 @@
           "levels": {
             "off": null,
             "minimal": "minimal",
-            "low": "low",
+            "low": "medium",
             "medium": "medium",
             "high": "high",
             "xhigh": "xhigh",
-            "max": null
+            "max": "xhigh"
           }
         }
       }

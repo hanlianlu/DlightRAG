@@ -1,6 +1,6 @@
 /**
  * The `html-report` browser runtime. `html_report.py` inlines it as the body of one function, after
- * theme.js and core.js, with `require` serving those two and `DATA` carrying theme.json and
+ * theme.js, core.js and explore.js, with `require` serving those three and `DATA` carrying theme.json and
  * palette.json; the only global it adds is `window.Report`. It hydrates the author's fragment
  * (slicers, pages, charts, tables) once the document is parsed and keeps every chart laid out for
  * the width its own figure has.
@@ -8,6 +8,7 @@
  * It runs inside the product's sandbox: no storage, no dialogs, no network, no popups.
  */
 const Core = require('core.js');
+const Explore = require('explore.js');
 
 const doc = document;
 const root = doc.documentElement;
@@ -18,16 +19,16 @@ const win = window;
 // The build sets `lang` from the fragment's own text, so the controls speak the report's language.
 const isChinese = () => (root.getAttribute('lang') || '').toLowerCase().startsWith('zh');
 const STRINGS = {
-  zh: {all: '全部', reset: '重置', filters: '筛选', empty: '没有符合当前筛选的数据', insight: '洞察', caution: '注意', risk: '风险', note: '说明', onPage: '本页小节', source: '出处', address: '地址', published: '发布', retrieved: '取得', passage: '原文片段', close: '关闭'},
-  en: {all: 'All', reset: 'Reset', filters: 'Filters', empty: 'No data matches the current filters', insight: 'Insight', caution: 'Caution', risk: 'Risk', note: 'Note', onPage: 'On this page', source: 'Source', address: 'Address', published: 'Published', retrieved: 'Retrieved', passage: 'Passage', close: 'Close'},
+  zh: {all: '全部', reset: '重置', filters: '筛选', empty: '没有符合当前筛选的数据', insight: '洞察', caution: '注意', risk: '风险', note: '说明', onPage: '本页小节', source: '出处', address: '地址', published: '发布', retrieved: '取得', passage: '原文片段', close: '关闭', same: '持平', drag: '拖动或用方向键调整', broken: '这一块无法显示'},
+  en: {all: 'All', reset: 'Reset', filters: 'Filters', empty: 'No data matches the current filters', insight: 'Insight', caution: 'Caution', risk: 'Risk', note: 'Note', onPage: 'On this page', source: 'Source', address: 'Address', published: 'Published', retrieved: 'Retrieved', passage: 'Passage', close: 'Close', same: 'Flat', drag: 'Drag, or use the arrow keys', broken: 'This block could not be drawn'},
 };
 let text = STRINGS.en;
 
 // ---- state ------------------------------------------------------------------------------------
 
-// The section index is a rail down the side of a page where the screen leaves the column as wide as it is without one
-// (the column, the rail, the gap and the gutters, in rem), and a strip under the tabs where it does not.
-const RAIL_QUERY = '(min-width: 83rem)';
+// The section index is a rail down the side of a page where the screen leaves a column of 52rem beside it (with the rail,
+// the gap and the gutters, in rem), which a table of six columns fits, and a strip under the tabs where it does not.
+const RAIL_QUERY = '(min-width: 68rem)';
 // A page holds an index from this many second-level headings; two are not worth a list.
 const INDEX_MIN = 3;
 // A table is a wide table, and a row of it a card on a phone, from this many columns.
@@ -385,6 +386,7 @@ function readCharts() {
       fatal: false,
       instant: false,
       watching: new Set(),
+      after: [], // what to do once the chart has been drawn: a handle over one of its points is put where the point is
       frame: 0,
       spec: {
         id,
@@ -393,6 +395,8 @@ function readCharts() {
         aspect: block && block.aspect,
         minHeight: block && block.minHeight,
         orient: block && block.orient,
+        tips: block && block.tips,
+        digits: block && block.digits,
         option: block && block.option ? block.option : {},
         slicers: {},
       },
@@ -424,7 +428,9 @@ function showError(record, error) {
   record.body.classList.add('failed');
 }
 
-const isVisible = (record) => record.figure.offsetParent !== null && record.body.clientWidth > 0;
+/** A chart is drawn where it can be seen: not on a page that is not shown, nor in a closed disclosure, which draws it
+ * when it opens. */
+const isVisible = (record) => record.figure.offsetParent !== null && record.figure.checkVisibility?.() !== false && record.body.clientWidth > 0;
 
 function scheduleRender(record) {
   record.dirty = true;
@@ -491,14 +497,79 @@ function renderChart(record) {
       record.instant = false;
     }
     record.instance.resize({width, height: plan.height});
+    readByKeys(record, plan);
+    for (const fn of record.after) fn();
   } catch (error) {
     record.dirty = false;
     showError(record, error);
   }
 }
 
+/**
+ * A chart is read by the keyboard as by a pointer: it takes the focus, the arrows (and Home, End) move its tooltip from
+ * point to point, each said in words to a screen reader, and Escape puts it away.
+ */
+function readByKeys(record, plan) {
+  record.plan = plan;
+  if (record.spoken || plan.empty) return;
+  record.spoken = el('span', {class: 'sr-only', 'aria-live': 'polite'});
+  record.figure.append(record.spoken);
+  record.body.tabIndex = 0;
+  record.body.setAttribute('role', 'group');
+  const has = (item) => {
+    const value = item && typeof item === 'object' && !Array.isArray(item) ? item.value : item;
+    return Array.isArray(value) ? value.every((v) => v !== null && v !== undefined) : value !== null && value !== undefined;
+  };
+  // Each place along the axis that says something, and the series a tooltip stands at there.
+  const places = () => {
+    const series = record.instance.getOption().series;
+    const found = [];
+    const length = Math.max(0, ...series.map((s) => (s.data ? s.data.length : 0)));
+    for (let at = 0; at < length; at += 1) {
+      const index = series.findIndex((s) => s.tooltip?.show !== false && !s.silent && has(s.data?.[at]));
+      const told = record.plan.tips ? record.plan.tips[at] : true;
+      if (index >= 0 && told) found.push({seriesIndex: index, dataIndex: at});
+    }
+    return found;
+  };
+  // What the tooltip at a place says, in one line: the chart's own tip, or the category and each series' value there.
+  const told = (index) => {
+    if (record.plan.tips) return Core.tipWords(record.plan.tips[index]);
+    const {series, xAxis} = record.instance.getOption();
+    const values = series.filter((s) => s.name && has(s.data?.[index])).map((s) => `${s.name} ${s.data[index]?.value ?? s.data[index]}`);
+    return [xAxis?.[0]?.data?.[index], ...values].filter((word) => word !== undefined).join(', ');
+  };
+  let at = -1;
+  record.body.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      record.instance.dispatchAction({type: 'hideTip'});
+      return;
+    }
+    const step = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1, Home: -Infinity, End: Infinity}[event.key];
+    if (step === undefined) return;
+    const all = places();
+    if (!all.length) return;
+    event.preventDefault();
+    at = at < 0 && step === -1 ? all.length - 1 : Math.min(all.length - 1, Math.max(0, at + step));
+    record.instance.dispatchAction({type: 'showTip', ...all[at]});
+    record.spoken.textContent = told(all[at].dataIndex);
+  });
+  record.body.addEventListener('blur', () => record.instance.dispatchAction({type: 'hideTip'}));
+}
+
 function renderAll() {
   for (const record of charts.values()) scheduleRender(record);
+}
+
+/** A print is laid out and taken with no frame in between, so every chart is drawn at once, at the width it has on the
+ * paper, and again for the screen when the printing is done. */
+function renderNow() {
+  for (const record of charts.values()) {
+    record.dirty = true;
+    record.instant = true;
+    renderChart(record);
+    record.instance?.getZr().flush();
+  }
 }
 
 function observeSizes() {
@@ -516,22 +587,43 @@ function observeSizes() {
 
 // ---- pages ------------------------------------------------------------------------------------
 
+/** How far down the document a page is read from its start: its first line stands under the tabs, not behind them. */
+function startOf(page) {
+  const bar = page.tab.parentElement;
+  const under = (parseFloat(bar.style.getPropertyValue('--bar-top')) || 0) + bar.offsetHeight;
+  return page.el.getBoundingClientRect().top + win.scrollY - under;
+}
+
+/**
+ * Show one page. A reader leaves a page halfway to look something up in another and comes back: with `scroll`, a page
+ * opens where it was left, one not read yet at its start, and the tab of the page in view goes back to its start. A reader
+ * who stands past the start of the pages is never put back above it: a page then opens at the later of its start and where
+ * it was left.
+ */
 function showPage(id, options = {}) {
   const page = pages.find((p) => p.id === id) || pages[0];
   if (!page) return;
+  const from = pages.find((p) => !p.el.hidden);
+  const again = from === page;
+  const at = win.scrollY; // read before the pages change: a shorter page pulls the scroll up with it
+  if (from && !again) from.left = at;
   for (const p of pages) {
     const active = p === page;
     p.el.hidden = !active;
     p.tab.setAttribute('aria-selected', active ? 'true' : 'false');
     p.tab.tabIndex = active ? 0 : -1;
   }
-  if (options.focus) page.tab.focus();
+  if (options.focus) page.tab.focus({preventScroll: true});
   if (options.hash !== false) {
+    const kept = win.history.state;
     try {
-      win.history.replaceState(null, '', `#${page.id}`);
+      win.history.replaceState(kept, '', `#${page.id}`);
     } catch (error) {
       try {
-        win.location.hash = page.id;
+        // A sandboxed `srcdoc` refuses a URL through its history. Replacing its own fragment writes no entry either; it
+        // drops what the entry kept, which is written back.
+        win.location.replace(`${win.location.href.split('#')[0]}#${page.id}`);
+        win.history.replaceState(kept, '');
       } catch (inner) {
         // A frame that refuses to change its URL still shows the page.
       }
@@ -539,7 +631,14 @@ function showPage(id, options = {}) {
   }
   updateRelevance();
   for (const record of charts.values()) if (page.el.contains(record.figure)) scheduleRender(record);
-  if (options.scroll && page.el.getBoundingClientRect().top < 0) page.el.scrollIntoView({block: 'start'});
+  if (options.scroll) {
+    const start = startOf(page);
+    let top;
+    if (again) top = Math.min(at, start);
+    else if (at >= start - 1) top = Math.max(start, page.left ?? start); // a pixel for a scroll position that was rounded
+    else top = page.left ?? at;
+    win.scrollTo({top});
+  }
   trackIndex();
 }
 
@@ -567,15 +666,85 @@ function setupPages() {
     const target = {ArrowRight: at === last ? 0 : at + 1, ArrowLeft: at === 0 ? last : at - 1, Home: 0, End: last}[event.key];
     if (target === undefined) return;
     event.preventDefault();
-    showPage(pages[target].id, {focus: true});
+    showPage(pages[target].id, {focus: true, scroll: true});
   });
   sections[0].before(list);
   for (const page of pages) buildIndex(page);
   const wanted = (win.location.hash || '').slice(1);
   showPage(pages.some((p) => p.id === wanted) ? wanted : pages[0].id, {hash: false});
+  if (wanted) reveal(wanted);
   win.addEventListener('hashchange', () => {
+    // An entry that keeps a place is `popstate`'s to restore, whatever its address names.
+    if (keptPlace(win.history.state)) return;
     const next = (win.location.hash || '').slice(1);
     if (pages.some((p) => p.id === next)) showPage(next, {hash: false});
+    else reveal(next);
+  });
+}
+
+// ---- links within the report ------------------------------------------------------------------
+
+/** Bring the element `id` into sight: its page shown, every disclosure around it and itself open, scrolled to; then `then`. */
+function reveal(id, then) {
+  const target = id ? doc.getElementById(id) : null;
+  if (!target) return;
+  const page = pages.find((p) => p.el.contains(target));
+  if (page) showPage(page.id, {hash: false});
+  for (let node = target; node; node = node.parentElement) {
+    if (node instanceof win.HTMLDetailsElement) node.open = true;
+  }
+  // the charts the page and the disclosures now show are drawn first: they move what stands below them
+  afterFrames(() => {
+    target.scrollIntoView({block: 'start'});
+    then?.();
+  });
+}
+
+/** Whether an entry of the history holds a place `keepPlace` wrote. */
+const keptPlace = (entry) => typeof entry?.y === 'number';
+
+/**
+ * Write where the reader stands (the page in view and how far down it) into the history: `replaceState` for the entry he
+ * is on, `pushState` for a new one. No URL goes with it: a sandboxed frame refuses one and takes the entry.
+ */
+function keepPlace(method) {
+  try {
+    win.history.scrollRestoration = 'manual';
+    win.history[method]({page: pages.find((p) => !p.el.hidden)?.id ?? null, y: win.scrollY}, '');
+  } catch (error) {
+    // A frame that refuses its history still follows the link.
+  }
+}
+
+/** Follow a link within the report, leaving an entry where it stood and one where it leads: the browser's Back returns
+ * the reader and Forward takes him there again. A link names an element, or a page by its id. */
+function follow(id) {
+  keepPlace('replaceState');
+  if (pages.some((p) => p.id === id)) {
+    showPage(id, {hash: false, scroll: true});
+    keepPlace('pushState');
+  } else {
+    reveal(id, () => keepPlace('pushState'));
+  }
+}
+
+/**
+ * Every link within the report is the runtime's: in a sandboxed `srcdoc` the browser would read `#id` against the address
+ * of whatever frames the report and load that in its place. A link a listener of its own has taken (a section index's,
+ * which scrolls its page and writes no entry) is left to it.
+ */
+function setupLinks() {
+  doc.addEventListener('click', (event) => {
+    const link = event.target instanceof win.Element ? event.target.closest('a[href^="#"]') : null;
+    if (!link || event.defaultPrevented) return;
+    event.preventDefault();
+    follow(link.getAttribute('href').slice(1));
+  });
+  win.addEventListener('popstate', (event) => {
+    const place = event.state;
+    if (!keptPlace(place)) return;
+    if (place.page) showPage(place.page, {hash: false});
+    afterFrames(() => win.scrollTo({top: place.y}));
   });
 }
 
@@ -642,7 +811,7 @@ function buildIndex(page) {
   const list = el('ol');
   const entries = headings.map((heading, at) => {
     if (!heading.id) heading.id = `section-${page.id}-${at + 1}`;
-    const title = heading.textContent.trim();
+    const title = heading.getAttribute('data-short') || heading.textContent.trim();
     const link = el('a', {href: `#${heading.id}`, 'data-label': title, text: title});
     link.addEventListener('click', (event) => {
       event.preventDefault();
@@ -976,7 +1145,7 @@ function buildWhatIf(table) {
 }
 
 /** Set the data of one named series of a chart through the chart's own record, so that every later drawing of it (a change
- * of theme, a resize, printing) has it; drawn at once, with nothing animating while a slider is dragged. */
+ * of theme, a resize, printing) has it; drawn at once, with nothing animating while a slider or a point is dragged. */
 function setSeriesData(id, name, data) {
   const record = charts.get(id);
   const series = record && [record.spec.option.series].flat().find((s) => s && s.name === name);
@@ -1007,6 +1176,267 @@ function buildScenario(block) {
   }
   block.append(...sliders.map((slider) => slider.node), readout.node);
   read();
+}
+
+// ---- explore: the reader's numbers, and what they come to -------------------------------------
+
+let explores = 0;
+
+/** A slider starts at its report's level; a thumb dragged this close to it, as a share of the track, rests on it. */
+const DETENT = 0.006;
+
+/** The bar the result is read against: the lines named above it, the plot and the ticks below, in the plot's percent. */
+function exploreBar(model) {
+  const {end, ticks = [], marks = []} = model.bar;
+  const at = (value) => `${Math.min(100, Math.max(0, (value / end) * 100))}%`;
+  const placed = (tag, attrs, value) => {
+    const node = el(tag, attrs);
+    node.style.setProperty('--at', at(value));
+    return node;
+  };
+  const sides = Explore.sides(marks.map((mark) => (mark.at / end) * 100));
+  const names = el('div', {class: 'plot head'}, marks.map((mark, index) => {
+    const node = placed('span', {class: 'mark', 'data-line': mark.tone, 'data-side': sides[index]}, mark.at);
+    node.append(el('span', {text: mark.label ?? ''}), el('b', {text: Explore.formatNumber(mark.at, model.format)}));
+    return node;
+  }));
+  const fill = el('i', {class: 'bar', 'data-line': 'own'});
+  const plot = el('div', {class: 'plot'}, [
+    ...ticks.map((tick) => placed('i', {class: 'tick'}, tick)),
+    ...marks.map((mark) => placed('i', {class: 'line', 'data-line': mark.tone}, mark.at)),
+    fill,
+  ]);
+  const places = Explore.placesOf(ticks);
+  const scale = el('div', {class: 'plot ticks'}, ticks.map((tick) => {
+    const node = placed('span', {}, tick);
+    node.textContent = Explore.formatNumber(tick, {digits: places});
+    return node;
+  }));
+  const node = el('div', {class: 'explore-bar', role: 'img'}, [names, plot, scale]);
+  // A name that would leave the plot goes to the other side of its line, and two that would lie over each other stand on
+  // two lines; asked again when the width changes.
+  const seat = () => {
+    const found = [...names.children];
+    const room = names.getBoundingClientRect();
+    found.forEach((mark, index) => {
+      mark.removeAttribute('data-raised');
+      mark.setAttribute('data-side', sides[index]);
+      const box = mark.getBoundingClientRect();
+      if (box.left < room.left - 0.5) mark.setAttribute('data-side', 'end');
+      else if (box.right > room.right + 0.5) mark.setAttribute('data-side', 'start');
+    });
+    found.forEach((mark, index) => {
+      const box = mark.getBoundingClientRect();
+      const over = found.slice(0, index).some((other) => {
+        const its = other.getBoundingClientRect();
+        return box.left < its.right && its.left < box.right && box.top < its.bottom && its.top < box.bottom;
+      });
+      if (over) mark.setAttribute('data-raised', '');
+    });
+    names.toggleAttribute('data-stacked', found.some((mark) => mark.hasAttribute('data-raised')));
+  };
+  if (win.ResizeObserver) new win.ResizeObserver(seat).observe(names);
+  return {
+    node,
+    show(value, words) {
+      fill.style.setProperty('--to', at(value));
+      node.setAttribute('aria-label', [words, ...marks.map((mark) => `${mark.label ?? ''} ${Explore.formatNumber(mark.at, model.format)}`)].join(', '));
+    },
+  };
+}
+
+/** One control of the block: its name, where it stands, its slider, its two ends and one line on where it is. */
+function exploreInput(control, uid, moved) {
+  const id = `${uid}-${control.id}`;
+  const input = el('input', {type: 'range', class: 'slicer-range', id, min: String(control.min), max: String(control.max), step: 'any'});
+  const shown = el('output', {class: 'explore-level', for: id});
+  const said = el('p', {class: 'explore-say'});
+  const levels = control.kind === 'chance' ? [control.min, control.max] : [control.levels[0], control.levels.at(-1)];
+  const ends = el('div', {class: 'explore-ends', 'aria-hidden': 'true'}, levels.map((level, index) =>
+    el('span', {}, [el('b', {text: Explore.formatNumber(level, control.format)}), el('small', {text: control.ends?.[index] ?? ''})])));
+  const node = el('div', {class: 'explore-input'}, [el('label', {class: 'explore-label', for: id, text: control.label ?? control.id}), shown, input, ends, said]);
+  input.addEventListener('input', () => {
+    const at = input.valueAsNumber;
+    const near = Math.abs(at - control.start) <= (control.max - control.min) * DETENT;
+    moved(control.id, near ? control.start : at);
+  });
+  return {
+    node,
+    control,
+    show(position, figures) {
+      const words = Explore.formatNumber(Explore.levelAt(control, position), control.format);
+      if (input.valueAsNumber !== position) input.value = String(position);
+      input.style.setProperty('--ratio', String((position - control.min) / (control.max - control.min)));
+      input.setAttribute('aria-valuetext', [words, ...figures].join(', '));
+      shown.textContent = words;
+      const off = position - control.start;
+      said.textContent = control.say?.[Math.abs(off) < 1e-9 ? 1 : off < 0 ? 0 : 2] ?? '';
+    },
+  };
+}
+
+/**
+ * A point of a chart the reader moves, by pointer or, when focused, by the arrow keys: a handle of the page's own over
+ * the series' point, so it has a focus ring, takes a finger without stopping the page scrolling anywhere else, and is
+ * placed again after every drawing. Both sliders follow it, since it moves the same numbers they do.
+ */
+function exploreHandle(record, entry, model, read, moveTo) {
+  const {x, y} = entry.point;
+  const handle = el('button', {type: 'button', class: 'explore-handle', hidden: ''});
+  record.figure.classList.add('explore-handled');
+  record.figure.append(handle);
+  const found = () => {
+    const instance = record.instance;
+    const series = instance ? instance.getOption().series : [];
+    const index = series.findIndex((s) => s.name === entry.series);
+    return index < 0 || !series[index].data?.length ? null : {instance, index, datum: series[index].data[0]};
+  };
+  const place = () => {
+    const here = found();
+    const pixel = here && here.instance.convertToPixel({seriesIndex: here.index}, here.datum);
+    handle.hidden = !pixel;
+    if (!pixel) return;
+    handle.style.left = `${record.body.offsetLeft + pixel[0]}px`;
+    handle.style.top = `${record.body.offsetTop + pixel[1]}px`;
+  };
+  record.after.push(place);
+
+  const drag = (event) => {
+    const here = found();
+    if (!here) return;
+    const box = record.body.getBoundingClientRect();
+    const point = here.instance.convertFromPixel({seriesIndex: here.index}, [event.clientX - box.left, event.clientY - box.top]);
+    if (!point) return;
+    const next = {...read()};
+    next[x] = Explore.positionOf(model.byId[x], point[0]);
+    if (y !== 'result') next[y] = Explore.positionOf(model.byId[y], point[1]);
+    moveTo(next);
+  };
+  handle.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    handle.focus({preventScroll: true});
+    handle.setPointerCapture(event.pointerId);
+  });
+  handle.addEventListener('pointermove', (event) => {
+    if (handle.hasPointerCapture(event.pointerId)) drag(event);
+  });
+  handle.addEventListener('keydown', (event) => {
+    const arrow = {ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [1, -1], ArrowDown: [1, 1]}[event.key];
+    const here = found();
+    if (!arrow || !here) return;
+    event.preventDefault();
+    const [axis, direction] = arrow; // direction on the screen: right and down are positive
+    const id = axis === 0 ? x : y;
+    if (id === 'result') return;
+    const control = model.byId[id];
+    const state = read();
+    // Which way along the control moves the point that way on the screen, asked of the chart, since an axis may run either way.
+    const pixelAt = (position) => {
+      const level = Explore.levelAt(control, position);
+      const datum = axis === 0 ? [level, here.datum[1]] : [here.datum[0], level];
+      return here.instance.convertToPixel({seriesIndex: here.index}, datum)[axis];
+    };
+    const toward = Math.sign(pixelAt(control.max) - pixelAt(control.min)) || 1;
+    const step = ((control.max - control.min) / 100) * direction * toward;
+    moveTo({...state, [id]: Math.min(control.max, Math.max(control.min, state[id] + step))});
+  });
+  return {
+    say(words) {
+      handle.setAttribute('aria-label', words);
+    },
+  };
+}
+
+/**
+ * A block marked `data-explore` holds one JSON script: inputs on a grid of levels and what every combination of them
+ * comes to for each of one or more weighted results, worked out beforehand, and what follows from them (explore.js). The
+ * runtime builds, in order, a head with the named settings, a slider an input and one for the chance, the figures, one
+ * bar and a note, and keeps the series of the page's charts the block names in step, through each chart's own record, so
+ * that theme, resize and print keep them. Without script the block shows nothing.
+ */
+function buildExplore(block) {
+  let model;
+  try {
+    model = Explore.read(parseJson(block.querySelector('script[type="application/json"]')?.textContent, null));
+  } catch (error) {
+    block.append(el('div', {class: 'chart-error', role: 'alert', text: `${text.broken}: ${error.message}`}));
+    return;
+  }
+  explores += 1;
+  const uid = `explore-${explores}`;
+  block.classList.add('explore');
+  let state = Explore.startState(model);
+  const status = el('p', {class: 'explore-status', 'aria-live': 'polite'});
+  const inputs = model.controls.map((control) => exploreInput(control, uid, (id, position) => update({...state, [id]: position})));
+  const settings = model.settings.map((setting) => {
+    const button = el('button', {type: 'button', class: 'explore-setting', text: setting.label});
+    button.addEventListener('click', () => {
+      const next = Explore.applySetting(model, state, setting);
+      if (next) update(next, true);
+    });
+    return {setting, button};
+  });
+  const readings = []; // one box a figure, made as the first state is read
+  const figures = el('div', {class: 'explore-figures'});
+  const bar = model.bar ? exploreBar(model) : null;
+  const handles = [];
+
+  const head = el('div', {class: 'explore-head'}, [
+    el('h3', {}, [el('span', {text: model.title ?? ''}), el('small', {text: model.hint ?? ''})]),
+    el('div', {class: 'explore-actions'}, settings.map(({button}) => button)),
+  ]);
+  const sliders = el('div', {class: 'explore-inputs'}, inputs.map((entry) => entry.node));
+  block.append(head, sliders, figures);
+  // On a phone the figures stand above the sliders, where the stylesheet holds them in sight while a slider is moved.
+  const seatFigures = () => (narrowQuery?.matches ? sliders.before(figures) : sliders.after(figures));
+  seatFigures();
+  narrowQuery?.addEventListener?.('change', seatFigures);
+  if (bar) block.append(bar.node);
+  if (model.note) block.append(el('p', {class: 'explore-note', text: model.note}));
+  block.append(status);
+
+  // A chart whose line or point follows the reader has its own levels as axes: it is not pinched open on a phone.
+  for (const entry of model.charts) {
+    const record = charts.get(entry.chart);
+    if (record && (entry.contour || entry.curve || entry.point)) record.spec.option.dataZoom ??= [];
+  }
+  for (const entry of model.charts) {
+    const record = charts.get(entry.chart);
+    if (record && entry.point && entry.drag) {
+      handles.push({entry, ...exploreHandle(record, entry, model, () => state, (next) => update(next, true))});
+    }
+  }
+
+  const words = () => Explore.figures(model, state, text.same);
+  function paint() {
+    const shown = words();
+    const said = shown.map(({name, text: figure}) => `${name} ${figure}`);
+    shown.forEach(({name, text: figure}, index) => {
+      if (!readings[index]) {
+        readings[index] = el('b');
+        figures.append(el('div', {class: 'explore-figure'}, [el('span', {text: name}), readings[index]]));
+      }
+      readings[index].textContent = figure;
+    });
+    for (const entry of inputs) entry.show(state[entry.control.id], said);
+    if (bar) bar.show(Explore.valueAt(model, state), said[0]);
+    for (const {setting, button} of settings) {
+      if (setting.solve !== undefined) button.disabled = Explore.applySetting(model, state, setting) === null;
+    }
+    for (const entry of model.charts) setSeriesData(entry.chart, entry.series, Explore.seriesData(model, state, entry));
+    for (const {entry, say} of handles) {
+      const at = [entry.point.x, entry.point.y].filter((id) => id !== 'result')
+        .map((id) => `${model.byId[id].label ?? id} ${Explore.formatNumber(Explore.levelAt(model.byId[id], state[id]), model.byId[id].format)}`);
+      say([text.drag, ...at, ...said].join(', '));
+    }
+    return said;
+  }
+  function update(next, announce = false) {
+    state = next;
+    const said = paint();
+    if (announce) status.textContent = said.join(', ');
+  }
+  paint();
 }
 
 // ---- the rest of the document ------------------------------------------------------------------
@@ -1049,14 +1479,42 @@ function markWide(table, wrap) {
   }
 }
 
+/** A year in the head of a column; one that is the whole head, which is a reported one; and a forecast one (`2027E`). */
+const YEAR = /(?<!\d)(19|20)\d{2}(?!\d)/;
+const REPORTED = /^\s*(19|20)\d{2}\s*$/;
+const FORECAST = /(?<!\d)(19|20)\d{2}E\b/;
+
+/** A table of years that scrolls sideways is shown, the first time it is seen so, at its latest ones where it is a record,
+ * and from its last reported year on where it holds a forecast; its first column is held, and the fade at the edge
+ * follows the scroll. A table shown whole (`data-whole`, of a report read from top to bottom) opens at its left end, as
+ * it is read. */
+function openAtLatest(wrap, table) {
+  const heads = [...(table.tHead?.rows[0]?.cells ?? [])];
+  if (!win.ResizeObserver || !heads.length || !YEAR.test(heads.at(-1).textContent)) return;
+  const ahead = heads.findIndex((head) => FORECAST.test(head.textContent));
+  const reported = heads.slice(0, Math.max(ahead, 0)).findLastIndex((head) => REPORTED.test(head.textContent));
+  const observer = new win.ResizeObserver(() => {
+    if (wrap.scrollWidth - wrap.clientWidth <= 1) return;
+    if (ahead < 0) wrap.scrollLeft = wrap.scrollWidth;
+    else if (reported > 0) wrap.scrollLeft = heads[reported].offsetLeft - heads[1].offsetLeft;
+    observer.disconnect();
+  });
+  observer.observe(wrap);
+}
+
 function wrapTables() {
   for (const table of doc.querySelectorAll('table')) {
-    if (table.parentElement && table.parentElement.classList.contains('table-wrap')) continue;
+    // A bar chart written as a table (`table.bars`) lays itself out: it is not scrolled, carded or aligned.
+    if (table.classList.contains('bars') || table.parentElement?.classList.contains('table-wrap')) continue;
     const wrap = el('div', {class: 'table-wrap'});
     table.before(wrap);
     wrap.append(table);
     alignHeads(table);
-    markWide(table, wrap);
+    // An exhibit's table of figures keeps its columns on a phone too and scrolls in its card, the first column held.
+    const exhibit = table.closest('figure.exhibit');
+    if (!exhibit || table.matches('.words, .listed')) markWide(table, wrap);
+    else watchOverflow(wrap);
+    if (exhibit && !table.hasAttribute('data-whole')) openAtLatest(wrap, table);
   }
 }
 
@@ -1145,7 +1603,9 @@ function hydrate() {
   labelCallouts();
   for (const table of doc.querySelectorAll('table[data-whatif]')) buildWhatIf(table);
   for (const block of doc.querySelectorAll('[data-scenario]')) buildScenario(block);
+  for (const block of doc.querySelectorAll('[data-explore]')) buildExplore(block);
   setupPages();
+  setupLinks();
   setIndexForm();
   updateRelevance();
   stackStickyBars();
@@ -1163,7 +1623,12 @@ function hydrate() {
     });
   }
   if (motionQuery && motionQuery.addEventListener) motionQuery.addEventListener('change', renderAll);
-  if (printQuery && printQuery.addEventListener) printQuery.addEventListener('change', renderAll);
+  if (printQuery && printQuery.addEventListener) printQuery.addEventListener('change', renderNow);
+  // A chart folded in a disclosure is drawn when it opens (`toggle` does not bubble, so it is caught on the way down).
+  doc.addEventListener('toggle', (event) => {
+    if (!(event.target instanceof win.HTMLDetailsElement) || !event.target.open) return;
+    for (const record of charts.values()) if (event.target.contains(record.figure)) scheduleRender(record);
+  }, true);
   afterFrames(flushReady);
 }
 

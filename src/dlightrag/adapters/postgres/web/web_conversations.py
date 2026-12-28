@@ -857,6 +857,24 @@ ORDER BY answer_run_id
 LIMIT $3
 """
 
+_SELECT_CONVERSATIONS_RUN_BATCH = """
+SELECT answer_run_id::text AS answer_run_id
+FROM web_conversation_turns
+WHERE principal_id = $1 AND conversation_id = ANY($2::uuid[])
+ORDER BY answer_run_id
+LIMIT $3
+"""
+
+_LOCK_CONVERSATION_IDS_BATCH = """
+SELECT conversations.conversation_id::text AS conversation_id,
+       conversations.agent_session_id::text AS agent_session_id
+FROM web_conversations AS conversations
+WHERE conversations.principal_id = $1
+  AND conversations.conversation_id = ANY($2::uuid[])
+ORDER BY conversations.conversation_id
+FOR UPDATE OF conversations
+"""
+
 # A delete-all caller waits rather than skipping locked rows: returning while a
 # pre-existing owned conversation survives would be a false success. Every
 # caller locks the same UUID order, which also keeps two delete-all callers from
@@ -1667,6 +1685,49 @@ class PGWebConversationStore(PostgresOperationRunner):
             removed_sessions.update(self._canonical_deleted_sessions(deletion.sessions))
             previous_ids = frozenset(run_ids)
 
+    async def _delete_linked_runs_for_conversations_in_batches(
+        self,
+        conn: Any,
+        *,
+        principal_id: str,
+        conversation_ids: Sequence[str],
+    ) -> set[DeletedSession]:
+        """Delete linked runs across a batch of locked conversations in bounded chunks."""
+        previous_ids: frozenset[str] = frozenset()
+        removed_sessions: set[DeletedSession] = set()
+        while True:
+            rows = await conn.fetch(
+                _SELECT_CONVERSATIONS_RUN_BATCH,
+                principal_id,
+                list(conversation_ids),
+                _DELETE_BATCH_SIZE,
+            )
+            if len(rows) > _DELETE_BATCH_SIZE:
+                raise RuntimeError("conversation run deletion exceeded its batch bound")
+            run_ids = [self._canonical_delete_id(row["answer_run_id"], kind="run") for row in rows]
+            if not run_ids:
+                return removed_sessions
+            if run_ids != sorted(run_ids) or len(set(run_ids)) != len(run_ids):
+                raise RuntimeError("conversation run deletion returned unstable identities")
+            if previous_ids.intersection(run_ids):
+                raise RuntimeError("conversation run deletion made no forward progress")
+
+            deletion = await self._run_store.delete_runs_in(
+                conn,
+                owner_id=principal_id,
+                run_ids=run_ids,
+            )
+            if (
+                not isinstance(deletion, RunDeletion)
+                or type(deletion.runs) is not int
+                or type(deletion.artifacts) is not int
+                or not 0 <= deletion.runs <= len(run_ids)
+                or deletion.artifacts < 0
+            ):
+                raise RuntimeError("run store returned an invalid deletion result")
+            removed_sessions.update(self._canonical_deleted_sessions(deletion.sessions))
+            previous_ids = frozenset(run_ids)
+
     @staticmethod
     def _canonical_deleted_sessions(sessions: Iterable[DeletedSession]) -> set[DeletedSession]:
         return {
@@ -2088,6 +2149,83 @@ class PGWebConversationStore(PostgresOperationRunner):
                 )
                 return ConversationDeletion(
                     conversations=1, sessions=_ordered_sessions(removed_sessions)
+                )
+
+        return await self._run_write(_operation)
+
+    async def delete_conversations(
+        self,
+        principal_id: str,
+        conversation_ids: Sequence[str],
+    ) -> ConversationDeletion:
+        """Delete a selected batch of owned conversations atomically in UUID lock order.
+
+        Locks owned target rows in ascending UUID order (matching ``delete_all_conversations`` so
+        concurrent deleters never deadlock), drains all linked runs across the locked batch in
+        bounded chunks, deletes the conversation rows in one batch statement, and settles
+        unreferenced Agent Sessions. Already-deleted or non-owned IDs are ignored idempotently.
+        """
+        canonical_ids = sorted(
+            {
+                self._canonical_delete_id(conversation_id, kind="conversation")
+                for conversation_id in conversation_ids
+            }
+        )
+        if not canonical_ids:
+            return ConversationDeletion(conversations=0)
+        await self._ensure_initialized()
+
+        async def _operation(conn: Any) -> ConversationDeletion:
+            async with conn.transaction():
+                deleted_count = 0
+                removed_sessions: set[DeletedSession] = set()
+                for start in range(0, len(canonical_ids), _DELETE_BATCH_SIZE):
+                    chunk = canonical_ids[start : start + _DELETE_BATCH_SIZE]
+                    rows = await conn.fetch(_LOCK_CONVERSATION_IDS_BATCH, principal_id, chunk)
+                    conversations = [
+                        (
+                            self._canonical_delete_id(row["conversation_id"], kind="conversation"),
+                            self._canonical_delete_id(
+                                row["agent_session_id"], kind="Agent Session"
+                            ),
+                        )
+                        for row in rows
+                    ]
+                    if not conversations:
+                        continue
+                    locked_ids = [conversation_id for conversation_id, _ in conversations]
+                    if locked_ids != sorted(locked_ids) or len(set(locked_ids)) != len(locked_ids):
+                        raise RuntimeError("conversation deletion returned unstable identities")
+                    removed_sessions |= await self._delete_linked_runs_for_conversations_in_batches(
+                        conn,
+                        principal_id=principal_id,
+                        conversation_ids=locked_ids,
+                    )
+                    deleted_rows = await conn.fetch(
+                        _DELETE_CONVERSATION_BATCH,
+                        principal_id,
+                        locked_ids,
+                        _DELETE_BATCH_SIZE,
+                    )
+                    deleted_conversations = [
+                        (
+                            self._canonical_delete_id(row["conversation_id"], kind="conversation"),
+                            self._canonical_delete_id(
+                                row["agent_session_id"], kind="Agent Session"
+                            ),
+                        )
+                        for row in deleted_rows
+                    ]
+                    if deleted_conversations != conversations:
+                        raise RuntimeError("locked conversations were not deleted exactly once")
+                    removed_sessions |= await self._settle_sessions(
+                        conn,
+                        [(principal_id, session_id) for _, session_id in deleted_conversations],
+                    )
+                    deleted_count += len(deleted_conversations)
+                return ConversationDeletion(
+                    conversations=deleted_count,
+                    sessions=_ordered_sessions(removed_sessions),
                 )
 
         return await self._run_write(_operation)

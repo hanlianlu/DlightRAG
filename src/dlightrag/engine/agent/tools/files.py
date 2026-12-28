@@ -620,6 +620,8 @@ class ViewArgs(BaseModel):
 
     @model_validator(mode="after")
     def _target(self) -> ViewArgs:
+        if self.resource_id is not None:
+            self.url = None  # as read_resource has it: the id is exact, a url beside it its address
         if sum(value is not None for value in (self.path, self.resource_id, self.url)) != 1:
             raise ValueError("view requires exactly one of path, resource_id, or url")
         if self.locator is not None and self.cursor is not None:
@@ -785,8 +787,10 @@ class MaterializeArgs(BaseModel):
 
     @model_validator(mode="after")
     def _one_source(self) -> MaterializeArgs:
-        if (self.resource_id is None) == (self.url is None):
-            raise ValueError("materialize requires exactly one of resource_id or url")
+        if self.resource_id is not None:
+            self.url = None  # as read_resource has it: the id is exact, a url beside it its address
+        elif self.url is None:
+            raise ValueError("materialize requires a resource_id or a url")
         return self
 
 

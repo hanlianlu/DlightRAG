@@ -35,7 +35,58 @@ Mark a figure `<span class="src" data-src="s1">79,600</span>` and name the entri
 
 `<table data-whatif data-label="Revenue level" data-base="4" data-base-label="base">`: its first column names a position of one input, its other columns what the input being there comes to, one row a position. The runtime puts a slider before the table (or before the `<details>` that holds it) that moves from row to row and reads that row out in the words of the table; nothing is computed, so the values must be there already. The slider is a range input with a tick for each row, the base's named, the ends named, and the readings below it in `.kpis`; the arrow keys move a row and Home and End go to the ends. `data-base` is the row it starts at and `data-base-label` marks it; the row the slider is at is marked in the table (`data-current`), and the table stays for a reader who cannot slide.
 
-Where several inputs act together, a `<div data-scenario>` holds one `<script type="application/json">` with `inputs` (each `label`, `stops` in words, `base`), `base_label`, the `names` of the readings, `readout` (their words for every combination of stops, the first input the slowest) and, where charts follow them, `charts`, each `{chart, series, inputs, rows}`: the chart's id, the name of the series that moves, the inputs that move it (by place) and its data for every combination of those. The runtime puts a slider an input and one readout there and redraws those series; nothing is computed, so every combination must be worked out beforehand.
+## The reader's own numbers (`data-explore`)
+
+For a conclusion that rests on a few numbers the reader may set, which act together: sliders over a grid worked out beforehand, what they come to, and charts that follow. `<div data-explore>` holds one `<script type="application/json">`; the runtime builds a head with named settings, a slider an input, up to three figures, one bar and a note. Put it in a `.card` under the chart it moves. It is read between the levels (multilinear), so nothing else is computed; without script it shows nothing.
+
+```html
+<figure class="chart" data-chart="value"></figure>
+<script type="application/json" id="chart-value">{"option": {"title": {"text": "Value by margin", "subtext": "USD a share"},
+  "xAxis": {"type": "value", "min": 10, "max": 30}, "yAxis": {"type": "value", "min": 50, "max": 150},
+  "series": [{"name": "forecast", "type": "line", "data": [[10, 80], [20, 100], [30, 125]]},
+             {"name": "you", "type": "scatter", "data": [[20, 100]]}]}}</script>
+<div data-explore><script type="application/json">{
+  "title": "Your own assumptions", "hint": "right is better",
+  "inputs": [{"id": "margin", "label": "Margin", "levels": [10, 20, 30], "start": 1, "format": {"suffix": "%"},
+              "ends": ["80 a share", "125 a share"], "say": ["A price war.", "As forecast.", "The mix improves."]}],
+  "results": [{"weight": 1, "mean": 100, "start": 100, "rows": [80, 100, 125]}],
+  "figures": ["Value a share", "Against the price", "Call"], "compare": 110,
+  "calls": [{"below": 100, "text": "Avoid"}, {"below": 130, "text": "Hold"}, {"text": "Buy"}],
+  "bar": {"end": 150, "ticks": [0, 50, 100, 150],
+          "marks": [{"at": 100, "label": "Our value", "tone": "own"}, {"at": 110, "label": "Price", "tone": "price"}]},
+  "charts": [{"chart": "value", "series": "you", "point": {"x": "margin", "y": "result"}, "drag": true}],
+  "settings": [{"label": "What the price implies", "solve": "margin"}, {"label": "Our forecast", "to": "start"}]
+}</script></div>
+```
+
+- `inputs`: `levels` run from the worse end to the better, rising or falling; `start` is the place of the report's own level. `format` is `{scale, digits, percent, sign, suffix}` (shown = level × scale). `ends` is a line under each end; `say` a line for left of the start, at it and right of it.
+- `results`: each a `weight`, `rows` (one value for every combination of the inputs' levels, the first input slowest), and optionally `mean` and `start`. The result is (Σ w·mean)(Σ w·row) / (Σ w·start), or Σ w·row where a result has no `mean`. `chance: {id, label, of, from, to, ends, say}` adds a slider for the weight of result `of`; the others keep their proportions.
+- `format` is the result's own (`{"digits": 2}` unless set); `figures` names the result, its difference from `compare` (`same` names no difference) and the `calls` (`below` thresholds, the last without one). `note` is a line under the bar.
+- `solve` (an input's or the chance's `id`) is what a `solved` chart entry moves until the result is `compare`. `settings`: `{label, to: {id: level, ...}}` (an input it does not name goes to its start), `{label, solve: id}` (moves that one from where the reader is; off while nothing reaches `compare`) or `{label, to: "start"}`.
+- `charts`: each `{chart, series}` of the page, the series holding its own starting `data` (not `encode`), and one of:
+  - `rows` with `inputs` (ids): the series' data for every combination of those inputs' levels, the first slowest; `of: <result>` or `of: "mix"` when `rows` is a list of such tables, one a result (`mix` averages them by the weights); `lead`: items kept before the row.
+  - `solved: <index of another entry>`: that entry's series with `solve` at its solution, empty while there is none; `lead` replaces its own.
+  - `contour: {x, y, target}`: the (x level, y level) pairs where the result is `target` (a number or `"compare"`).
+  - `curve: {x}`, optionally with `chance` to hold the chance: (x level, result).
+  - `point: {x, y}` (`y` an input or `"result"`), with `drag: true` for the reader to move it, by pointer or arrow keys.
+- `contour`, `curve` and `point` need value axes (give both `min` and `max` where a point is dragged). The build draws every chart without running the block, so a followed series needs its starting data there.
+
+## Bars against two lines (`table.bars`)
+
+Static markup the runtime leaves alone, so it prints and reads without script: a value a row, with the report's own value and the price as lines behind; `data-kind="range"` is a tornado. Each element says where it is in percent of the plot.
+
+```html
+<table class="bars">
+  <caption><strong>Value when an assumption changes</strong> <small>USD a share</small>
+    <p class="legend"><span><i data-key="own"></i>Our forecast</span><span><i data-key="changed"></i>Changed</span><span><i data-key="price"></i>Price</span></p></caption>
+  <thead><tr><th></th><th class="plot"><span class="mark" data-line="price" data-side="start" style="--at:90%">Price<b>110.00</b></span></th><th>vs price</th></tr></thead>
+  <tbody><tr class="own"><th scope="row"><b>Our forecast</b><em>base</em><small>what was changed</small></th>
+    <td class="plot"><i class="tick" style="--at:50%"></i><i class="line" data-line="price" style="--at:90%"></i><i class="bar" style="--to:82%"></i><span class="value" style="--at:82%">100.00</span></td><td>−9%</td></tr></tbody>
+  <tfoot><tr><td></td><td class="plot ticks"><span style="--at:0%">0</span><span style="--at:100%">122</span></td><td></td></tr></tfoot>
+</table>
+```
+
+`tr.group` names a group (`th`, then a `td.plot` with the ticks and lines, then an empty `td`). A tornado has two cells a row: `i.bar[data-side="low"]` and `[data-side="high"]` with `--from`/`--to` either side of the own line, and `span.end[data-end="low"|"high"]` at `--at`, holding the value in `<b>` and the level after it.
 
 ## A chart
 
@@ -52,7 +103,9 @@ Where several inputs act together, a `<div data-scenario>` holds one `<script ty
 - `title.text` and `title.subtext` become the caption above the chart, so do not repeat them in HTML. The legend, axes, fonts, sizes and colours come from the runtime: do not set `fontSize`, `grid`, `legend` placement, or `color`.
 - `"palette"`: unset (categorical, up to six series), `"highlight"` (one gold series, the rest stone), `"sequential"`, `"diverging"`.
 - `"context": true` on a series draws it as what the others are read against (a range behind a line, last year behind this one): in the muted ink of the words, with no colour of the palette.
-- `orient`: `auto` lays long or many vertical-bar categories out horizontally on narrow widths; `keep` stops that.
+- `orient`: `auto` lays vertical bars down on a narrow figure where their labels are long or many, and at any width where a label would not fit under its bar on two lines; `narrow` lays them down on every narrow figure, `keep` never.
+- `"narrow": {...}` in the option or in a series holds for a narrow figure alone, merged over the rest (a label left out, a shorter name).
+- `"digits": 1` says every value of the tooltip at that many decimals. `"tips"` writes the tooltip itself, one entry a place of the category axis in its order, `null` for none: a head, then a name and a figure a line (`["2027", ["Revenue", "71,862"], ["Growth", "+2.0%"]]`), all of it text.
 - A formatter is a template string (`"{b}: {c}"`), never a function.
 
 ## Slicers

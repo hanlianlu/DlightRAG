@@ -39,6 +39,7 @@ stale. Statuses are quoted from each ADR's own `## Status` section.
 | [0045](0045-profile-memory-is-maintained-per-session-and-owned-across-them.md) | Profile Memory and Skill-Scoped Experiences | Accepted and implemented. |
 | [0046](0046-a-skills-documents-are-its-authors-to-publish.md) | Skill Tiers, Publication, Procedure Authority, and Protected Masking | Accepted and implemented. |
 | [0057](0057-a-skill-names-what-a-run-must-read.md) | Skill Required Reads and Verifier-Attested Delivery | Accepted and implemented. |
+| [0138](0138-a-page-a-skill-seals-is-read-before-it-goes-out-by-a-model-that-had-no-part-in-it.md) | A Page a Skill Seals Is Read Before It Goes Out by a Model That Had No Part in It | Accepted and implemented. |
 
 ## Models, Policies & Observability
 
