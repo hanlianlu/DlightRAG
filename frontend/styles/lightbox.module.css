@@ -7,7 +7,7 @@
 .imageLightbox {
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  z-index: var(--z-lightbox);
   display: none;
   align-items: center;
   justify-content: center;
@@ -43,7 +43,7 @@
   line-height: 1;
   cursor: pointer;
   transition: background var(--duration-control), color var(--duration-control);
-  z-index: 1001;
+  z-index: calc(var(--z-lightbox) + 1);
 }
 
 .imageLightboxPrev {

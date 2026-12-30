@@ -3,6 +3,7 @@
 /** The goal bar: what it reads, and the reader's controls. */
 
 import {expect} from '@esm-bundle/chai';
+import {waitFor} from '../testing/dom.ts';
 import type {DlGoalBar} from './goal-bar.ts';
 import './goal-bar.ts';
 
@@ -300,4 +301,41 @@ it('resumes over the composer\'s current selection of workspaces, and over none 
   await settleBar(bar);
 
   expect(posts.filter((post) => post.body.action === 'resume').map((post) => post.body.workspaces)).to.deep.equal([['finance'], undefined]);
+});
+
+it('drops a stale overlapping goal refresh when a newer refresh on the same conversation settles first', async () => {
+  let resolveFirst!: (value: Response) => void;
+  let firstSignal: AbortSignal | undefined;
+  let calls = 0;
+  window.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    calls += 1;
+    if (calls === 1) {
+      firstSignal = init?.signal ?? undefined;
+      return await new Promise<Response>((resolve) => {
+        resolveFirst = resolve;
+      });
+    }
+    return new Response(JSON.stringify(goalWire({objective: 'Fresh objective', rounds_started: 2})), {
+      status: 200,
+      headers: {'Content-Type': 'application/json'},
+    });
+  }) as typeof fetch;
+
+  const bar = document.createElement('dl-goal-bar') as DlGoalBar;
+  bar.conversationId = 'c-1';
+  document.body.append(bar);
+  await waitFor(() => calls === 1);
+
+  bar.refresh();
+  await waitFor(() => text(bar).includes('Fresh objective'));
+  expect(firstSignal?.aborted, 'newer refresh aborts superseded request').to.equal(true);
+
+  // Even when a transport ignores abort and resolves later, isCurrent() drops the stale payload.
+  resolveFirst(new Response(JSON.stringify(goalWire({objective: 'Stale objective'})), {
+    status: 200,
+    headers: {'Content-Type': 'application/json'},
+  }));
+  await settleBar(bar);
+  expect(text(bar)).to.contain('Fresh objective');
+  expect(text(bar)).to.not.contain('Stale objective');
 });

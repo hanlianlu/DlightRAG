@@ -18,6 +18,54 @@ export interface OwnedModalOptions {
 /** Active backdrop-dismiss teardown per dialog, replaced cleanly if reopened. */
 const scrimCleanups = new WeakMap<HTMLDialogElement, () => void>();
 
+/** Open modal dialogs registered via `showOwnedModal`, in ascending open order (topmost last). */
+const openDialogs: HTMLDialogElement[] = [];
+const openCleanups = new WeakMap<HTMLDialogElement, () => void>();
+
+function pruneClosedDialogs(): void {
+  for (let index = openDialogs.length - 1; index >= 0; index -= 1) {
+    const candidate = openDialogs[index];
+    if (!candidate?.open || !candidate.isConnected) {
+      if (candidate) {
+        openCleanups.get(candidate)?.();
+        openCleanups.delete(candidate);
+      }
+      openDialogs.splice(index, 1);
+    }
+  }
+}
+
+function trackOpenDialog(dialog: HTMLDialogElement): void {
+  pruneClosedDialogs();
+  openCleanups.get(dialog)?.();
+  const existing = openDialogs.indexOf(dialog);
+  if (existing !== -1) openDialogs.splice(existing, 1);
+  openDialogs.push(dialog);
+  const onClose = (): void => {
+    if (dialog.open) return;
+    const index = openDialogs.indexOf(dialog);
+    if (index !== -1) openDialogs.splice(index, 1);
+    openCleanups.delete(dialog);
+    dialog.removeEventListener('close', onClose);
+  };
+  openCleanups.set(dialog, () => { dialog.removeEventListener('close', onClose); });
+  dialog.addEventListener('close', onClose);
+}
+
+/** The topmost open modal dialog inside `root` registered via `showOwnedModal`, optionally matching `predicate`. */
+export function topOpenDialog(
+  root: ParentNode,
+  predicate?: (dialog: HTMLDialogElement) => boolean,
+): HTMLDialogElement | null {
+  pruneClosedDialogs();
+  for (let index = openDialogs.length - 1; index >= 0; index -= 1) {
+    const dialog = openDialogs[index];
+    if (!dialog || !root.contains(dialog)) continue;
+    if (!predicate || predicate(dialog)) return dialog;
+  }
+  return null;
+}
+
 function detachScrimDismiss(dialog: HTMLDialogElement): void {
   scrimCleanups.get(dialog)?.();
   scrimCleanups.delete(dialog);
@@ -62,6 +110,7 @@ export function showOwnedModal(
 ): void {
   detachScrimDismiss(dialog);
   dialog.showModal();
+  trackOpenDialog(dialog);
   if (options?.onScrimDismiss) {
     const onDismiss = options.onScrimDismiss === true
       ? () => { dialog.close(); }

@@ -35,33 +35,27 @@ test('shell querySelector targets are Feature custom elements', () => {
   assert.equal(source.includes('document.getElementById'), false, 'the Shell reaches Features by tag, never by id');
 });
 
-const SHARED_STORES = [
-  'ConversationStore',
-  'WorkspaceStore',
-  'IngestStore',
-  'AttachmentStore',
-  'AnswerSubmissionRegistry',
-  'KeptJudgements',
-  'KeptTraces',
-  'RunActivityStore',
-];
+function sharedStoresFromHandles(frontend: string): string[] {
+  const handles = readFileSync(join(frontend, 'stores', 'app-handles.ts'), 'utf8');
+  return [...new Set([...handles.matchAll(/\bnew ([A-Z]\w+)\(/g)].map((match) => match[1]!))];
+}
 
 test('createAppHandles is the only constructor of the shared stores', () => {
   const frontend = join(dirname(APP), '..');
+  const sharedStores = sharedStoresFromHandles(frontend);
+  assert.ok(sharedStores.length >= 11, 'expected every shared store constructed in createAppHandles');
   const offenders: string[] = [];
   for (const directory of ['api', 'lib', 'stores', 'ui']) {
     for (const name of readdirSync(join(frontend, directory))) {
       if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue;
       if (directory === 'stores' && name === 'app-handles.ts') continue;
       const source = readFileSync(join(frontend, directory, name), 'utf8');
-      for (const store of SHARED_STORES) {
+      for (const store of sharedStores) {
         if (new RegExp(`\\bnew ${store}\\(`).test(source)) offenders.push(`${directory}/${name}: ${store}`);
       }
     }
   }
   assert.deepEqual(offenders, []);
-  const handles = readFileSync(join(frontend, 'stores', 'app-handles.ts'), 'utf8');
-  for (const store of SHARED_STORES) assert.match(handles, new RegExp(`\\bnew ${store}\\(`));
 });
 
 test('no store module holds an instance of its own: state a module keeps is the bag\'s', () => {

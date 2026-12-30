@@ -27,7 +27,7 @@
     transform: translateX(-100%);
     transition: transform var(--duration-shell) var(--easing-standard);
     width: var(--layout-chat-sidebar-width);
-    z-index: 120;
+    z-index: var(--z-drawer);
 }
 
 :global(.conversation-top-row) {
@@ -470,7 +470,7 @@
     background: var(--color-scrim);
     inset: 0;
     position: fixed;
-    z-index: 110;
+    z-index: var(--z-canvas);
 }
 
 :global(#delete-all-conversations-dialog h2) {

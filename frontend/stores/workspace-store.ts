@@ -15,11 +15,13 @@ type WorkspacePageLoader = (
 ) => Promise<WorkspacePage>;
 
 function setCookie(name: string, value: string): void {
+  if (typeof document === 'undefined') return;
   // biome-ignore lint/suspicious/noDocumentCookie: cookies are the workspace preference channel
   document.cookie = `${name}=${encodeURIComponent(value)};path=/;SameSite=Lax`;
 }
 
 function clearCookie(name: string): void {
+  if (typeof document === 'undefined') return;
   // biome-ignore lint/suspicious/noDocumentCookie: cookies are the workspace preference channel
   document.cookie = `${name}=;path=/;SameSite=Lax;Max-Age=0`;
 }
@@ -177,6 +179,19 @@ export class WorkspaceStore extends Store {
     if (!this.#known.includes(record.workspace)) this.#known.push(record.workspace);
     this.#active = [record.workspace];
     this.#primary = record.workspace;
+    this.#syncCookies();
+    this.changed();
+  }
+
+  /** Forget every workspace record, selection, and in-flight page load (used on sign-out). */
+  reset(): void {
+    this.#pager.reset(null);
+    this.#loader = null;
+    this.#records = [];
+    this.#known = [];
+    this.#active = [];
+    this.#primary = '';
+    this.#deploymentDefault = '';
     this.#syncCookies();
     this.changed();
   }

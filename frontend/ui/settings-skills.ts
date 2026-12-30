@@ -296,11 +296,11 @@ export class DlSettingsSkills extends LightElement {
 
   #empty(): TemplateResult {
     return html`
-      <div class="${shared.card} ${shared.empty}">
-        <span class=${shared.emptyIcon}>${icon('skills', {size: 'md'})}</span>
-        <h4 id="skills-empty-title" class=${shared.emptyTitle} tabindex="-1">${
+      <div class="${shared.card} dl-empty-state ${shared.emptyCard}">
+        <span class="dl-empty-state-icon">${icon('skills', {size: 'md'})}</span>
+        <h4 id="skills-empty-title" class="dl-empty-state-title" tabindex="-1">${
           msg('No skills of your own yet', {id: 'settings.skills.emptyTitle'})}</h4>
-        <span class="dl-note ${shared.emptyBody}">${msg(
+        <span class="dl-note dl-empty-state-body">${msg(
           'Ask the agent to create one and it will appear here.',
           {id: 'settings.skills.emptyBody'},
         )}</span>

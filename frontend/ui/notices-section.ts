@@ -13,6 +13,7 @@ import {icon} from '../design-system/index.ts';
 import {raise} from '../lib/dom.ts';
 import {LightElement, StoreController} from '../lib/lit-host.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
+import type {NoticeStore} from '../stores/notice-store.ts';
 
 export interface NoticesIntentDetail {
   noticeId: string | null;
@@ -29,6 +30,8 @@ export class DlNoticesSection extends LightElement {
   /** The page is ready for the owner's data: summary polling starts once it is. */
   declare enabled: boolean;
 
+  #polledStore: NoticeStore | null = null;
+
   constructor() {
     super();
     this.handles = productionHandles();
@@ -36,14 +39,27 @@ export class DlNoticesSection extends LightElement {
     new StoreController(this, () => [this.handles.notices]);
   }
 
+  override connectedCallback(): void {
+    super.connectedCallback();
+    this.#syncPolling();
+  }
+
   override disconnectedCallback(): void {
-    this.handles.notices.stopPolling();
+    this.#polledStore?.stopPolling();
+    this.#polledStore = null;
     super.disconnectedCallback();
   }
 
   protected override willUpdate(): void {
-    if (this.enabled) this.handles.notices.startPolling();
-    else this.handles.notices.stopPolling();
+    this.#syncPolling();
+  }
+
+  #syncPolling(): void {
+    const target = this.isConnected && this.enabled ? this.handles.notices : null;
+    if (target === this.#polledStore) return;
+    this.#polledStore?.stopPolling();
+    this.#polledStore = target;
+    target?.startPolling();
   }
 
   protected override render(): TemplateResult {

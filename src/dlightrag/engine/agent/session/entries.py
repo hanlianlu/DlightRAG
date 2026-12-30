@@ -206,6 +206,8 @@ class DeliveryWarningEntry(SessionEntry):
 
     It is internal evidence, not a human instruction: the runtime appends it after a final
     response is proposed, so the model can correct the record before the operation completes.
+    ``content`` is what the model is told, and it stays in the history where it was said: the
+    work that follows answers it, and a history that hid it would be one no provider ever sent.
     """
 
     operation_id: str
@@ -222,6 +224,22 @@ class DeliveryWarningEntry(SessionEntry):
             raise ValueError("Delivery warning attempt must be positive")
         if not self.findings:
             raise ValueError("Delivery warning must carry findings")
+
+    @property
+    def content(self) -> str:
+        findings = "\n".join(self.findings)
+        return (
+            "[delivery check: from the harness, not a new user turn]\n"
+            "These findings about the answer above are requirements, not suggestions:\n"
+            f"{findings}\n\n"
+            "Do the work they name with the tools available: read the declared documents; "
+            "produce the input the verifier checks; run the verifier. Do not substitute "
+            "hand calculations, prose, or a caveat for that work. If the work is "
+            "impossible or the user's request forbids it, say so in user-facing terms. "
+            "Only after that, write the final answer for the user whole, starting with the "
+            "answer itself. In that answer do not mention this check, the Skill, its gates, its "
+            "validator, or the repair process."
+        )
 
     def canonical_payload(self) -> JsonValue:
         return {

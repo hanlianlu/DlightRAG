@@ -1,7 +1,9 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import {expect} from '@esm-bundle/chai';
-import {modalResult, showOwnedModal} from './modal.ts';
+import {modalResult, showOwnedModal, topOpenDialog} from './modal.ts';
+import type {DlContinuationDialog} from './run-dialogs.ts';
+import './run-dialogs.ts';
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -101,4 +103,40 @@ it('supports a guarded onScrimDismiss callback on showOwnedModal without leaking
   expect(calls).to.equal(2);
   expect(dialog.open).to.equal(true);
   dialog.close();
+});
+
+it('tracks open modal dialogs in open order via topOpenDialog and prunes closed ones', () => {
+  const host = document.createElement('div');
+  const first = question();
+  const second = question();
+  host.append(first.owner, second.owner);
+  document.body.append(host);
+
+  showOwnedModal(first.owner, first.dialog);
+  showOwnedModal(second.owner, second.dialog);
+  expect(topOpenDialog(host)).to.equal(second.dialog);
+
+  second.dialog.close();
+  expect(topOpenDialog(host)).to.equal(first.dialog);
+
+  first.dialog.close();
+  expect(topOpenDialog(host)).to.equal(null);
+});
+
+it('restores focus to its opener when DlContinuationDialog closes', async () => {
+  const trigger = document.createElement('button');
+  trigger.textContent = 'Fork';
+  const dialogHost = document.createElement('dl-continuation-dialog') as DlContinuationDialog;
+  document.body.append(trigger, dialogHost);
+  await dialogHost.updateComplete;
+
+  trigger.focus();
+  dialogHost.open();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const dialog = dialogHost.querySelector<HTMLDialogElement>('dialog')!;
+  expect(dialog.open).to.equal(true);
+
+  dialog.close('cancel');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(document.activeElement === trigger).to.equal(true);
 });

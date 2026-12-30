@@ -85,7 +85,6 @@ from dlightrag.engine.agent.run.tool_loading import OnDemandTools, put_back
 from dlightrag.engine.agent.session.entries import (
     AssistantMessageEntry,
     CompactionEntry,
-    DeliveryWarningEntry,
     SessionEntry,
 )
 from dlightrag.engine.agent.session.fold import (
@@ -145,7 +144,7 @@ from dlightrag.engine.ai.messages import LOAD_TOOLS, AssistantTurn, ToolDefiniti
 from dlightrag.engine.ai.providers.base import provider_input_tokens, usage_counters
 from dlightrag.engine.ai.replay import strip_message_thinking_blocks
 from dlightrag.engine.ai.telemetry import Telemetry
-from dlightrag.engine.ai.tokens import declaration_tokens, estimate_messages_tokens
+from dlightrag.engine.ai.tokens import declaration_tokens
 from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceLedger
 from dlightrag.engine.evidence.model import EvidenceItem
 from dlightrag.engine.runtime.agentspace import AgentspaceStore, SessionNoteRecord
@@ -208,26 +207,6 @@ class ChildAttachmentAdmissions:
 
     inherited: dict[str, int]
     cumulative: dict[str, int]
-
-
-def _pending_repair(context: RuntimeContext) -> tuple[str, ...]:
-    """The newest delivery warning that belongs to this Operation and still follows its draft."""
-    graph = context.snapshot.graph
-    if graph is None:
-        return ()
-    entries = graph.ancestry()
-    assistant_sequence = max(
-        (entry.sequence for entry in entries if isinstance(entry, AssistantMessageEntry)),
-        default=0,
-    )
-    for entry in reversed(entries):
-        if (
-            isinstance(entry, DeliveryWarningEntry)
-            and entry.operation_id == context.operation_id.value
-            and entry.sequence > assistant_sequence
-        ):
-            return entry.findings
-    return ()
 
 
 class RunOrchestrator:
@@ -583,35 +562,18 @@ class RunOrchestrator:
         ):
             self._require_compactable_floor(run, tool_schema_tokens)
             return CompactionRequired()
-        messages = composed.messages
-        measured_tokens = composed.measured_tokens
-        repair = _pending_repair(runtime_context)
-        if repair:
-            # The repair envelope is this request's alone, after the stable prefix: it is no
-            # part of the prefix the next request repeats, and stable_prefix < len(messages)
-            # tells the runtime to strip thinking_blocks from any turn generated over it.
-            repair_msgs = run.context.repair_messages(repair)
-            messages = [*messages, *repair_msgs]
-            if measured_tokens is not None:
-                measured_tokens = measured_tokens + estimate_messages_tokens(repair_msgs)
-        try:
-            max_tokens = run.context.output_allowance(
-                messages,
-                additional_input_tokens=tool_schema_tokens,
-                measured_tokens=measured_tokens,
-            )
-        except TypeError:
-            max_tokens = run.context.output_allowance(
-                messages,
-                additional_input_tokens=tool_schema_tokens,
-            )
+        max_tokens = run.context.output_allowance(
+            composed.messages,
+            additional_input_tokens=tool_schema_tokens,
+            measured_tokens=composed.measured_tokens,
+        )
         wrap_up = getattr(runtime_context.state, "wrap_up", None) is not None
         return RequestSnapshot.from_values(
             operation_id=runtime_context.operation_id,
             turn_number=getattr(runtime_context.state, "turn_count", 0) + 1,
             plan_digest=runtime_context.meta.plan_digest,
             model_role=run.model_role,
-            messages=messages,
+            messages=composed.messages,
             tools=[asdict(definition) for definition in declared],
             tool_choice="none" if wrap_up else "auto",
             max_tokens=max_tokens,

@@ -4,8 +4,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {browserTimeZone} from './browser-time-zone.ts';
 import {AnswerSubmissionError} from './web-command-error.ts';
-import {ApiError} from './wire.ts';
+import {ApiError, onSignedOut} from './wire.ts';
 import {
+  fetchConversationAttachmentBlob,
   getAnswerActivityPage,
   forkAnswerRun,
   getAnswerRunChild,
@@ -843,4 +844,22 @@ test('getAnswerStepSearch parses optional snippet and agent_counts and defaults 
   });
   const withoutExtras = await getAnswerStepSearch('run-1', 'none', null, new AbortController().signal);
   assert.equal(withoutExtras.agentCounts, null);
+});
+
+test('fetchConversationAttachmentBlob signals sign-out via noteRefusal on HTTP 401', async () => {
+  let signedOut = 0;
+  const stop = onSignedOut(() => { signedOut += 1; });
+  globalThis.fetch = async () => new Response(JSON.stringify({detail: 'Unauthorized'}), {
+    status: 401,
+    headers: {'Content-Type': 'application/json'},
+  });
+  try {
+    await assert.rejects(
+      fetchConversationAttachmentBlob('/web/api/conversations/c1/attachments/a1'),
+      (err: unknown) => err instanceof ApiError && err.status === 401,
+    );
+    assert.equal(signedOut, 1);
+  } finally {
+    stop();
+  }
 });

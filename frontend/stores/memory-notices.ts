@@ -25,6 +25,7 @@ import {
   memoryOperationIdentity,
   type RunMemoryChange,
 } from '../api/memory.ts';
+import {browserVisibility, type PageVisibility} from '../lib/connectivity.ts';
 import {Store} from './base.ts';
 
 /** Milliseconds after a Run is seen to settle at which the notice looks again for what the pass learned. */
@@ -35,26 +36,11 @@ export interface MemoryNoticeChange extends RunMemoryChange {
   readonly undone: boolean;
 }
 
-/** Whether the page is being looked at, and when that changes: the tries of a watch wait for it. */
-export interface PageVisibility {
-  visible(): boolean;
-  /** Call `handler` whenever the page is shown or hidden; the result stops it. */
-  onChange(handler: () => void): () => void;
-}
-
 interface MemoryNoticesOptions {
   delays?: readonly number[];
   read?: (runId: string, signal: AbortSignal) => Promise<readonly RunMemoryChange[]>;
   visibility?: PageVisibility;
 }
-
-const documentVisibility: PageVisibility = {
-  visible: () => document.visibilityState === 'visible',
-  onChange: (handler) => {
-    document.addEventListener('visibilitychange', handler);
-    return () => { document.removeEventListener('visibilitychange', handler); };
-  },
-};
 
 /** A Run's watch: which try is next, its timer, and whether a try fell due while the page was hidden. */
 interface Watch {
@@ -93,7 +79,7 @@ export class MemoryNotices extends Store {
     super();
     this.#delays = options.delays ?? WATCH_DELAYS_MS;
     this.#read = options.read ?? listRunMemoryChanges;
-    this.#visibility = options.visibility ?? documentVisibility;
+    this.#visibility = options.visibility ?? browserVisibility;
   }
 
   /** What the Run left that the notice shows, oldest first, including what the reader has taken back. */

@@ -17,7 +17,6 @@ import type {
   RunOverview,
   StepSearchPage,
   ChildObservation,
-  TraceSearch,
 } from '../api/conversations.ts';
 import {
   getAnswerActivityEntryDetail,
@@ -27,7 +26,6 @@ import {
   getAnswerRunChildrenPage,
   getAnswerRunOverview,
   getAnswerStepSearch,
-  getAnswerTraceSearch,
 } from '../api/conversations.ts';
 import type {ChatTurnView} from '../lib/chat-views.ts';
 import {mainAgentStatus} from '../lib/main-agent.ts';
@@ -44,8 +42,6 @@ export interface TracesSource {
   observe(childSessionId: string, signal: AbortSignal): Promise<ChildObservation>;
   /** Read a child ahead of the click: a source that keeps pages reads it when its row is warmed. */
   warm?(childSessionId: string): void;
-  /** The messages of one agent's transcript holding the reader's words, when the source can search. */
-  search?(text: string): Promise<TraceSearch>;
   /** The Run's whole-Run overview: totals, agents, and the capped findings list. It is an aggregate
    *  read, so the dock can follow a Run without reading its steps. */
   overview(signal: AbortSignal): Promise<RunOverview>;
@@ -87,6 +83,5 @@ export function runTracesSource(runId: string, deps: RunTracesDeps): TracesSourc
     activity: (agent, cursor, signal, filter) => getAnswerActivityPage(runId, agent, cursor, signal, filter),
     since: (agent, sequence, signal, filter) => getAnswerActivitySince(runId, agent, sequence, signal, filter),
     entryDetail: (agent, sequence, signal) => getAnswerActivityEntryDetail(runId, agent, sequence, signal),
-    search: (text) => getAnswerTraceSearch(runId, text),
   };
 }

@@ -10,7 +10,7 @@ export function markedText(text: string, terms: readonly string[]): TemplateResu
   const pattern = new RegExp(`(${wanted.map(escapeTerm).join('|')})`, 'gi');
   return html`${text
     .split(pattern)
-    .map((part, index) => (index % 2 === 1 ? html`<mark>${part}</mark>` : part))}`;
+    .map((part, index) => (index % 2 === 1 ? html`<mark class="dl-mark">${part}</mark>` : part))}`;
 }
 
 function escapeTerm(term: string): string {

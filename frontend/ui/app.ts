@@ -23,6 +23,7 @@ import type {
   DlArtifactCanvas,
 } from './artifact-canvas.ts';
 import './artifact-canvas.ts';
+import type {ConversationIntentDetail} from './conversation-list.ts';
 import type {
   ConversationSidebarStateDetail,
   DlConversationSidebar,
@@ -49,7 +50,8 @@ import type {AgentspaceRunOpenDetail} from './inspector-agentspace.ts';
 import type {LiveControlReleasedDetail} from './inspector-live.ts';
 import type {HumanWaitHandBackDetail} from './human-wait-card.ts';
 import './inspector.ts';
-import type {ModalStateDetail} from './modal.ts';
+import {type ModalStateDetail, topOpenDialog} from './modal.ts';
+import type {ScheduleIntentDetail} from './schedule-section.ts';
 import type {DlSettingsDialog} from './settings.ts';
 import type {SettingsRequestDetail} from './settings-summary.ts';
 import './settings.ts';
@@ -62,7 +64,13 @@ import './run-dialogs.ts';
 import './notifications.ts';
 import './run-notifications.ts';
 import './theme.ts';
-import {type DlToastRegion, type ToastRequestDetail, type ToastTone, toastRegionOf} from './toast.ts';
+import {
+  type DlToastRegion,
+  shellToastRegionOf,
+  type ToastRequestDetail,
+  type ToastTone,
+  toastRegionOf,
+} from './toast.ts';
 import './toast.ts';
 import './workspace-scope.ts';
 
@@ -384,6 +392,8 @@ export class DlApp extends LightElement {
         @dl-modal-state-change=${this.#modalStateChanged}
         @dl-conversation-sidebar-opening=${this.#conversationSidebarOpening}
         @dl-conversation-sidebar-state-change=${this.#conversationSidebarStateChanged}
+        @dl-conversation-select=${this.#conversationSelected}
+        @dl-schedule-intent=${this.#scheduleIntent}
         @dl-conversation-chosen=${this.#focusComposer}
         @dl-toast-focus-lost=${this.#focusComposer}
         @dl-inspector-opening=${this.#inspectorOpening}
@@ -547,11 +557,23 @@ export class DlApp extends LightElement {
       ?.handleMemoryOperation(event.detail);
   }
 
-  /** The region that shows a notice of this tone. While Settings is open it holds the top layer and the
-   *  shell's regions lie under its scrim, so a notice from anywhere shows in the dialog's own. */
+  #conversationSelected(event: CustomEvent<ConversationIntentDetail>): void {
+    event.stopPropagation();
+    void this.#conversationSidebar()?.selectConversation(event.detail.conversationId);
+  }
+
+  #scheduleIntent(event: CustomEvent<ScheduleIntentDetail>): void {
+    event.stopPropagation();
+    void this.#conversationSidebar()?.handleScheduleIntent(event.detail);
+  }
+
+  /** The region that shows a notice of this tone. While any modal dialog with its own toast regions
+   *  holds the top layer, the shell's regions lie under its scrim, so a notice from anywhere shows
+   *  in the topmost open dialog's own region. When no modal is open, only the shell's own regions
+   *  are eligible so a closing dialog's carryover toast never bounces back into its unmounting DOM. */
   #toast(tone: ToastTone = 'receipt'): DlToastRegion | undefined {
-    const settings = this.querySelector<DlSettingsDialog>('dl-settings-dialog');
-    return toastRegionOf(settings?.openDialog ?? this, tone);
+    const dialog = topOpenDialog(this, (candidate) => toastRegionOf(candidate, tone) !== undefined);
+    return dialog ? toastRegionOf(dialog, tone) : shellToastRegionOf(this, tone);
   }
 
   #toastRequested(event: CustomEvent<ToastRequestDetail>): void {

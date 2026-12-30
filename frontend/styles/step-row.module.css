@@ -67,4 +67,25 @@
     outline: 2px solid var(--focus-ring-color);
     outline-offset: -2px;
   }
+
+  /* Shared duration waterfall bar used in both the Inspector Activity pane and Trajectory Studio. */
+  .waterfallTrack {
+    background: var(--color-divider);
+    block-size: 0.25rem;
+    border-radius: var(--radius-pill);
+    inline-size: var(--wf-width, 2.5rem);
+    overflow: hidden;
+  }
+
+  .waterfallFill {
+    background: var(--color-accent-indicator);
+    block-size: 100%;
+    border-radius: var(--radius-pill);
+    display: block;
+    inline-size: var(--wf, 0%);
+  }
+
+  .waterfallFill[data-state='failed'] {
+    background: var(--color-danger);
+  }
 }

@@ -23,7 +23,7 @@ import {createRef, ref, type Ref} from 'lit/directives/ref.js';
 import type {MemoryOperationEvent} from '../api/memory.ts';
 import {type IconName, icon, rovingFocusKeydown} from '../design-system/index.ts';
 import {PHONE_DIALOG_MEDIA} from '../lib/breakpoints.ts';
-import {focusedElement} from '../lib/dom.ts';
+import {FocusReturn} from '../lib/focus-return.ts';
 import {LightElement, MediaController} from '../lib/lit-host.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import styles from '../styles/settings-dialog.module.css';
@@ -41,8 +41,12 @@ import './settings-privacy.ts';
 import './settings-skills.ts';
 import type {SettingsSection, SettingsSummary} from './settings-summary.ts';
 import './toast.ts';
-import {requestToast} from './toast-request.ts';
-import {type ToastRequestDetail, toastRegionOf} from './toast.ts';
+import {
+  carryOverDialogToasts,
+  renderDialogToastRegions,
+  routeDialogToast,
+  type ToastRequestDetail,
+} from './toast.ts';
 
 type Group = 'agent' | 'data' | 'general' | 'deployment';
 
@@ -282,7 +286,7 @@ export class DlSettingsDialog extends LightElement {
   declare level: 'list' | 'page';
   declare summaries: Partial<Record<SettingsSection, SettingsSummary>>;
 
-  #returnFocus: HTMLElement | null = null;
+  readonly #returnFocus = new FocusReturn();
   readonly #phone = new MediaController(this, PHONE_DIALOG_MEDIA);
   readonly #dialogRef: Ref<HTMLDialogElement> = createRef();
   readonly #discardDialogRef: Ref<HTMLDialogElement> = createRef();
@@ -291,8 +295,6 @@ export class DlSettingsDialog extends LightElement {
   readonly #memoryPageRef: Ref<HTMLElementTagNameMap['dl-settings-memory']> = createRef();
   readonly #modelsPageRef: Ref<HTMLElementTagNameMap['dl-settings-models']> = createRef();
   readonly #policiesPageRef: Ref<HTMLElementTagNameMap['dl-settings-policies']> = createRef();
-  readonly #noticeToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
-  readonly #errorToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
   readonly #navRefs = new Map<SettingsSection, Ref<HTMLButtonElement>>();
 
   constructor() {
@@ -309,6 +311,7 @@ export class DlSettingsDialog extends LightElement {
   }
 
   override disconnectedCallback(): void {
+    this.#returnFocus.discard();
     document.body.classList.remove('settings-open');
     super.disconnectedCallback();
   }
@@ -322,7 +325,7 @@ export class DlSettingsDialog extends LightElement {
   async open(returnFocus?: HTMLElement | null, page?: SettingsSection): Promise<void> {
     const signal = this.lifetime;
     if (signal.aborted) return;
-    this.#returnFocus = returnFocus ?? focusedElement();
+    this.#returnFocus.remember(returnFocus);
     if (this.mounted && this.#dialog()?.open === false) {
       // The last session closed and its close event is still on its way: end it here, so this
       // one reads on pages of its own and not on the ones the last left behind.
@@ -435,9 +438,7 @@ export class DlSettingsDialog extends LightElement {
             </div>
           </section>
         </div>
-        ${this.mounted ? html`
-          <dl-toast-region class="toast" ${ref(this.#noticeToastRef)}></dl-toast-region>
-          <dl-toast-region class="toast" tone="error" ${ref(this.#errorToastRef)}></dl-toast-region>` : nothing}
+        ${this.mounted ? renderDialogToastRegions() : nothing}
         <dialog id="settings-discard" class="confirm-dialog" aria-labelledby="settings-discard-title"
                 ${ref(this.#discardDialogRef)}>
           <form method="dialog" novalidate>
@@ -602,34 +603,19 @@ export class DlSettingsDialog extends LightElement {
 
   /** While Settings is open its own region shows a page's notice, above the scrim; otherwise the shell does. */
   #toastRequested = (event: CustomEvent<ToastRequestDetail>): void => {
-    const dialog = this.openDialog;
-    const toast = dialog ? toastRegionOf(dialog, event.detail.tone) : undefined;
-    if (!toast) return;
-    event.stopPropagation();
-    toast.show(event.detail);
+    routeDialogToast(this.openDialog, event);
   };
 
   #closed = (): void => {
     // The event is queued when the dialog closes, so it can arrive after Settings opened again;
     // it then reports the session before this one, which has nothing left to tear down.
     if (this.#dialog()?.open) return;
-    // What still awaits the reader outlives the dialog, an Undo and an error alike (one raised from the shell
-    // while Settings was open is gone with it otherwise): the shell's regions take it over. Focus goes back to
-    // where Settings was opened from, not to an Undo the reader never reached.
-    for (const toast of [this.#noticeToastRef.value, this.#errorToastRef.value]) {
-      if (!toast) continue;
-      const notice = toast.visible && !toast.pending ? toast.request : null;
-      if (notice && (notice.action || toast.tone === 'error')) {
-        requestToast(this, {...notice, tone: toast.tone, action: notice.action && {...notice.action, focus: false}});
-      }
-    }
+    carryOverDialogToasts(this, this.#dialog());
     this.mounted = false;
     this.summaries = {};
     publishModalState(this);
     document.body.classList.remove('settings-open');
-    const returnFocus = this.#returnFocus;
-    this.#returnFocus = null;
-    returnFocus?.focus();
+    this.#returnFocus.restoreNow(() => Boolean(this.#dialog()?.open));
   };
 
   /** Deleting every conversation is the sidebar's command; Settings has nothing left to show once it ran. */

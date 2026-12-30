@@ -330,7 +330,7 @@ dl-artifact-canvas.layout-wide {
     dl-artifact-canvas.open {
         inset: 0;
         position: fixed;
-        z-index: 110;
+        z-index: var(--z-canvas);
     }
 
     .artifact-canvas-layout-actions {

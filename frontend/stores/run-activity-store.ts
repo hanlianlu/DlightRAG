@@ -37,6 +37,7 @@ import {
   type RunActivity,
   type RunActivityPage,
 } from '../api/run-activity.ts';
+import {browserVisibility, type PageVisibility} from '../lib/connectivity.ts';
 import {readStored, writeStored} from '../lib/storage.ts';
 import {Store} from './base.ts';
 
@@ -52,13 +53,6 @@ const HIDDEN_INTERVAL_MS = 15000;
 
 /** How long after the last active Run settles the one tail read waits for a goal round's continuation. */
 const TAIL_INTERVAL_MS = 5000;
-
-/** Whether the page is being looked at, and when that changes. */
-export interface ActivityVisibility {
-  visible(): boolean;
-  /** Call `handler` whenever the page is shown or hidden; the result stops it. */
-  onChange(handler: () => void): () => void;
-}
 
 /** Where the seen run ids are kept; injectable so a test needs no browser storage. */
 export interface SeenStorage {
@@ -84,22 +78,11 @@ export interface RunActivityStoreOptions {
   /** The read; defaults to the Wire client. Injected by tests. */
   list?: RunActivityList;
   /** The page's visibility; defaults to the document's. */
-  visibility?: ActivityVisibility;
+  visibility?: PageVisibility;
   /** Where this browser keeps what the reader has seen; defaults to localStorage. */
   storage?: SeenStorage;
   /** How many runs one read asks for. */
   limit?: number;
-}
-
-function documentVisibility(): ActivityVisibility {
-  return {
-    visible: () => typeof document !== 'undefined' && !document.hidden,
-    onChange: (handler) => {
-      if (typeof document === 'undefined') return () => {};
-      document.addEventListener('visibilitychange', handler);
-      return () => { document.removeEventListener('visibilitychange', handler); };
-    },
-  };
 }
 
 function browserSeenStorage(): SeenStorage {
@@ -161,7 +144,7 @@ function project(runs: readonly RunActivity[], seen: ReadonlySet<string>) {
 /** Recent Run activity, projected per conversation, read while there is work to watch. */
 export class RunActivityStore extends Store {
   readonly #list: RunActivityList;
-  readonly #visibility: ActivityVisibility;
+  readonly #visibility: PageVisibility;
   readonly #storage: SeenStorage;
   readonly #limit: number;
   readonly #settled = new Set<SettledHandler>();
@@ -190,7 +173,7 @@ export class RunActivityStore extends Store {
   constructor(options: RunActivityStoreOptions = {}) {
     super();
     this.#list = options.list ?? listRunActivity;
-    this.#visibility = options.visibility ?? documentVisibility();
+    this.#visibility = options.visibility ?? browserVisibility;
     this.#storage = options.storage ?? browserSeenStorage();
     this.#limit = options.limit ?? RUN_ACTIVITY_LIMIT;
     this.#seen = new Set(parseSeen(this.#storage.read()));

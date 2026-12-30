@@ -697,3 +697,23 @@ test('messages between conversations join the loaded range once and in order acr
   await store.refreshActive();
   assert.deepEqual(store.messages.map((item) => item.messageId), ['m-3', 'm-9', 'm-12', 'm-14']);
 });
+
+test('an in-flight rename resolving after reset() never repopulates cleared conversations', async () => {
+  const pending = deferred<ConversationSummary>();
+  const store = new ConversationStore(api({
+    rename: () => pending.promise,
+  }));
+  store.upsertSummary(summary('c1', '2026-08-20T00:00:00Z'));
+
+  const renaming = store.rename('c1', 'New title');
+  assert.equal(store.mutationPending, true);
+
+  store.reset();
+  assert.equal(store.conversations.length, 0);
+  assert.equal(store.mutationPending, false);
+
+  pending.resolve({...summary('c1', '2026-08-20T00:01:00Z'), title: 'New title'});
+  assert.equal(await renaming, 'error');
+  assert.equal(store.conversations.length, 0, 'pre-sign-out rename must not repopulate store');
+  assert.equal(store.mutationPending, false);
+});

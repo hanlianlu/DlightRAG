@@ -88,7 +88,7 @@ dl-inspector[aria-hidden='true'] {
     inset: 0;
     pointer-events: none;
     position: fixed;
-    z-index: 90;
+    z-index: var(--z-drawer-backdrop);
 }
 
 .inspector-backdrop[hidden] {

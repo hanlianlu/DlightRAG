@@ -30,7 +30,7 @@ import {type AgentId, agentIdOf, agentKey, agentOfRow, MAIN_AGENT, RUN_AGENT, sa
 import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
 import {PHONE_DIALOG_MEDIA} from '../lib/breakpoints.ts';
 import {elapsed, toolTime} from '../lib/date-format.ts';
-import {focusedElement} from '../lib/dom.ts';
+import {FocusReturn} from '../lib/focus-return.ts';
 import {LightElement, MediaController} from '../lib/lit-host.ts';
 import {runDurationMs, runTokens} from '../lib/run-overview.ts';
 import {
@@ -43,22 +43,30 @@ import {
   waterfallRatio,
 } from '../lib/trajectory.ts';
 import {
+  findToolCall,
   TrajectoryController,
   type TrajectoryProjection,
   usagePills,
 } from '../lib/trajectory-controller.ts';
 import type {TracesSource} from '../stores/traces-source.ts';
 import shared from '../styles/settings-page.module.css';
+import stepRowStyles from '../styles/step-row.module.css';
 import styles from '../styles/trajectory-dialog.module.css';
 import type {TraceOpenFileDetail} from './activity.ts';
 import {agentGlyph} from './agent-status.ts';
 import './live-elapsed.ts';
+import {loadOlderControl} from './load-older.ts';
 import {publishModalState, showOwnedModal} from './modal.ts';
 import './run-overview.ts';
 import type {ListedChild} from './run-overview.ts';
 import './toast.ts';
-import {type ToastRequestDetail, toastRegionOf} from './toast.ts';
-import {requestToast} from './toast-request.ts';
+import {
+  carryOverDialogToasts,
+  notifyDialogToast,
+  renderDialogToastRegions,
+  routeDialogToast,
+  type ToastRequestDetail,
+} from './toast.ts';
 import {tokenCountLabel} from './token-count.ts';
 
 const TREE_DEFAULT_WIDTH = 420;
@@ -133,15 +141,13 @@ export class DlTrajectoryDialog extends LightElement {
   declare presentation: AnswerPresentation | null;
 
   #source: TracesSource | null = null;
-  #returnFocus: HTMLElement | null = null;
+  readonly #returnFocus = new FocusReturn();
   #pendingFocusKey: string | null = null;
   #pendingFocusSequence: number | null = null;
   readonly #phone = new MediaController(this, PHONE_DIALOG_MEDIA);
   readonly #dialogRef: Ref<HTMLDialogElement> = createRef();
   readonly #searchRef: Ref<HTMLInputElement> = createRef();
   readonly #detailPaneRef: Ref<HTMLElement> = createRef();
-  readonly #noticeToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
-  readonly #errorToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
   readonly #trajectory = new TrajectoryController(this, {
     followIntervalMs: LIVE_FOLLOW_INTERVAL_MS,
     canFollow: () => Boolean(this.openDialog),
@@ -180,6 +186,11 @@ export class DlTrajectoryDialog extends LightElement {
     this.presentation = null;
   }
 
+  override disconnectedCallback(): void {
+    this.#returnFocus.discard();
+    super.disconnectedCallback();
+  }
+
   protected override updated(): void {
     if (
       this.mounted
@@ -200,7 +211,7 @@ export class DlTrajectoryDialog extends LightElement {
     const signal = this.lifetime;
     if (signal.aborted) return;
     if (!this.openDialog) {
-      this.#returnFocus = options.trigger ?? focusedElement();
+      this.#returnFocus.remember(options.trigger);
     }
     this.#source = options.source;
     this.activeAgent = options.agent;
@@ -368,6 +379,7 @@ export class DlTrajectoryDialog extends LightElement {
   #closed = (event: Event): void => {
     if (event.target !== this.#dialogRef.value) return;
     if (this.#dialogRef.value?.open) return;
+    carryOverDialogToasts(this, this.#dialogRef.value ?? null);
     this.#trajectory.reset();
     this.#source = null;
     this.mounted = false;
@@ -378,9 +390,7 @@ export class DlTrajectoryDialog extends LightElement {
     this.#pendingFocusKey = null;
     this.#pendingFocusSequence = null;
     publishModalState(this);
-    const returnFocus = this.#returnFocus;
-    this.#returnFocus = null;
-    if (returnFocus?.isConnected) returnFocus.focus();
+    this.#returnFocus.restoreNow(() => Boolean(this.#dialogRef.value?.open));
   };
 
   #dialogKeydown = (event: KeyboardEvent): void => {
@@ -411,21 +421,11 @@ export class DlTrajectoryDialog extends LightElement {
   };
 
   #notify(detail: ToastRequestDetail): void {
-    const dialog = this.openDialog;
-    const toast = dialog ? toastRegionOf(dialog, detail.tone) : undefined;
-    if (toast) {
-      toast.show(detail);
-      return;
-    }
-    requestToast(this, detail);
+    notifyDialogToast(this, this.openDialog, detail);
   }
 
   #toastRequested = (event: CustomEvent<ToastRequestDetail>): void => {
-    const dialog = this.openDialog;
-    const toast = dialog ? toastRegionOf(dialog, event.detail.tone) : undefined;
-    if (!toast) return;
-    event.stopPropagation();
-    toast.show(event.detail);
+    routeDialogToast(this.openDialog, event);
   };
 
   async #copyText(text: string): Promise<void> {
@@ -540,12 +540,12 @@ export class DlTrajectoryDialog extends LightElement {
           >
           <span class="dl-search-field-end">
             ${hasQuery
-              ? html`<dl-icon-button class="dl-icon-button--dense ${shared.iconAction}" name="close" size="xs"
+              ? html`<button type="button" class="dl-icon-button dl-icon-button--dense ${shared.iconAction}"
                   data-clear-search aria-label=${msg('Clear filter', {id: 'trajectory.clearSearch'})}
                   @click=${() => {
                     this.query = '';
                     this.#searchRef.value?.focus();
-                  }}></dl-icon-button>`
+                  }}>${icon('close', {size: 'xs'})}</button>`
               : html`<kbd class="dl-search-field-kbd" aria-hidden="true">/</kbd>`}
           </span>
         </div>
@@ -727,8 +727,8 @@ export class DlTrajectoryDialog extends LightElement {
                       <span class=${styles.stepTiming}>
                         <span class="dl-note ${styles.stepDuration}">${duration}</span>
                         ${ratio > 0 ? html`
-                          <span class=${styles.waterfallTrack} aria-hidden="true">
-                            <span class=${styles.waterfallFill}
+                          <span class=${stepRowStyles.waterfallTrack} aria-hidden="true">
+                            <span class=${stepRowStyles.waterfallFill}
                               data-state=${failed ? 'failed' : 'ok'}
                               style=${`--wf: ${Math.round(ratio * 100)}%`}></span>
                           </span>` : nothing}
@@ -795,17 +795,18 @@ export class DlTrajectoryDialog extends LightElement {
         </div>
 
         <div class=${styles.treeScroll}>
-          ${this.#trajectory.pager.hasOlder ? html`
-            <div class=${styles.olderRow}>
-              <button
-                type="button"
-                class="dl-btn"
-                ?disabled=${this.#trajectory.pager.state === 'loading'}
-                @click=${this.#loadOlder}
-              >${this.#trajectory.pager.state === 'loading'
-                ? msg('Loading earlier steps…', {id: 'activity.loadingOlder'})
-                : msg('Show earlier steps', {id: 'activity.loadOlder'})}</button>
-            </div>` : nothing}
+          ${loadOlderControl({
+            list: 'trajectory',
+            pages: this.#trajectory.pager,
+            label: msg('Show earlier steps', {id: 'activity.loadOlder'}),
+            retryLabel: msg('Retry showing earlier steps', {id: 'activity.retryLoadOlder'}),
+            loading: msg('Loading earlier steps…', {id: 'activity.loadingOlder'}),
+            loaded: msg('Earlier steps loaded.', {id: 'activity.loadedOlder'}),
+            failed: msg('Earlier steps could not be loaded.', {id: 'activity.olderFailed'}),
+            onLoad: this.#loadOlder,
+            rowClass: styles.olderRow,
+            buttonClass: 'dl-btn',
+          })}
           ${!this.#trajectory.loaded
             ? html`
               <div class="dl-empty-state">
@@ -847,12 +848,7 @@ export class DlTrajectoryDialog extends LightElement {
     const loadedDetail = detailState !== undefined && detailState !== 'loading' && detailState !== 'failed'
       ? detailState
       : null;
-    const call = loadedDetail
-      ? ((entry.callId ? loadedDetail.toolCalls.find((item) => item.id === entry.callId) : undefined)
-        ?? loadedDetail.toolCalls.find((item) => item.name === entry.meta?.toolName)
-        ?? loadedDetail.toolCalls[0]
-        ?? null)
-      : null;
+    const call = findToolCall(loadedDetail, entry.callId, entry.meta?.toolName);
     const parsedArgs = parseStructuredArgs(entry.meta?.toolName, call?.arguments);
     const pills = usagePills(loadedDetail?.usage ?? null);
     const targetPath = extractAgentspacePath(entry.meta?.toolName, step.subject, call?.arguments);
@@ -1191,8 +1187,7 @@ export class DlTrajectoryDialog extends LightElement {
                   </dl-split-layout>`}
             </div>
           </div>
-          <dl-toast-region class="toast" ${ref(this.#noticeToastRef)}></dl-toast-region>
-          <dl-toast-region class="toast" tone="error" ${ref(this.#errorToastRef)}></dl-toast-region>` : nothing}
+          ${renderDialogToastRegions()}` : nothing}
       </dialog>`;
   }
 }

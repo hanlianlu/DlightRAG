@@ -24,6 +24,7 @@ import {
   reorderConversationQueue,
 } from '../api/conversations.ts';
 import {icon } from '../design-system/index.ts';
+import {LatestRequest} from '../lib/latest-request.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import styles from '../styles/queue-strip.module.css';
 import {requestToast} from './toast-request.ts';
@@ -39,10 +40,16 @@ export class DlQueueStrip extends LightElement {
   #editingId: string | null = null;
   #draft = '';
   #busy = false;
+  readonly #read = new LatestRequest();
 
   override connectedCallback(): void {
     super.connectedCallback();
-    void this.#load();
+    if (this.hasUpdated && this.conversationId) void this.#load();
+  }
+
+  override disconnectedCallback(): void {
+    this.#read.cancel();
+    super.disconnectedCallback();
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {
@@ -52,6 +59,7 @@ export class DlQueueStrip extends LightElement {
       this.#editingId = null;
       this.#draft = '';
       if (!this.conversationId) {
+        this.#read.cancel();
         this.#items = [];
       }
     }
@@ -72,6 +80,7 @@ export class DlQueueStrip extends LightElement {
   async #load(): Promise<void> {
     const conversationId = this.conversationId;
     if (!conversationId) {
+      this.#read.cancel();
       if (this.#items.length > 0 || this.#expanded || this.#editingId !== null) {
         this.#items = [];
         this.#expanded = false;
@@ -81,14 +90,17 @@ export class DlQueueStrip extends LightElement {
       }
       return;
     }
+    const signal = this.#read.start();
     try {
-      const items = await readConversationQueue(conversationId, this.lifetime);
-      if (this.conversationId !== conversationId || !this.isConnected) return;
+      const items = await readConversationQueue(conversationId, signal);
+      if (!this.#read.isCurrent(signal) || this.conversationId !== conversationId || !this.isConnected) return;
       this.#items = items;
     } catch {
-      if (this.conversationId !== conversationId || !this.isConnected) return;
+      if (!this.#read.isCurrent(signal) || this.conversationId !== conversationId || !this.isConnected) return;
       // A strip that cannot read shows nothing; the conversation and the held words are unaffected.
       this.#items = [];
+    } finally {
+      this.#read.finish(signal);
     }
     if (this.#items.length === 0) {
       this.#expanded = false;

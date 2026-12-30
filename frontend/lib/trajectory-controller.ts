@@ -26,6 +26,24 @@ import {
 import {KeysetPager} from './paged.ts';
 import {groupTrajectoryTurns, type TrajectoryTurn} from './trajectory.ts';
 
+/** Resolve the matching tool call from an entry detail (by call id, then tool name, then first call). */
+export function findToolCall(
+  detail: ActivityEntryDetail | null | undefined,
+  callId: string | null | undefined,
+  toolName: string | null | undefined,
+): ActivityEntryDetail['toolCalls'][number] | null {
+  if (!detail || detail.toolCalls.length === 0) return null;
+  if (callId) {
+    const byId = detail.toolCalls.find((item) => item.id === callId);
+    if (byId) return byId;
+  }
+  if (toolName) {
+    const byName = detail.toolCalls.find((item) => item.name === toolName);
+    if (byName) return byName;
+  }
+  return detail.toolCalls[0] ?? null;
+}
+
 /** Where a trajectory view reads from: one page of an agent's transcript (`agent` is null for main). */
 export interface ActivityReader {
   readonly runId?: string;

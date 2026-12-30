@@ -1,5 +1,21 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
+/** Whether the page is being looked at, and when that changes. */
+export interface PageVisibility {
+  visible(): boolean;
+  /** Call `handler` whenever the page is shown or hidden; the result stops it. */
+  onChange(handler: () => void): () => void;
+}
+
+export const browserVisibility: PageVisibility = {
+  visible: () => typeof document === 'undefined' || document.visibilityState === 'visible',
+  onChange: (handler) => {
+    if (typeof document === 'undefined') return () => {};
+    document.addEventListener('visibilitychange', handler);
+    return () => { document.removeEventListener('visibilitychange', handler); };
+  },
+};
+
 /** Whether the page can reach the network, and when it may again. */
 export interface PageConnectivity {
   online(): boolean;
@@ -11,13 +27,13 @@ export const browserConnectivity: PageConnectivity = {
   online: () => globalThis.navigator?.onLine !== false,
   onReturn: (handler) => {
     const shown = (): void => {
-      if (document.visibilityState === 'visible' && browserConnectivity.online()) handler();
+      if (browserVisibility.visible() && browserConnectivity.online()) handler();
     };
     window.addEventListener('online', handler);
-    document.addEventListener('visibilitychange', shown);
+    const stopVisibility = browserVisibility.onChange(shown);
     return () => {
       window.removeEventListener('online', handler);
-      document.removeEventListener('visibilitychange', shown);
+      stopVisibility();
     };
   },
 };

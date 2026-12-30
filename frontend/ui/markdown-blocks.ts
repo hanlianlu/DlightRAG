@@ -96,7 +96,7 @@ export function renderMarkdownBlocks(
         return html`<ol class=${classes.ol ?? nothing} role="list">${block.items.map((item) => html`<li>${renderInlines(item, classes)}</li>`)}</ol>`;
       case 'table':
         return html`
-          <div class=${classes.tableWrap ?? 'dl-scroll-x'}>
+          <div class=${classes.tableWrap ?? 'dl-scroll-x'} tabindex="0">
             <table class=${classes.table ?? nothing}>
               <thead>
                 <tr>

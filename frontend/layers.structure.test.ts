@@ -152,6 +152,21 @@ test('no two modules import one another, directly or through others', () => {
   assert.deepEqual(cycles().map((group) => group.join(' <-> ')), []);
 });
 
+test('production ui and stores modules never call bare fetch(): all HTTP wire calls live in api/', () => {
+  const offenders: string[] = [];
+  for (const path of sources.keys()) {
+    const layer = layerOf(path);
+    if (layer !== 'ui' && layer !== 'stores') continue;
+    const source = readFileSync(join(FRONTEND, path), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    if (/(?:^|[^\w$.])(?:(?:window|globalThis|self)\.)?fetch\s*\(/.test(source)) {
+      offenders.push(path);
+    }
+  }
+  assert.deepEqual(offenders, [], 'move HTTP fetch calls into frontend/api/ so auth/wire invariants hold');
+});
+
 test('the matrix finds what it is meant to find', () => {
   // A check that never fails is not a check: it must see the edges it forbids and the ones it allows.
   const edges = (from: string, to: string): number => [...sources].filter(

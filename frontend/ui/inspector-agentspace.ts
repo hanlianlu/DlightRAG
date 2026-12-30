@@ -28,7 +28,7 @@ import {
   type ConversationAgentspace,
 } from '../api/conversations.ts';
 import {ApiError} from '../api/wire.ts';
-import {icon} from '../design-system/index.ts';
+import {Dismissal, holdsFocus, icon} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
 import {
   agentspacePreviewKind,
@@ -171,13 +171,19 @@ export class DlInspectorAgentspace extends LightElement {
     new StoreController(this, () => [this.handles.conversations]);
   }
 
+  readonly #pickerDismissal = new Dismissal({
+    root: () => this.querySelector('[data-snapshot-picker]'),
+    dismiss: (restoreFocus) => { this.#closePicker(restoreFocus); },
+  });
+
   override connectedCallback(): void {
     super.connectedCallback();
-    document.addEventListener('pointerdown', this.#outsidePointerDown, {signal: this.lifetime});
     void this.#load();
   }
 
   override disconnectedCallback(): void {
+    this.#pickerDismissal.disarm();
+    this.#pickerOpen = false;
     this.#contentAbort?.abort();
     this.#diffAbort?.abort();
     super.disconnectedCallback();
@@ -185,7 +191,16 @@ export class DlInspectorAgentspace extends LightElement {
 
   protected override updated(changed: PropertyValues<this>): void {
     super.updated(changed);
-    if (!this.active) return;
+    if (!this.active) {
+      if (this.#pickerOpen) {
+        this.#pickerOpen = false;
+        this.requestUpdate();
+      }
+      this.#pickerDismissal.disarm();
+      return;
+    }
+    if (this.isConnected && this.#pickerOpen) this.#pickerDismissal.arm();
+    else this.#pickerDismissal.disarm();
     const conversationId = this.handles.conversations.activeConversationId;
     if (changed.has('active') || conversationId !== this.#loadedConversationId) {
       void this.#load();
@@ -244,21 +259,25 @@ export class DlInspectorAgentspace extends LightElement {
     }
   }
 
-  #outsidePointerDown = (event: PointerEvent): void => {
+  #closePicker(restoreFocus = false): void {
     if (!this.#pickerOpen) return;
-    const target = event.target;
-    if (target instanceof Node && this.querySelector('[data-snapshot-picker]')?.contains(target)) {
-      return;
-    }
+    const root = this.querySelector('[data-snapshot-picker]');
+    const shouldRestore = restoreFocus && root !== null && holdsFocus(root);
     this.#pickerOpen = false;
+    this.#pickerDismissal.disarm();
     this.requestUpdate();
-  };
+    if (shouldRestore) {
+      void this.updateComplete.then(() => {
+        this.querySelector<HTMLElement>('[data-snapshot-trigger]')?.focus();
+      });
+    }
+  }
 
   async #load(): Promise<void> {
     const conversationId = this.handles.conversations.activeConversationId;
     this.#loadedConversationId = conversationId;
     this.#confirmReset = false;
-    this.#pickerOpen = false;
+    this.#closePicker(false);
     if (conversationId === null) {
       this.#space = null;
       this.#clearSnapshotState();

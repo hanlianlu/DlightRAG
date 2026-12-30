@@ -570,4 +570,41 @@ it('follows the width of the pane: the narrow summary becomes the wide Run panel
   expect(title(dock)).to.equal('objective b');
 });
 
+it('closes the agent switcher on Escape inside its filter input and on outside click without leaking Escape', async () => {
+  serve({
+    page: () => roster([row('a', 'running'), row('b', 'succeeded')]),
+    observe: (id) => observation(row(id, id === 'a' ? 'running' : 'succeeded')),
+  });
+  const dock = await mount(sourceFor().source, 420);
+  await waitFor(() => dock.querySelector('[data-switcher-current]') !== null);
+
+  let outerSawEscape = false;
+  const onOuterEscape = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape') outerSawEscape = true;
+  };
+  document.addEventListener('keydown', onOuterEscape);
+  try {
+    const trigger = dock.querySelector<HTMLButtonElement>('[data-switcher-current]')!;
+    const popover = dock.querySelector<HTMLElement>('[data-switcher-popover]')!;
+    const filter = dock.querySelector<HTMLInputElement>('[data-switcher-filter]')!;
+
+    trigger.click();
+    await waitFor(() => !popover.hasAttribute('hidden'));
+    filter.focus();
+    filter.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    await waitFor(() => popover.hasAttribute('hidden'));
+    expect(outerSawEscape, 'capture Escape must not leak out of the switcher').to.equal(false);
+    expect(document.activeElement === trigger).to.equal(true);
+
+    // Reopen and dismiss via outside click once Dismissal arms on the next task.
+    trigger.click();
+    await waitFor(() => !popover.hasAttribute('hidden'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    document.body.click();
+    await waitFor(() => popover.hasAttribute('hidden'));
+  } finally {
+    document.removeEventListener('keydown', onOuterEscape);
+  }
+});
+
 // ── The child on show ──

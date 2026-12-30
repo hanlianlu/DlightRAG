@@ -15,7 +15,7 @@ import {createRef, ref, type Ref} from 'lit/directives/ref.js';
 import type {Schedule, ScheduleFire} from '../api/schedules.ts';
 import {icon} from '../design-system/index.ts';
 import {PHONE_DIALOG_MEDIA} from '../lib/breakpoints.ts';
-import {focusedElement} from '../lib/dom.ts';
+import {FocusReturn} from '../lib/focus-return.ts';
 import {LightElement, MediaController, StoreController} from '../lib/lit-host.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import type {ScheduleOutcome} from '../stores/schedule-store.ts';
@@ -30,8 +30,13 @@ import type {DlScheduleForm, ScheduleFormResult} from './schedule-form.ts';
 import {type DlScheduleList, scheduleStateBadge} from './schedule-list.ts';
 import type {ScheduleIntentDetail} from './schedule-section.ts';
 import './toast.ts';
-import {type ToastRequestDetail, toastRegionOf} from './toast.ts';
-import {requestToast} from './toast-request.ts';
+import {
+  carryOverDialogToasts,
+  notifyDialogToast,
+  renderDialogToastRegions,
+  routeDialogToast,
+  type ToastRequestDetail,
+} from './toast.ts';
 
 type PaneMode = 'detail' | 'new' | 'edit';
 
@@ -90,7 +95,7 @@ export class DlScheduleDialogs extends LightElement {
   declare bulkBusy: boolean;
 
   /** Where focus returns when the workspace dialog closes. */
-  #returnFocus: HTMLElement | null = null;
+  readonly #returnFocus = new FocusReturn();
   /** Where focus returns when cancelling Form mode (New schedule or Edit). */
   #formReturnFocus: HTMLElement | null = null;
   readonly #phone = new MediaController(this, PHONE_DIALOG_MEDIA);
@@ -106,8 +111,6 @@ export class DlScheduleDialogs extends LightElement {
   readonly #listRef: Ref<DlScheduleList> = createRef();
   readonly #detailRef: Ref<DlScheduleDetail> = createRef();
   readonly #formRef: Ref<DlScheduleForm> = createRef();
-  readonly #noticeToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
-  readonly #errorToastRef: Ref<HTMLElementTagNameMap['dl-toast-region']> = createRef();
 
   constructor() {
     super();
@@ -137,6 +140,11 @@ export class DlScheduleDialogs extends LightElement {
     this.addEventListener('dl-conversation-select', () => {
       this.#dialog()?.close();
     }, {signal: this.lifetime});
+  }
+
+  override disconnectedCallback(): void {
+    this.#returnFocus.discard();
+    super.disconnectedCallback();
   }
 
   protected override willUpdate(): void {
@@ -217,14 +225,14 @@ export class DlScheduleDialogs extends LightElement {
     const isOpen = this.mounted && this.#dialog()?.open === true;
 
     if (ask.intent === 'list') {
-      if (!isOpen) this.#returnFocus = ask.trigger ?? focusedElement();
+      if (!isOpen) this.#returnFocus.remember(ask.trigger);
       await this.#ensureOpen({mode: 'detail', scheduleId: null, level: 'list', refresh: true});
       return;
     }
 
     if (ask.intent === 'new') {
       if (!isOpen) {
-        this.#returnFocus = ask.trigger ?? focusedElement();
+        this.#returnFocus.remember(ask.trigger);
         this.#formReturnFocus = null;
         await this.#ensureOpen({mode: 'new', scheduleId: null, level: 'pane', refresh: true});
       } else {
@@ -263,7 +271,7 @@ export class DlScheduleDialogs extends LightElement {
     switch (ask.intent) {
       case 'open':
         if (!isOpen) {
-          this.#returnFocus = ask.trigger ?? focusedElement();
+          this.#returnFocus.remember(ask.trigger);
           await this.#ensureOpen({mode: 'detail', scheduleId: schedule.scheduleId, level: 'pane', refresh: false});
         } else {
           this.selectedId = schedule.scheduleId;
@@ -277,7 +285,7 @@ export class DlScheduleDialogs extends LightElement {
         return;
       case 'edit':
         if (!isOpen) {
-          this.#returnFocus = ask.trigger ?? focusedElement();
+          this.#returnFocus.remember(ask.trigger);
           this.#formReturnFocus = null;
           await this.#ensureOpen({mode: 'edit', scheduleId: schedule.scheduleId, level: 'pane', refresh: false});
         } else {
@@ -458,35 +466,18 @@ export class DlScheduleDialogs extends LightElement {
 
   /** Route a toast from the workspace itself into its open dialog region, or fall back to the shell. */
   #notify(detail: ToastRequestDetail): void {
-    const dialog = this.openDialog;
-    const toast = dialog ? toastRegionOf(dialog, detail.tone) : undefined;
-    if (toast) {
-      toast.show(detail);
-      return;
-    }
-    requestToast(this, detail);
+    notifyDialogToast(this, this.openDialog, detail);
   }
 
   /** While the workspace is open its own region shows child notices above the scrim; otherwise the shell does. */
   #toastRequested = (event: CustomEvent<ToastRequestDetail>): void => {
-    const dialog = this.openDialog;
-    const toast = dialog ? toastRegionOf(dialog, event.detail.tone) : undefined;
-    if (!toast) return;
-    event.stopPropagation();
-    toast.show(event.detail);
+    routeDialogToast(this.openDialog, event);
   };
 
   #closed = (event: Event): void => {
     if (event.target !== this.#dialog()) return;
     if (this.#dialog()?.open) return;
-    // Carry over any error or action toast that still awaits the reader when the workspace closes.
-    for (const toast of [this.#noticeToastRef.value, this.#errorToastRef.value]) {
-      if (!toast) continue;
-      const notice = toast.visible && !toast.pending ? toast.request : null;
-      if (notice && (notice.action || toast.tone === 'error')) {
-        requestToast(this, {...notice, tone: toast.tone, action: notice.action && {...notice.action, focus: false}});
-      }
-    }
+    carryOverDialogToasts(this, this.#dialog());
     this.#list()?.exitSelectMode();
     this.bulkBusy = false;
     this.confirmDelete = null;
@@ -496,9 +487,7 @@ export class DlScheduleDialogs extends LightElement {
     this.level = 'list';
     this.#formReturnFocus = null;
     publishModalState(this);
-    const returnFocus = this.#returnFocus;
-    this.#returnFocus = null;
-    if (returnFocus?.isConnected) returnFocus.focus();
+    this.#returnFocus.restoreNow(() => Boolean(this.#dialog()?.open));
   };
 
   /** Tell the reader how a command ended when it did not end well; whether it did. */
@@ -871,8 +860,7 @@ export class DlScheduleDialogs extends LightElement {
               </div>
             </section>
           </div>
-          <dl-toast-region class="toast" ${ref(this.#noticeToastRef)}></dl-toast-region>
-          <dl-toast-region class="toast" tone="error" ${ref(this.#errorToastRef)}></dl-toast-region>` : nothing}
+          ${renderDialogToastRegions()}` : nothing}
         ${this.#renderDeleteDialog()}
       </dialog>`;
   }

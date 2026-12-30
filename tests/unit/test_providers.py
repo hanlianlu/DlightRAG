@@ -3566,7 +3566,7 @@ class TestOpenAIResponseStatelessOptimizations:
                 [
                     {"role": "system", "content": "System rules."},
                     {"role": "user", "content": "Stable question."},
-                    {"role": "user", "content": "Volatile repair envelope."},
+                    {"role": "user", "content": "Volatile visual lane."},
                 ],
                 "qwen/qwen4-max",
                 tools=[],

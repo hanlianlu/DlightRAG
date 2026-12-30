@@ -5,6 +5,7 @@ import * as v from 'valibot';
 import {csrfHeaders} from './csrf.ts';
 import {
   apiErrorFromBody,
+  noteRefusal,
   parseWire,
   refusalBody,
   refusalEnvelope,
@@ -67,6 +68,7 @@ async function goalRefusal(response: Response): Promise<Error> {
   const body = await refusalBody(response);
   const {detail} = refusalEnvelope(body);
   if (detail !== null && typeof detail === 'object' && !Array.isArray(detail)) {
+    noteRefusal(response.status);
     const fields = detail as Record<string, unknown>;
     const kind = typeof fields.kind === 'string' && fields.kind ? fields.kind : null;
     const message = typeof fields.message === 'string' && fields.message.trim()

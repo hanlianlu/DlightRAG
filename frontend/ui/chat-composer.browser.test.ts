@@ -805,6 +805,8 @@ it('Composer hears the page only while it is connected, each time it connects', 
   composer.querySelector<HTMLButtonElement>('.composer-effort-trigger')!.click();
   await composer.updateComplete;
   expect(menu.hasAttribute('hidden')).to.equal(false);
+  // Dismissal arms its outside-click listener on the next task so the opening click never closes it.
+  await new Promise((resolve) => setTimeout(resolve, 0));
   document.body.click();
   await composer.updateComplete;
   expect(menu.hasAttribute('hidden')).to.equal(true);

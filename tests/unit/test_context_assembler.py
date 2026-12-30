@@ -1082,38 +1082,6 @@ async def test_a_run_with_nothing_bound_says_nothing_about_memory() -> None:
     assert "carried" not in str(messages).lower()
 
 
-async def test_a_repair_envelope_is_request_only_and_restates_the_question() -> None:
-    assembler = _assembler([])
-    before = (
-        await assembler.control_turn(
-            evidence=EvidenceLedger(),
-            working=WorkingContextProjection(),
-        )
-    ).messages
-
-    envelope = assembler.repair_messages(("not read: references/gate-audit.md",))
-
-    assert assembler.repair_messages(()) == []
-    assert len(envelope) == 1
-    assert envelope[0]["role"] == "user"
-    text = envelope[0]["content"]
-    assert "[internal repair request — not a new user turn]" in text
-    assert "The user's request: What changed?" in text
-    assert "not read: references/gate-audit.md" in text
-    assert "These findings are requirements" in text
-    assert "run the verifier" in text
-    assert "write the final answer for the user" in text
-    assert "Do not mention this check" in text
-
-    after = (
-        await assembler.control_turn(
-            evidence=EvidenceLedger(),
-            working=WorkingContextProjection(),
-        )
-    ).messages
-    assert after == before
-
-
 async def test_profile_contribution_folds_into_run_context_with_exact_stable_prefix() -> None:
     """Any ``profile`` ContextContribution folds into this Run's ``<run_context>`` so
     ``stable_prefix`` never undercounts and no uncounted message slips between authorities."""

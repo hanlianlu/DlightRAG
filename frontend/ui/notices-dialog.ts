@@ -17,12 +17,20 @@ import type {Notice, NoticeSeverity, NoticeState, NoticeTarget} from '../api/not
 import {icon, rovingFocusKeydown} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
 import {raise} from '../lib/dom.ts';
+import {FocusReturn} from '../lib/focus-return.ts';
 import {LightElement, StoreController} from '../lib/lit-host.ts';
 import {type AppHandles, productionHandles} from '../stores/app-handles.ts';
 import styles from '../styles/notices-dialog.module.css';
 import {modalResult} from './modal.ts';
 import type {SettingsSection} from './settings-summary.ts';
-import {requestToast} from './toast-request.ts';
+import './toast.ts';
+import {
+  carryOverDialogToasts,
+  notifyDialogToast,
+  renderDialogToastRegions,
+  routeDialogToast,
+  type ToastRequestDetail,
+} from './toast.ts';
 
 const SEVERITY_ORDER: readonly NoticeSeverity[] = ['alert', 'action', 'info'];
 type SeverityFilter = 'all' | NoticeSeverity;
@@ -89,6 +97,8 @@ export class DlNoticesDialog extends LightElement {
   declare severityFilter: SeverityFilter;
   declare focusedNoticeId: string | null;
 
+  readonly #returnFocus = new FocusReturn();
+
   constructor() {
     super();
     this.handles = productionHandles();
@@ -99,6 +109,16 @@ export class DlNoticesDialog extends LightElement {
     new StoreController(this, () => [this.handles.notices]);
   }
 
+  override disconnectedCallback(): void {
+    this.#returnFocus.discard();
+    super.disconnectedCallback();
+  }
+
+  get openDialog(): HTMLDialogElement | null {
+    const dialog = this.querySelector<HTMLDialogElement>('dialog');
+    return dialog?.open ? dialog : null;
+  }
+
   /** Open the Notices dialog, optionally focusing a deep-linked `noticeId`. */
   async open(trigger: HTMLElement | null, focusNoticeId: string | null = null): Promise<void> {
     const signal = this.lifetime;
@@ -107,6 +127,7 @@ export class DlNoticesDialog extends LightElement {
       if (focusNoticeId) await this.#focusNotice(focusNoticeId);
       return;
     }
+    this.#returnFocus.remember(trigger);
     this.tab = 'open';
     this.severityFilter = 'all';
     this.focusedNoticeId = focusNoticeId;
@@ -124,10 +145,11 @@ export class DlNoticesDialog extends LightElement {
     await modalResult(
       this,
       dialog,
-      () => { if (trigger?.isConnected) trigger.focus(); },
+      () => this.#returnFocus.restoreNow(() => Boolean(this.openDialog)),
       signal,
       {onScrimDismiss: true},
     );
+    if (!signal.aborted) carryOverDialogToasts(this, dialog);
     this.shown = false;
     this.focusedNoticeId = null;
     this.severityFilter = 'all';
@@ -176,7 +198,7 @@ export class DlNoticesDialog extends LightElement {
   async #markAllRead(): Promise<void> {
     const outcome = await this.handles.notices.markAllRead();
     if (outcome.kind === 'failed') {
-      requestToast(this, {
+      notifyDialogToast(this, this.openDialog, {
         tone: 'error',
         message: outcome.reason ?? msg('Could not mark notices read.', {id: 'noticesDialog.markAllFailed'}),
       });
@@ -186,12 +208,12 @@ export class DlNoticesDialog extends LightElement {
   async #markDone(notice: Notice): Promise<void> {
     const outcome = await this.handles.notices.done(notice.noticeId, getLocale());
     if (outcome.kind === 'conflict' || outcome.kind === 'failed') {
-      requestToast(this, {
+      notifyDialogToast(this, this.openDialog, {
         tone: 'error',
         message: outcome.reason ?? msg('Could not mark this notice done.', {id: 'noticesDialog.doneFailed'}),
       });
     } else if (outcome.kind === 'gone') {
-      requestToast(this, {
+      notifyDialogToast(this, this.openDialog, {
         tone: 'error',
         message: msg('This notice is no longer available.', {id: 'noticesDialog.gone'}),
       });
@@ -202,14 +224,14 @@ export class DlNoticesDialog extends LightElement {
     const store = this.handles.notices;
     const outcome = await store.setPushEnabled(!store.pushSubscribed, getLocale());
     if (outcome.kind === 'denied') {
-      requestToast(this, {
+      notifyDialogToast(this, this.openDialog, {
         tone: 'error',
         message: msg('Notifications are blocked in your browser settings.', {
           id: 'noticesDialog.pushDenied',
         }),
       });
     } else if (outcome.kind === 'failed') {
-      requestToast(this, {
+      notifyDialogToast(this, this.openDialog, {
         tone: 'error',
         message: outcome.reason ?? msg('Could not update push notifications for this device.', {
           id: 'noticesDialog.pushFailed',
@@ -231,6 +253,10 @@ export class DlNoticesDialog extends LightElement {
       raise(this, 'dl-settings-request', {page: target.ref as SettingsSection});
     }
   }
+
+  #toastRequested = (event: CustomEvent<ToastRequestDetail>): void => {
+    routeDialogToast(this.openDialog, event);
+  };
 
   #onRowInteract(notice: Notice): void {
     if (!notice.read) void this.handles.notices.markRead(notice.noticeId);
@@ -424,6 +450,7 @@ export class DlNoticesDialog extends LightElement {
         id="notices-dialog"
         class="confirm-dialog ${styles.dialog}"
         aria-labelledby="notices-dialog-title"
+        @dl-toast-request=${this.#toastRequested}
       >
         <div class=${styles.frame}>
           <header class=${styles.header}>
@@ -511,6 +538,7 @@ export class DlNoticesDialog extends LightElement {
             </button>
           </div>
         </div>
+        ${renderDialogToastRegions()}
       </dialog>`;
   }
 }

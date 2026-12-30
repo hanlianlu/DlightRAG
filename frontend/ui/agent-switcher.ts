@@ -11,13 +11,14 @@
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import type {AgentChildStatus} from '../api/conversations.ts';
-import {icon} from '../design-system/index.ts';
+import {Dismissal, holdsFocus, icon, isImeKey} from '../design-system/index.ts';
 import {type AgentId, agentKey, agentOfRow, RUN_AGENT, sameAgent} from '../lib/agent-id.ts';
 import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
 import {ClockController} from '../lib/clock.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import styles from '../styles/agent-switcher.module.css';
-import {agentElapsed, agentGlyph, agentIsCounting, agentStateText} from './agent-status.ts';
+import {agentElapsed, agentGlyph, agentIsCounting, agentRunningStartMs, agentStateText} from './agent-status.ts';
+import './live-elapsed.ts';
 
 export interface AgentSwitchDetail {
   agent: AgentId;
@@ -65,6 +66,10 @@ export class DlAgentSwitcher extends LightElement {
   /** The clock every elapsed time is drawn against: the switcher's own, so the dock's redraws do not
    *  decide whether a running time moves. */
   #now = Date.now();
+  readonly #popoverDismissal = new Dismissal({
+    root: () => this.querySelector('[data-agent-switcher]'),
+    dismiss: (restoreFocus) => { this.#close(restoreFocus); },
+  });
 
   constructor() {
     super();
@@ -85,8 +90,18 @@ export class DlAgentSwitcher extends LightElement {
   }
 
   override disconnectedCallback(): void {
+    this.#popoverDismissal.disarm();
     this.#open = false;
     super.disconnectedCallback();
+  }
+
+  protected override updated(): void {
+    if (!this.active && this.#open) {
+      this.#open = false;
+      this.requestUpdate();
+    }
+    if (this.isConnected && this.#open && this.active) this.#popoverDismissal.arm();
+    else this.#popoverDismissal.disarm();
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {
@@ -97,8 +112,9 @@ export class DlAgentSwitcher extends LightElement {
     }
   }
 
-  /** Whether any row this switcher can draw still counts time; only then is a clock needed. */
+  /** Whether any open dropdown row still counts time; closed switchers tick inside `<dl-live-elapsed>`. */
   #moving(): boolean {
+    if (!this.#open) return false;
     return (this.main !== null && agentIsCounting(this.main))
       || (this.entries ?? []).some(agentIsCounting);
   }
@@ -171,10 +187,17 @@ export class DlAgentSwitcher extends LightElement {
     this.requestUpdate();
   };
 
-  #close = (): void => {
+  #close = (restoreFocus = false): void => {
     if (!this.#open) return;
+    const root = this.querySelector('[data-agent-switcher]');
+    const shouldRestore = restoreFocus && root !== null && holdsFocus(root);
     this.#open = false;
     this.requestUpdate();
+    if (shouldRestore) {
+      void this.updateComplete.then(() => {
+        this.querySelector<HTMLElement>('[data-switcher-current]')?.focus();
+      });
+    }
   };
 
   /** Keys the Inspector owns while a switcher is on it: the agent shortcuts and the list's own keys.
@@ -182,7 +205,7 @@ export class DlAgentSwitcher extends LightElement {
    *  this component's to answer. */
   #keydown = (event: KeyboardEvent): void => {
     if (!this.active) return;
-    if (event.defaultPrevented || event.isComposing) return;
+    if (event.defaultPrevented || isImeKey(event)) return;
     const target = event.composedPath()[0];
     if (target instanceof HTMLElement && typingIn(target)) return;
 
@@ -202,11 +225,6 @@ export class DlAgentSwitcher extends LightElement {
       return;
     }
     if (!this.#open) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      this.#close();
-      return;
-    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const agents = this.#offered();
@@ -336,7 +354,8 @@ export class DlAgentSwitcher extends LightElement {
       ? agentName(this.selected)
       : msg(str`Child ${index + 1}`, {id: 'tracesPanel.childNumber'});
     const state = row === null ? '' : agentStateText(row);
-    const elapsed = row === null ? '' : agentElapsed(row, this.#now);
+    const liveStart = row === null ? null : agentRunningStartMs(row);
+    const elapsed = row === null || liveStart !== null ? '' : agentElapsed(row, this.#now);
     const taskText = main
       ? (row?.objective ?? '')
       : (childDisplayTitle(row?.title, row?.objective) ?? row?.objective ?? '');
@@ -344,7 +363,11 @@ export class DlAgentSwitcher extends LightElement {
       ${row === null ? nothing : agentGlyph(row)}
       <span class=${styles.currentName} data-switcher-name>${name}</span>
       ${state === '' ? nothing : html`<span class="dl-note ${styles.currentState}">${state}</span>`}
-      ${elapsed === '' ? nothing : html`<span class=${styles.currentElapsed}>${elapsed}</span>`}
+      ${liveStart !== null
+        ? html`<span class=${styles.currentElapsed}><dl-live-elapsed .since=${liveStart} .live=${true}></dl-live-elapsed></span>`
+        : elapsed === ''
+          ? nothing
+          : html`<span class=${styles.currentElapsed}>${elapsed}</span>`}
       ${taskText === '' ? nothing : html`<span class="dl-note ${styles.currentObjective}">${taskText}</span>`}
       ${icon('disclosure', {size: 'xs', className: styles.chevron})}
     `;

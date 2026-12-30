@@ -56,7 +56,10 @@ export function productionHandles(): AppHandles {
 
 /** Construct a complete bag of new stores. */
 export function createAppHandles(): AppHandles {
+  const conversations = new ConversationStore();
   const workspaces = new WorkspaceStore();
+  const ingest = new IngestStore(workspaces);
+  const attachments = new AttachmentStore();
   const submissions = new AnswerSubmissionRegistry();
   const judgements = new KeptJudgements();
   const traces = new KeptTraces();
@@ -69,10 +72,10 @@ export function createAppHandles(): AppHandles {
   // Most Notices follow a Run settling: refresh the unread summary when one settles.
   notices.followRuns(runActivity);
   return {
-    conversations: new ConversationStore(),
+    conversations,
     workspaces,
-    ingest: new IngestStore(workspaces),
-    attachments: new AttachmentStore(),
+    ingest,
+    attachments,
     submissions,
     judgements,
     traces,
@@ -81,6 +84,10 @@ export function createAppHandles(): AppHandles {
     schedules,
     notices,
     reset: () => {
+      conversations.reset();
+      workspaces.reset();
+      ingest.resetToPrimary();
+      attachments.clear();
       submissions.dispose();
       judgements.forget();
       traces.forget();

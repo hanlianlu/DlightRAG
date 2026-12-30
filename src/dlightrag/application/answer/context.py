@@ -214,36 +214,6 @@ class ContextAssembler:
         """Compose one request's messages. Tool-schema input is the caller's to add."""
         return await asyncio.to_thread(self._compose_control_turn, evidence, working)
 
-    def repair_messages(self, findings: Sequence[str]) -> list[dict[str, Any]]:
-        """The append-only envelope that carries delivery evidence into one request.
-
-        It is not a Session turn: it is never persisted, never rendered as a user message,
-        and it leaves the system prompt and every earlier message byte-identical, so the
-        provider's prefix cache still covers the transcript. The original question is
-        restated because the envelope is the last message the model sees.
-        """
-        if not findings:
-            return []
-        evidence = "\n".join(findings)
-        return [
-            {
-                "role": "user",
-                "content": (
-                    "[internal repair request — not a new user turn]\n"
-                    f"The user's request: {self._query}\n\n"
-                    "These findings are requirements, not suggestions:\n"
-                    f"{evidence}\n\n"
-                    "Do the work they name with the tools available: read the declared documents; "
-                    "produce the input the verifier checks; run the verifier. Do not substitute "
-                    "hand calculations, prose, or a caveat for that work. If the work is "
-                    "impossible or the user's request forbids it, say so in user-facing terms. "
-                    "Only after that, write the final answer for the user, starting with the "
-                    "answer itself. Do not mention this check, the Skill, its gates, its "
-                    "validator, or the repair process."
-                ),
-            }
-        ]
-
     def measure_control_input(
         self,
         *,

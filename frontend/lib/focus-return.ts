@@ -8,6 +8,11 @@
 
 import {focusedElement} from './dom.ts';
 
+function isFocused(target: HTMLElement): boolean {
+  const root = target.getRootNode();
+  return (root instanceof Document || root instanceof ShadowRoot) && root.activeElement === target;
+}
+
 export class FocusReturn {
   #target: HTMLElement | null = null;
   #generation = 0;
@@ -42,7 +47,24 @@ export class FocusReturn {
     this.#target = null;
     window.requestAnimationFrame(() => {
       if (generation !== this.#generation || isOpen()) return;
-      target?.focus();
+      if (target?.isConnected) target.focus();
+    });
+  }
+
+  /** Native `<dialog>` closes asynchronously on its `close` event (already out of the top layer),
+   *  so focus returns immediately when the opener is already focusable. If an ancestor is still
+   *  `inert` waiting for the shell's Lit render to clear it, retry on the next animation frame. */
+  restoreNow(isOpen: () => boolean): void {
+    this.invalidate();
+    const generation = this.#generation;
+    const target = this.#target;
+    this.#target = null;
+    if (isOpen() || !target?.isConnected) return;
+    target.focus();
+    if (isFocused(target)) return;
+    window.requestAnimationFrame(() => {
+      if (generation !== this.#generation || isOpen()) return;
+      if (target.isConnected) target.focus();
     });
   }
 }

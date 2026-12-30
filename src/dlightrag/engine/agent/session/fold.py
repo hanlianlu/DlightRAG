@@ -178,51 +178,6 @@ def superseded_questions(entries: Sequence[SessionEntry]) -> frozenset[EntryId]:
     return frozenset(superseded)
 
 
-def _delivery_warning_invalidated_ids(entries: Sequence[SessionEntry]) -> set[EntryId]:
-    """Assistant entries whose ``thinking_blocks`` are invalidated by a skipped DeliveryWarning.
-
-    When a ``DeliveryWarningEntry`` is followed by a later ``AssistantMessageEntry``, the
-    ephemeral repair envelope that stood between them is absent from subsequent folds:
-    1. The immediately following assistant turn was generated over that now-absent envelope.
-    2. The immediately preceding assistant turn (when no user/tool/control message separates
-       them) now sits back-to-back with the revision assistant turn, so merging adjacent
-       assistant turns would alter its content.
-    A pending trailing warning (no following assistant yet) leaves earlier turns intact.
-    """
-    invalidated: set[EntryId] = set()
-    last_emitted_assistant: EntryId | None = None
-    for index, entry in enumerate(entries):
-        if isinstance(entry, AssistantMessageEntry):
-            last_emitted_assistant = entry.entry_id
-        elif isinstance(entry, UserMessageEntry | ToolResultMessageEntry | ControlMessageEntry):
-            last_emitted_assistant = None
-        elif isinstance(entry, DeliveryWarningEntry):
-            next_pair = next(
-                (
-                    (later_index, later)
-                    for later_index, later in enumerate(entries[index + 1 :], start=index + 1)
-                    if isinstance(later, AssistantMessageEntry)
-                ),
-                None,
-            )
-            if next_pair is None:
-                continue
-            next_index, next_assistant = next_pair
-            invalidated.add(next_assistant.entry_id)
-            if last_emitted_assistant is not None:
-                # Only if nothing non-warning sits between this warning and next_assistant.
-                intervening = any(
-                    isinstance(
-                        between,
-                        UserMessageEntry | ToolResultMessageEntry | ControlMessageEntry,
-                    )
-                    for between in entries[index + 1 : next_index]
-                )
-                if not intervening:
-                    invalidated.add(last_emitted_assistant)
-    return invalidated
-
-
 def _ephemeral_image_invalidated_ids(entries: Sequence[SessionEntry]) -> set[EntryId]:
     """Assistant entries from an earlier Run whose user turn carried ephemeral ``query_images``.
 
@@ -380,7 +335,6 @@ def fold_entries(
     superseded = superseded_questions(entries)
     strip_ids = (
         set(strip_thinking_for)
-        | _delivery_warning_invalidated_ids(entries)
         | _superseded_invalidated_ids(entries, superseded)
         | _ephemeral_image_invalidated_ids(entries)
     )
@@ -404,12 +358,8 @@ def fold_entries(
                 messages.append(fold_elided_tool_message(entry))
             else:
                 messages.append(fold_tool_message(entry))
-        elif isinstance(entry, ControlMessageEntry):
+        elif isinstance(entry, ControlMessageEntry | DeliveryWarningEntry):
             messages.append({"role": "user", "content": entry.content})
-        elif isinstance(entry, DeliveryWarningEntry):
-            # The warning is delivery/audit evidence, not a conversation turn. The next
-            # request carries it as an append-only repair envelope (request-only).
-            continue
         elif isinstance(entry, CompactionEntry):
             continue
     return messages

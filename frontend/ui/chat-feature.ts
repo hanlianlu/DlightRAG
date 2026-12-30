@@ -10,6 +10,7 @@ import {
   type ConversationAttachmentReference,
   type ConversationTurn,
   createConversation,
+  fetchConversationAttachmentBlob,
   forkAnswerRun,
   postConversationCommand,
 } from '../api/conversations.ts';
@@ -43,6 +44,7 @@ import {
 } from '../stores/answer-submission-machine.ts';
 import {type AppHandles, productionHandles } from '../stores/app-handles.ts';
 import type {AttachmentLease, PendingAttachment} from '../stores/attachment-store.ts';
+import type {RunActivityStore} from '../stores/run-activity-store.ts';
 import {safeSameOriginHref} from '../lib/urls.ts';
 import {runTracesSource, type TracesSource} from '../stores/traces-source.ts';
 import type {
@@ -59,7 +61,6 @@ import type {DlQueueStrip} from './queue-strip.ts';
 import {
   ANSWER_RECONNECT_COPY,
   answerReconnectState,
-  type ChatOpenConversationDetail,
   type ChatReconnectDetail,
   type ChatRetryTurnDetail,
   type ChatView,
@@ -253,6 +254,8 @@ export class DlChatFeature extends LightElement {
   readonly #runController: RunController;
   readonly #submissionAdapter = new BrowserAnswerSubmissionAdapter();
   #submissionActor: AnswerSubmissionActor | null = null;
+  #followedSubmissionActor: AnswerSubmissionActor | null = null;
+  #stopSubmissionActor: {unsubscribe(): void} | null = null;
   #submissionTurnId: string | null = null;
   readonly #continuation = new LatestRequest();
   #pendingResume: {conversationId: string; stored: ConversationTurn} | null = null;
@@ -267,6 +270,7 @@ export class DlChatFeature extends LightElement {
   #acceptedIndependent: string | null = null;
   /** Whether the conversation has a live Run the server knows about, followed here or not. */
   #conversationLive = false;
+  #activityStore: RunActivityStore | null = null;
   #stopRunActivity: (() => void) | null = null;
   #stopConnectivity: (() => void) | null = null;
   #attachRequested = false;
@@ -318,8 +322,8 @@ export class DlChatFeature extends LightElement {
     super.connectedCallback();
     // The server knows when a Run is live, including a goal round this page did not start: it is
     // the one fact the composer's queue/steer choice and the attach path both read.
-    this.#stopRunActivity = this.handles.runActivity.subscribe(() => this.#activityChanged());
-    this.#activityChanged();
+    this.#followRunActivity();
+    this.#followSubmissionActor(this.#submissionActor);
     this.#stopConnectivity = browserConnectivity.onReturn(() => this.#reconnectLost());
   }
 
@@ -327,10 +331,36 @@ export class DlChatFeature extends LightElement {
     super.disconnectedCallback();
     this.#continuation.cancel();
     this.#runController.disconnect();
+    this.#stopSubmissionActor?.unsubscribe();
+    this.#stopSubmissionActor = null;
+    this.#followedSubmissionActor = null;
     this.#stopRunActivity?.();
     this.#stopRunActivity = null;
+    this.#activityStore = null;
     this.#stopConnectivity?.();
     this.#stopConnectivity = null;
+  }
+
+  #followSubmissionActor(actor: AnswerSubmissionActor | null): void {
+    this.#submissionActor = actor;
+    const target = this.isConnected ? actor : null;
+    if (target === this.#followedSubmissionActor) return;
+    this.#stopSubmissionActor?.unsubscribe();
+    this.#followedSubmissionActor = target;
+    this.#stopSubmissionActor = target?.subscribe(() => {
+      this.requestUpdate();
+      const status = answerSubmissionSnapshot(target).status;
+      if (status !== 'accepted' && status !== 'delivered') this.#runStateChanged();
+    }) ?? null;
+  }
+
+  #followRunActivity(): void {
+    const store = this.handles.runActivity;
+    if (store === this.#activityStore) return;
+    this.#stopRunActivity?.();
+    this.#activityStore = store;
+    this.#stopRunActivity = store.subscribe(() => this.#activityChanged());
+    this.#activityChanged();
   }
 
   detachRun(): void {
@@ -458,13 +488,25 @@ export class DlChatFeature extends LightElement {
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {
+    if (changed.has('handles')) {
+      if (this.isConnected) this.#followRunActivity();
+      if (!changed.has('view')) {
+        const routeConversationId = this.view.kind === 'ready' ? this.view.conversationId : null;
+        const actor = this.handles.submissions.actor(routeConversationId);
+        this.#followSubmissionActor(actor);
+        this.#submissionTurnId = actor
+          ? `local-${answerSubmissionSnapshot(actor).submissionId}`
+          : null;
+      }
+    }
     if (!changed.has('view')) return;
     const previous = changed.get('view') as ChatView | undefined;
     // Sidebar list mutations (e.g. renaming/deleting/loading forks) can update `lineage` or
     // `childForks` on the active view without changing the loaded history; skip turn reset so
     // live streaming state and memoized turn DOM stay untouched.
     if (
-      previous?.kind === 'ready'
+      !changed.has('handles')
+      && previous?.kind === 'ready'
       && this.view.kind === 'ready'
       && previous.conversationId === this.view.conversationId
       && previous.history === this.view.history
@@ -479,9 +521,10 @@ export class DlChatFeature extends LightElement {
     }
     this.#pendingResume = null;
     const routeConversationId = this.view.kind === 'ready' ? this.view.conversationId : null;
-    this.#submissionActor = this.handles.submissions.actor(routeConversationId);
-    this.#submissionTurnId = this.#submissionActor
-      ? `local-${answerSubmissionSnapshot(this.#submissionActor).submissionId}`
+    const actor = this.handles.submissions.actor(routeConversationId);
+    this.#followSubmissionActor(actor);
+    this.#submissionTurnId = actor
+      ? `local-${answerSubmissionSnapshot(actor).submissionId}`
       : null;
     if (this.view.kind === 'ready') {
       const history = this.view.history.map(storedTurnView);
@@ -569,7 +612,6 @@ export class DlChatFeature extends LightElement {
         .interactionLocked=${this.interactionLocked}
         @dl-chat-reconnect=${this.#reconnect}
         @dl-chat-retry-turn=${this.#retryTurn}
-        @dl-chat-open-conversation=${this.#openConversation}
         @dl-chat-load-older=${this.#loadOlderMessages}></dl-chat-message-list>
       ${this.#submissionFailureControls()}
       <dl-goal-bar .conversationId=${this.handles.conversations.activeConversationId}
@@ -690,11 +732,6 @@ export class DlChatFeature extends LightElement {
     void this.handles.conversations.loadOlderMessages();
   };
 
-  #openConversation = (event: CustomEvent<ChatOpenConversationDetail>): void => {
-    event.stopPropagation();
-    void webRouter.navigate(conversationRoute(event.detail.conversationId));
-  };
-
   #submissionTurnForRoute(): ChatTurnView | null {
     const actor = this.#submissionActor;
     if (!actor) return null;
@@ -775,9 +812,7 @@ export class DlChatFeature extends LightElement {
       for (const ref of references) {
         const href = safeSameOriginHref(ref.url);
         if (!href) throw new Error('unsafe attachment url');
-        const response = await fetch(href, {signal: this.lifetime});
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const blob = await response.blob();
+        const blob = await fetchConversationAttachmentBlob(href, this.lifetime);
         const file = new File([blob], ref.filename, {type: ref.mimeType || blob.type});
         items.push({
           id: crypto.randomUUID(),
@@ -1070,13 +1105,8 @@ export class DlChatFeature extends LightElement {
       if (earlier) this.#askForEarlierSubmission(earlier);
       return null;
     }
-    this.#submissionActor = actor;
+    this.#followSubmissionActor(actor);
     this.#submissionTurnId = turn.id;
-    actor.subscribe(() => {
-      this.requestUpdate();
-      const status = answerSubmissionSnapshot(actor).status;
-      if (status !== 'accepted' && status !== 'delivered') this.#runStateChanged();
-    });
     this.#scrollRequest += 1;
     this.turns = [...this.turns, turn];
     this.#runStateChanged();
@@ -1121,7 +1151,7 @@ export class DlChatFeature extends LightElement {
     const snapshot = answerSubmissionSnapshot(actor);
     const outcome = snapshot.outcome;
     if (snapshot.status === 'delivered' && outcome !== null && outcome.kind !== 'accepted') {
-      this.#submissionActor = null;
+      this.#followSubmissionActor(null);
       this.#submissionTurnId = null;
       this.turns = this.turns.filter((turn) => turn.id !== turnId);
       if (outcome.kind === 'queue') {
@@ -1160,14 +1190,14 @@ export class DlChatFeature extends LightElement {
         'chatFeature.unexpectedConversation',
       ));
       actor.send({type: 'HANDOFF'});
-      this.#submissionActor = null;
+      this.#followSubmissionActor(null);
       this.#runStateChanged();
       return;
     }
     if (actor.getSnapshot().context.intent.independent === true) {
       this.#acceptedIndependent = acceptedConversationId;
     }
-    this.#submissionActor = null;
+    this.#followSubmissionActor(null);
     this.#submissionTurnId = null;
     if (!expectedConversationId) {
       this.handles.conversations.adoptCreatedConversation(accepted.conversation);
@@ -1239,7 +1269,7 @@ export class DlChatFeature extends LightElement {
     if (this.#submissionTurnId) {
       this.turns = this.turns.filter((turn) => turn.id !== this.#submissionTurnId);
     }
-    this.#submissionActor = null;
+    this.#followSubmissionActor(null);
     this.#submissionTurnId = null;
     this.#runStateChanged();
     if (type === 'EDIT') this.focusComposer();

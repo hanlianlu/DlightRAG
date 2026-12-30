@@ -274,4 +274,9 @@
     text-decoration-color: currentcolor;
 }
 
+.file-empty-state {
+    min-block-size: auto;
+    padding: var(--space-section) var(--space-component);
+}
+
 }

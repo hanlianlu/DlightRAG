@@ -438,31 +438,6 @@ def test_working_projection_round_trips_signed_state_through_canonical_json() ->
     assert projection.canonical_json() == state
 
 
-def test_a_delivery_warning_is_not_folded_into_the_model_transcript() -> None:
-    session_id = SessionId.new()
-    answer = AssistantMessageEntry(
-        entry_id=EntryId.new(),
-        session_id=session_id,
-        timestamp=_now(),
-        content="the answer",
-        stop_reason="stop",
-    )
-    warning = DeliveryWarningEntry(
-        entry_id=EntryId.new(),
-        session_id=session_id,
-        timestamp=_now(),
-        parent_entry_id=answer.entry_id,
-        operation_id="op",
-        attempt=1,
-        findings=("not read: references/gate-audit.md (before delivery)",),
-    )
-
-    messages = fold_entries((answer, warning))
-
-    assert [message["role"] for message in messages] == ["assistant"]
-    assert messages[0]["content"] == "the answer"
-
-
 def _bound_anthropic_thinking(tag: str) -> dict[str, Any]:
     return {
         "_dlightrag_replay": {
@@ -638,47 +613,49 @@ def test_summary_compaction_strips_thinking_on_retained_pre_compaction_turns_onl
     assert "provider_state" in assistants["t3"]
 
 
-def test_answered_delivery_warning_strips_thinking_on_adjacent_repair_turns_only() -> None:
-    """When a DeliveryWarningEntry is followed by a repair turn, its ephemeral repair envelope
-    disappears from later folds, so the adjacent pre-warning and repair turns strip thinking_blocks
-    while earlier and subsequent turns keep them."""
+def test_the_history_only_grows_past_a_delivery_warning() -> None:
+    """Each request repeats the one before it to the byte, the warning a draft met included. Were the warning left out once
+    it was answered, the draft and the work it led to would stand side by side: a provider that asks for a turn's reasoning
+    refuses a draft that had none, and one that signs its thinking finds another history under it."""
     sid = SessionId.new()
-    u1 = UserMessageEntry(
-        entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="q"
+    draft = _thinking_assistant(sid, sequence=4, text="draft", tag="1")
+    entries = (
+        UserMessageEntry(
+            entry_id=EntryId.new(), session_id=sid, timestamp=_now(), sequence=1, content="q"
+        ),
+        _thinking_assistant(
+            sid, sequence=2, text="t0", tag="0", calls=(ToolCall("c0", "read", {"path": "0"}),)
+        ),
+        _seq_result(sid, "c0", 3, "ok"),
+        draft,
+        DeliveryWarningEntry(
+            entry_id=EntryId.new(),
+            session_id=sid,
+            timestamp=_now(),
+            sequence=5,
+            parent_entry_id=draft.entry_id,
+            operation_id="op-1",
+            attempt=1,
+            findings=("not read: references/gate-audit.md",),
+        ),
+        _thinking_assistant(
+            sid, sequence=6, text="work", tag="2", calls=(ToolCall("c2", "read", {"path": "2"}),)
+        ),
+        _seq_result(sid, "c2", 7, "audit read"),
+        _thinking_assistant(sid, sequence=8, text="final", tag="3"),
     )
-    a0 = _thinking_assistant(
-        sid, sequence=2, text="t0", tag="0", calls=(ToolCall("c0", "read", {"path": "0"}),)
-    )
-    tr0 = _seq_result(sid, "c0", 3, "ok")
-    a1 = _thinking_assistant(sid, sequence=4, text="draft", tag="1")
-    warning = DeliveryWarningEntry(
-        entry_id=EntryId.new(),
-        session_id=sid,
-        timestamp=_now(),
-        sequence=5,
-        parent_entry_id=a1.entry_id,
-        operation_id="op-1",
-        attempt=1,
-        findings=("not read: references/gate-audit.md",),
-    )
-    # While the warning is still pending (no repair turn yet), a1 keeps its thinking_blocks.
-    pending_msgs = fold_entries((u1, a0, tr0, a1, warning))
-    pending_asst = {m["content"]: m for m in pending_msgs if m["role"] == "assistant"}
-    assert "provider_state" in pending_asst["t0"]
-    assert "provider_state" in pending_asst["draft"]
 
-    # Once the repair turn a2 runs and calls a tool, a1 and a2 strip thinking_blocks while a0 and a3 keep them.
-    a2 = _thinking_assistant(
-        sid, sequence=6, text="repair", tag="2", calls=(ToolCall("c2", "read", {"path": "2"}),)
-    )
-    tr2 = _seq_result(sid, "c2", 7, "audit read")
-    a3 = _thinking_assistant(sid, sequence=8, text="final", tag="3")
-    after_msgs = fold_entries((u1, a0, tr0, a1, warning, a2, tr2, a3))
-    after_asst = {m["content"]: m for m in after_msgs if m["role"] == "assistant"}
-    assert "provider_state" in after_asst["t0"]
-    assert "provider_state" not in after_asst["draft"]
-    assert "provider_state" not in after_asst["repair"]
-    assert "provider_state" in after_asst["final"]
+    whole = fold_entries(entries)
+
+    assert [m["role"] for m in whole] == [
+        *("user", "assistant", "tool"),
+        *("assistant", "user", "assistant", "tool", "assistant"),
+    ]
+    for cut in range(len(entries) + 1):
+        assert fold_entries(entries[:cut]) == whole[:cut]
+    told = whole[4]["content"]
+    assert "not read: references/gate-audit.md" in told
+    assert "from the harness, not a new user turn" in told
 
 
 def test_superseded_question_strips_thinking_on_turn_that_lost_its_predecessor() -> None:

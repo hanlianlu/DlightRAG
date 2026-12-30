@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict';
 import {afterEach, beforeEach, mock, test} from 'node:test';
 import type {RunActivity, RunStatus} from '../api/run-activity.ts';
+import type {PageVisibility} from '../lib/connectivity.ts';
 import {
   RunActivityStore,
-  type ActivityVisibility,
   type SeenStorage,
 } from './run-activity-store.ts';
 
@@ -54,7 +54,7 @@ function page(shown = true) {
     },
     show() { visible = true; for (const handler of [...handlers]) handler(); },
     hide() { visible = false; for (const handler of [...handlers]) handler(); },
-  } satisfies ActivityVisibility & Record<string, unknown>;
+  } satisfies PageVisibility & Record<string, unknown>;
   return view;
 }
 

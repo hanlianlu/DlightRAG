@@ -1250,7 +1250,7 @@ dl-picker:not([open]) > [data-picker-panel] {
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: var(--space-tight);
-    z-index: 1000;
+    z-index: var(--z-popover);
 }
 
 .dl-popover[hidden] {

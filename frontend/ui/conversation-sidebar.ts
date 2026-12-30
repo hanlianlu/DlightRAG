@@ -3,9 +3,10 @@
 import {msg, str} from '@lit/localize';
 import {html, nothing, type TemplateResult} from 'lit';
 import {clearMemory} from '../api/memory.ts';
-import {icon, isImeKey} from '../design-system/index.ts';
+import {icon, isImeKey, rovingFocusKeydown} from '../design-system/index.ts';
 import {DESKTOP_SHELL_MEDIA} from '../lib/breakpoints.ts';
 import {raise, tabbables, wrapTabFocus} from '../lib/dom.ts';
+import {FocusReturn} from '../lib/focus-return.ts';
 import {LightElement, MediaController, StoreController} from '../lib/lit-host.ts';
 import {conversationRoute, newChatRoute, type WebRoute} from '../lib/router.ts';
 import {type AppHandles, productionHandles } from '../stores/app-handles.ts';
@@ -75,7 +76,7 @@ export class DlConversationSidebar extends LightElement {
   declare searchQuery: string;
   declare goalsOnly: boolean;
 
-  #drawerReturnFocus: HTMLElement | null = null;
+  readonly #drawerReturnFocus = new FocusReturn();
   readonly #desktop = new MediaController(this, DESKTOP_SHELL_MEDIA, () => { this.#breakpointCrossed(); });
   #stateSignature = '';
 
@@ -103,6 +104,7 @@ export class DlConversationSidebar extends LightElement {
   }
 
   override disconnectedCallback(): void {
+    this.#drawerReturnFocus.discard();
     super.disconnectedCallback();
     this.#stateSignature = '';
   }
@@ -129,7 +131,7 @@ export class DlConversationSidebar extends LightElement {
       cancelable: true,
     });
     if (!this.dispatchEvent(opening)) return false;
-    this.#drawerReturnFocus = trigger;
+    this.#drawerReturnFocus.remember(trigger);
     this.drawerOpen = true;
     await this.updateComplete;
     this.#newButton()?.focus();
@@ -141,10 +143,8 @@ export class DlConversationSidebar extends LightElement {
     if (this.#desktop.matches || !this.drawerOpen) return;
     this.drawerOpen = false;
     await this.updateComplete;
-    if (restoreFocus && this.#drawerReturnFocus?.isConnected) {
-      this.#drawerReturnFocus.focus();
-    }
-    this.#drawerReturnFocus = null;
+    if (restoreFocus) this.#drawerReturnFocus.restoreNow(() => this.drawerOpen);
+    else this.#drawerReturnFocus.discard();
   }
 
   /** Settings delegates its destructive command to the navigation owner. */
@@ -559,6 +559,11 @@ export class DlConversationSidebar extends LightElement {
     void this.close(restoreFocus);
   }
 
+  #goalsTabsKeydown = (event: KeyboardEvent): void => {
+    const tabs = [...this.querySelectorAll<HTMLElement>('.conversation-goals-tabs [role="tab"]')];
+    rovingFocusKeydown(event, tabs, {orientation: 'horizontal'});
+  };
+
   #toggleSidebar = (): void => {
     this.collapse(true);
   };
@@ -590,7 +595,7 @@ export class DlConversationSidebar extends LightElement {
       document.activeElement instanceof Node && navigation?.contains(document.activeElement),
     );
     this.drawerOpen = false;
-    this.#drawerReturnFocus = null;
+    this.#drawerReturnFocus.discard();
     if (focusWasInNavigation) {
       void this.updateComplete.then(() => {
         if (navigation?.inert) this.#openButton()?.focus();
@@ -612,9 +617,19 @@ export class DlConversationSidebar extends LightElement {
     raise(this, 'dl-conversation-sidebar-state-change', {expanded, compact});
   }
 
+  /** Navigate to a conversation from any feature (sidebar, notices, schedules, settings, chat). */
+  async selectConversation(conversationId: string): Promise<void> {
+    await this.#requestSelectConversation(conversationId);
+  }
+
+  /** Carry out a schedule navigation/action intent raised anywhere in the shell. */
+  async handleScheduleIntent(detail: ScheduleIntentDetail): Promise<void> {
+    await this.querySelector<DlScheduleDialogs>('dl-schedule-dialogs')?.handle(detail);
+  }
+
   #selectConversation = (event: CustomEvent<ConversationIntentDetail>): void => {
     event.stopPropagation();
-    void this.#requestSelectConversation(event.detail.conversationId);
+    void this.selectConversation(event.detail.conversationId);
   };
 
   #deleteConversation = (event: CustomEvent<ConversationIntentDetail>): void => {
@@ -635,7 +650,7 @@ export class DlConversationSidebar extends LightElement {
   /** What the reader asked of the Schedules (the Scheduled row asks for their list) is carried out by the dialogs, which stand outside the navigation. */
   #scheduleIntent = (event: CustomEvent<ScheduleIntentDetail>): void => {
     event.stopPropagation();
-    void this.querySelector<DlScheduleDialogs>('dl-schedule-dialogs')?.handle(event.detail);
+    void this.handleScheduleIntent(event.detail);
   };
 
   #noticesIntent = (event: CustomEvent<NoticesIntentDetail>): void => {
@@ -760,13 +775,15 @@ export class DlConversationSidebar extends LightElement {
         </div>
         ${attentionGoalCount > 0 && !selecting ? html`
           <div class="dl-tabs conversation-goals-tabs" role="tablist"
-               aria-label=${msg('Filter conversations by goal status', {id: 'conversationSidebar.goalsFilterAria'})}>
+               aria-label=${msg('Filter conversations by goal status', {id: 'conversationSidebar.goalsFilterAria'})}
+               @keydown=${this.#goalsTabsKeydown}>
             <button
               type="button"
               class="dl-tab"
               role="tab"
               data-goals-filter="all"
               aria-selected=${activeGoalsOnly ? 'false' : 'true'}
+              tabindex=${activeGoalsOnly ? '-1' : '0'}
               @click=${() => { this.goalsOnly = false; }}
             >${msg('All', {id: 'conversationSidebar.filterAll'})}</button>
             <button
@@ -775,6 +792,7 @@ export class DlConversationSidebar extends LightElement {
               role="tab"
               data-goals-filter="goals"
               aria-selected=${activeGoalsOnly ? 'true' : 'false'}
+              tabindex=${activeGoalsOnly ? '0' : '-1'}
               @click=${() => { this.goalsOnly = true; }}
             >${msg(str`Goals (${attentionGoalCount})`, {id: 'conversationSidebar.filterGoals'})}</button>
           </div>

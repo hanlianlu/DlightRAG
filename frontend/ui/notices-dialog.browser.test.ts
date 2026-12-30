@@ -185,3 +185,46 @@ it('closes when clicking the backdrop scrim outside the frame, but not when clic
   await opened;
   expect(dialog.open).to.equal(false);
 });
+
+it('shows error toasts inside the open dialog top layer and carries them over to the shell on close', async () => {
+  window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.startsWith('/web/api/notices/summary')) {
+      return jsonResponse({unread: {action: 1, alert: 0, info: 0}});
+    }
+    if (url.startsWith('/web/api/notices/read') && method === 'POST') {
+      return jsonResponse({detail: 'Notice service temporarily unavailable'}, 503);
+    }
+    return jsonResponse({
+      notices: [openNotice('n-err', 9, false)],
+      next_cursor: null,
+    });
+  }) as typeof fetch;
+
+  const shellToasts: Array<{tone?: string; message: string}> = [];
+  const host = document.createElement('div');
+  host.addEventListener('dl-toast-request', (event) => {
+    shellToasts.push((event as CustomEvent<{tone?: string; message: string}>).detail);
+  });
+  const dialogEl = document.createElement('dl-notices-dialog') as DlNoticesDialog;
+  dialogEl.handles = createAppHandles();
+  host.append(dialogEl);
+  document.body.append(host);
+
+  const opened = dialogEl.open(null);
+  await waitFor(() => dialogEl.querySelector('[data-mark-all-read]') !== null);
+  const dialog = dialogEl.querySelector<HTMLDialogElement>('#notices-dialog')!;
+
+  dialogEl.querySelector<HTMLButtonElement>('[data-mark-all-read]')!.click();
+  const errorRegion = dialog.querySelector<HTMLElement>('dl-toast-region[tone="error"]')!;
+  await waitFor(() => errorRegion.classList.contains('visible'));
+  expect(errorRegion.textContent).to.contain('Notice service temporarily unavailable');
+  expect(shellToasts.length, 'toast stays inside the open modal top layer').to.equal(0);
+
+  dialogEl.close();
+  await opened;
+  expect(shellToasts.length, 'unread error toast carries over to the shell when closed').to.equal(1);
+  expect(shellToasts[0]?.tone).to.equal('error');
+  expect(shellToasts[0]?.message).to.contain('Notice service temporarily unavailable');
+});

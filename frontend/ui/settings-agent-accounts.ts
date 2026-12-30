@@ -281,11 +281,11 @@ class DlSettingsAgentAccounts extends LightElement {
 
   #empty(): TemplateResult {
     return html`
-      <div class="${shared.card} ${shared.empty}">
-        <span class=${shared.emptyIcon}>${icon('agent-accounts', {size: 'md'})}</span>
-        <h4 id="agent-accounts-empty-title" class=${shared.emptyTitle} tabindex="-1">${
+      <div class="${shared.card} dl-empty-state ${shared.emptyCard}">
+        <span class="dl-empty-state-icon">${icon('agent-accounts', {size: 'md'})}</span>
+        <h4 id="agent-accounts-empty-title" class="dl-empty-state-title" tabindex="-1">${
           msg('No accounts yet', {id: 'agentAccounts.emptyTitle'})}</h4>
-        <span class="dl-note ${shared.emptyBody}">${msg(
+        <span class="dl-note dl-empty-state-body">${msg(
           'When the agent meets a website that needs a free account, it signs up under its own identity and the account appears here.',
           {id: 'agentAccounts.emptyBody'},
         )}</span>

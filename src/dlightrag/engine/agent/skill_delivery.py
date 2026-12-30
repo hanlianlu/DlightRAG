@@ -8,8 +8,8 @@ so the Tool that attaches an Artifact can tell the Agent what the reader's recor
 while the Agent can still correct it.
 
 **Evidence, not a verdict.** The preview states what the attempt recorded: the declared reads it
-has not covered, whether a command executed a Skill's declared verifier (reading the file is not
-execution), and whether an HTML page
+has not covered, whether the Skill's gate attested its sealed artifact or a command executed the
+declared verifier (reading the file is not execution), and whether an HTML page
 carries the toolkit's provenance (ADR 0038). It deliberately does not re-derive the reader-facing
 status and reason: that derivation stays the one in `application/provenance.py`, judged from
 the Run's durable records when the Run settles. A preview that restated the verdict would be a
@@ -201,22 +201,19 @@ class ChangedFile:
 
 @dataclass(frozen=True, slots=True)
 class VerifierEvidence:
-    """Whether a recorded command in this attempt executed a Skill's declared verifier, and its result.
+    """Whether what a Skill delivers was verified, by what this attempt recorded.
 
-    ``named`` is true only when a command that executed it did not fail: the verifier passes by its
-    exit code, the one signal every verifier states the same way. A command that executed it and
+    ``passed`` is true where the Skill's gate attested its sealed artifact, or where a command that
+    executed the declared verifier did not fail: the verifier passes by its exit code, the one signal
+    every verifier states the same way. A command that executed it and
     failed is not attestation, which the reader's record reports as a failure; the preview says the
     same thing in one line rather than staying silent about a run that tried.
     """
 
     skill: str
     verifier: str
-    named: bool
+    passed: bool
     failed: bool = False
-
-    @property
-    def passed(self) -> bool:
-        return self.named
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,10 +272,10 @@ class DeliveryPreview:
                 )
             else:
                 lines.append(
-                    f"no command recorded so far named {verifier.skill}'s verifier "
-                    f"{verifier.verifier}; until it runs, the deliverable has no verified output. "
-                    "Produce what it checks, then run it as the command's last step (no pipe, `;` "
-                    "or `||` after it): its exit code is what counts"
+                    f"no command recorded so far shows that {verifier.skill}'s verifier "
+                    f"{verifier.verifier} passed; until one does, the deliverable has no verified "
+                    "output. Produce what it checks, then run it as the command's last step (no "
+                    "pipe, `;` or `||` after it): its exit code is what counts"
                 )
         for artifact, skill, reason in self.sealed_refused:
             lines.append(
@@ -540,10 +537,11 @@ class DeliveryLedger:
                 for command, failed in self._executions
                 if executes_verifier(command, verifier)
             ]
-            named = any(not failed for failed in ran)
+            # the gate read the sealed file's own bytes, which says more than how a command ended
+            passed = skill in self._sealed_attested or any(not failed for failed in ran)
             verifiers.append(
                 VerifierEvidence(
-                    skill=skill, verifier=verifier, named=named, failed=bool(ran) and not named
+                    skill=skill, verifier=verifier, passed=passed, failed=bool(ran) and not passed
                 )
             )
         return DeliveryPreview(

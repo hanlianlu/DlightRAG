@@ -4380,8 +4380,8 @@ def test_a_contiguous_commit_is_projected_onto_the_snapshot_it_followed() -> Non
 
 @pytest.mark.asyncio
 async def test_volatile_request_suffix_strips_anthropic_thinking_blocks_at_commit() -> None:
-    """Turns generated over a volatile suffix (stable_prefix < len(messages), such as ephemeral
-    repair_msgs or the trailing run-local visual lane) strip Anthropic thinking_blocks at commit
+    """Turns generated over a volatile suffix (stable_prefix < len(messages): the
+    trailing run-local visual lane) strip Anthropic thinking_blocks at commit
     time so subsequent turns never replay broken signatures, while keeping non-volatile turns and
     non-Anthropic provider_state intact."""
     tool = _agent_tool()

@@ -187,26 +187,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .waterfallTrack {
-    background: var(--color-divider);
-    block-size: 0.25rem;
-    border-radius: var(--radius-pill);
-    inline-size: 2.5rem;
-    overflow: hidden;
-  }
-
-  .waterfallFill {
-    background: var(--color-accent-indicator);
-    block-size: 100%;
-    border-radius: var(--radius-pill);
-    display: block;
-    inline-size: var(--wf, 0%);
-  }
-
-  .waterfallFill[data-state='failed'] {
-    background: var(--color-danger);
-  }
-
   /* The bounded subject sits cleanly inline beside the verb on one scannable baseline, truncating
      gracefully before the right-aligned duration waterfall. */
   .subject {

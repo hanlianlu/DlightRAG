@@ -48,7 +48,7 @@ test('a bag holds every shared store, and no two bags share one', () => {
   const other = createAppHandles();
   for (const name of [
     'conversations', 'workspaces', 'ingest', 'attachments',
-    'submissions', 'judgements', 'traces', 'memoryNotices', 'runActivity', 'schedules',
+    'submissions', 'judgements', 'traces', 'memoryNotices', 'runActivity', 'schedules', 'notices',
   ] as const) {
     assert.ok(one[name], `${name} is missing from the bag`);
     assert.notEqual(one[name], other[name], `${name} is shared between two bags`);
@@ -60,6 +60,26 @@ test('a bag holds every shared store, and no two bags share one', () => {
 test('resetting a bag forgets what the reader sent, rated and read, and leaves the other bag alone', async () => {
   const page = createAppHandles();
   const other = createAppHandles();
+  page.workspaces.init(
+    [{workspace: 'alpha', displayName: 'Alpha', embeddingModel: 'test', changes: []}],
+    ['alpha'],
+    'alpha',
+  );
+  page.ingest.set('custom-ws');
+  page.conversations.upsertSummary({
+    conversationId: 'c1',
+    title: 'Saved chat',
+    createdAt: '2026-12-30T00:00:00Z',
+    updatedAt: '2026-12-30T00:00:00Z',
+    forkedFromConversationId: null,
+    forkedFromTitle: null,
+    schedule: null,
+    goalPhase: null,
+    goalObjective: null,
+  });
+  page.attachments.add(new File(['hello'], 'note.txt', {type: 'text/plain'}), 'document');
+  page.runActivity.markConversationSeen('c1');
+  page.notices.setActiveConversation('c1');
   const key = judgementKey('run-1', 'main', 7);
   const given: AnswerJudgement = {value: 'up', reasons: [], note: null};
   const sources = {page: source('run-1'), other: source('run-1')};
@@ -90,6 +110,13 @@ test('resetting a bag forgets what the reader sent, rated and read, and leaves t
 
   page.reset();
 
+  assert.equal(page.conversations.conversations.length, 0, 'conversations outlived sign-out');
+  assert.equal(page.conversations.activeConversationId, null, 'active conversation outlived sign-out');
+  assert.equal(page.workspaces.records.length, 0, 'workspaces outlived sign-out');
+  assert.equal(page.workspaces.active.length, 0, 'active workspaces outlived sign-out');
+  assert.equal(page.ingest.workspace, '', 'ingest workspace outlived sign-out');
+  assert.equal(page.attachments.size, 0, 'staged attachments outlived sign-out');
+  assert.equal(page.notices.waitingCount, 0, 'notices outlived sign-out');
   assert.equal(page.judgements.current(key, null), null, 'a rating outlived the sign-out');
   let rebuilt = false;
   page.traces.sourceFor('run-1', () => { rebuilt = true; return sources.page; });

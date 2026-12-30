@@ -38,6 +38,68 @@ export function toastRegionOf(root: ParentNode, tone: ToastTone = 'receipt'): Dl
   return Array.from(root.querySelectorAll('dl-toast-region')).find((region) => region.tone === tone);
 }
 
+/** The shell's own toast region under `root` (never a region nested inside a modal dialog,
+ *  which may still be in the DOM for a microtask while closing and carrying over its toasts). */
+export function shellToastRegionOf(root: ParentNode, tone: ToastTone = 'receipt'): DlToastRegion | undefined {
+  return Array.from(root.querySelectorAll('dl-toast-region')).find(
+    (region) => region.tone === tone && region.closest('dialog') === null,
+  );
+}
+
+/** Standard pair of top-layer toast regions mounted inside a workspace modal dialog. */
+export function renderDialogToastRegions(): TemplateResult {
+  return html`
+    <dl-toast-region class="toast"></dl-toast-region>
+    <dl-toast-region class="toast" tone="error"></dl-toast-region>
+  `;
+}
+
+/** Route a bubbling `dl-toast-request` into an open modal dialog's own top-layer toast region. */
+export function routeDialogToast(
+  dialog: HTMLDialogElement | null,
+  event: CustomEvent<ToastRequestDetail>,
+): boolean {
+  if (!dialog?.open) return false;
+  const toast = toastRegionOf(dialog, event.detail.tone);
+  if (!toast) return false;
+  event.stopPropagation();
+  toast.show(event.detail);
+  return true;
+}
+
+/** Show a toast inside an open modal dialog's top-layer region, or bubble it to the app shell. */
+export function notifyDialogToast(
+  owner: HTMLElement,
+  dialog: HTMLDialogElement | null,
+  detail: ToastRequestDetail,
+): void {
+  const toast = dialog?.open ? toastRegionOf(dialog, detail.tone) : undefined;
+  if (toast) {
+    toast.show(detail);
+    return;
+  }
+  raise(owner, 'dl-toast-request', detail);
+}
+
+/** Carry over any still-visible error or actionable toast from a closing modal dialog to the app shell,
+ *  without stealing focus from the opener the closing dialog hands focus back to. */
+export function carryOverDialogToasts(
+  owner: HTMLElement,
+  dialog: HTMLDialogElement | null,
+): void {
+  if (!dialog) return;
+  for (const toast of dialog.querySelectorAll('dl-toast-region')) {
+    const notice = toast.visible && !toast.pending ? toast.request : null;
+    if (notice && (notice.action || toast.tone === 'error')) {
+      raise(owner, 'dl-toast-request', {
+        ...notice,
+        tone: toast.tone,
+        action: notice.action && {...notice.action, focus: false},
+      });
+    }
+  }
+}
+
 /** Accessible toast state, timer lifecycle, and asynchronous action ownership. */
 export class DlToastRegion extends LightElement {
   static properties = {

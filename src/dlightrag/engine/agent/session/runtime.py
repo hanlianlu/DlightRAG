@@ -1165,8 +1165,8 @@ class AgentSessionRuntime[HostDeltaT]:
         request = request_record.value
         if not isinstance(request, RequestSnapshot):
             raise TypeError("Request Snapshot register has the wrong value type")
-        # Requests with a volatile suffix after ``stable_prefix`` (ephemeral repair envelopes
-        # or the trailing run-local visual lane) will not replay that suffix before this turn on
+        # A request with a volatile suffix after ``stable_prefix`` (the trailing run-local visual
+        # lane) will not replay that suffix before this turn on
         # subsequent requests, so strip Anthropic ``thinking_blocks`` at commit time rather than
         # persisting a signature guaranteed to fail prefix verification on the next turn.
         provider_state = (

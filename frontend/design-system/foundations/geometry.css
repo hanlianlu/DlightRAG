@@ -67,4 +67,15 @@
   --dl-icon-weight: 1.5;
   --size-lightbox-nav-width: clamp(44px, 6vw, 72px);
   --inset-lightbox-nav-block: max(var(--space-layout), 12vh);
+
+  /* Monotonic page-shell z-index ladder (below native top-layer `<dialog>`). */
+  --z-drawer-backdrop: 90;
+  --z-inspector: 101;
+  --z-canvas: 110;
+  --z-drawer: 120;
+  --z-drop-overlay: 150;
+  --z-toast: 200;
+  --z-popover: 300;
+  --z-lightbox: 400;
+  --z-bootstrap: 500;
 }

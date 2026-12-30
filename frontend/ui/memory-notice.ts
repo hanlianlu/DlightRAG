@@ -193,12 +193,6 @@ export class DlMemoryNotice extends LightElement {
     popover?.querySelector<HTMLElement>('[data-undo]:not([aria-disabled="true"]), [data-manage]')?.focus();
   }
 
-  /** Focus left the part: the popover goes with it, unless focus went to the part's own popover. */
-  #focusLeft = (event: FocusEvent): void => {
-    const to = event.relatedTarget;
-    if (this.#popup.open && to instanceof Node && !this.contains(to)) this.#popup.close();
-  };
-
   #manage = (): void => {
     // The popover goes first and the part holds focus, so Settings gives focus back to something that is there.
     this.#popup.close();
@@ -299,7 +293,7 @@ export class DlMemoryNotice extends LightElement {
   #part(changes: readonly MemoryNoticeChange[]): TemplateResult {
     const open = this.#popup.open;
     return html`
-      <span class=${styles.notice} data-action-part ?data-fresh=${this.fresh} @focusout=${this.#focusLeft}>
+      <span class=${styles.notice} data-action-part ?data-fresh=${this.fresh}>
         <button type="button" class=${styles.trigger} id="${this.#id}-trigger"
                 aria-haspopup="dialog" aria-expanded=${open ? 'true' : 'false'}
                 aria-controls="${this.#id}-popover" @click=${this.#popup.toggle}>

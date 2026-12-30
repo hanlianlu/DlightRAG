@@ -9,12 +9,31 @@
 import type {ReactiveController, ReactiveControllerHost} from 'lit';
 
 const TICK_MILLISECONDS = 1000;
+const subscribers = new Set<() => void>();
+let sharedTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Subscribe to the page's single shared 1 Hz clock (automatically stopped when no listeners remain). */
+export function subscribeSecondTick(listener: () => void): () => void {
+  subscribers.add(listener);
+  if (sharedTimer === null) {
+    sharedTimer = setInterval(() => {
+      for (const callback of [...subscribers]) callback();
+    }, TICK_MILLISECONDS);
+  }
+  return () => {
+    subscribers.delete(listener);
+    if (subscribers.size === 0 && sharedTimer !== null) {
+      clearInterval(sharedTimer);
+      sharedTimer = null;
+    }
+  };
+}
 
 /** Redraws its host once a second while the host says it has a moving time to draw. */
 export class ClockController implements ReactiveController {
   readonly #host: ReactiveControllerHost;
   readonly #moving: () => boolean;
-  #timer: ReturnType<typeof setInterval> | null = null;
+  #unsubscribe: (() => void) | null = null;
 
   constructor(host: ReactiveControllerHost, moving: () => boolean) {
     this.#host = host;
@@ -37,8 +56,8 @@ export class ClockController implements ReactiveController {
 
   #sync(): void {
     if (this.#moving()) {
-      if (this.#timer === null) {
-        this.#timer = setInterval(() => { this.#host.requestUpdate(); }, TICK_MILLISECONDS);
+      if (this.#unsubscribe === null) {
+        this.#unsubscribe = subscribeSecondTick(() => { this.#host.requestUpdate(); });
       }
     } else {
       this.#stop();
@@ -46,8 +65,7 @@ export class ClockController implements ReactiveController {
   }
 
   #stop(): void {
-    if (this.#timer === null) return;
-    clearInterval(this.#timer);
-    this.#timer = null;
+    this.#unsubscribe?.();
+    this.#unsubscribe = null;
   }
 }

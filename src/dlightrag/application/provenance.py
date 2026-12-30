@@ -104,6 +104,7 @@ from dlightrag.application.skills import skills_bundle_factory
 from dlightrag.engine.agent.skill_delivery import EXECUTION_TOOLS, executes_verifier
 from dlightrag.engine.agent.skill_reads import (
     FACT_CHILD_SESSION,
+    FACT_SEALED_SKILL,
     LOAD_SKILL_TOOL,
     READ_TOOL,
     Activation,
@@ -253,6 +254,7 @@ class RecordedToolCall:
     to the model's residual capacity, or was recorded before the fact existed. ``activation`` is what
     a ``load_skill`` call recorded of the Skill it activated, and is ``None`` for every other call and
     for a load recorded before the activation existed. ``child`` is a call a Child Session made.
+    ``sealed_skill`` is the Skill whose gate attested a file an ``attach_artifact`` call attached.
     """
 
     tool_name: str
@@ -262,6 +264,7 @@ class RecordedToolCall:
     read: SkillRead | None = None
     activation: Activation | None = None
     child: bool = False
+    sealed_skill: str = ""
     subject_cut: bool | None = None
     """Whether ``subject`` is the runtime's bounded line rather than the whole value.
 
@@ -299,7 +302,8 @@ class MissingRead:
 
 @dataclass(frozen=True, slots=True)
 class VerifierRun:
-    """Whether one loaded Skill's declared verifier ran, and the call that says so."""
+    """Whether what one loaded Skill delivers was verified, and the call that says so: the attach at
+    which the Skill's gate attested its sealed artifact, or a command that ran the declared verifier."""
 
     skill: str
     verifier: str
@@ -445,6 +449,9 @@ def tool_calls_from_events(
                 else None
             ),
             child=bool(call.facts.get(FACT_CHILD_SESSION)),
+            sealed_skill=(
+                str(call.facts.get(FACT_SEALED_SKILL) or "") if call.outcome == "succeeded" else ""
+            ),
         )
         for call in merge_tool_events(events)
     )
@@ -506,8 +513,11 @@ def derive_run_attestation(
         # A verifier that exited non-zero ran and reported failures. Counting that as evidence that
         # the Skill checked the document would report the failure the Skill exists to catch as a
         # pass, so it attests nothing -- but it is not "the verifier did not run" either, and the
-        # vocabulary says which of the two happened.
-        succeeded = next((call for call in naming if call.outcome != "failed"), None)
+        # vocabulary says which of the two happened. A gate that attested the Skill's sealed artifact
+        # read the file's own bytes, so it answers for the verifier however the command was written.
+        succeeded = next((call for call in calls if call.sealed_skill == skill), None) or next(
+            (call for call in naming if call.outcome != "failed"), None
+        )
         verifier_runs.append(
             VerifierRun(
                 skill=skill,

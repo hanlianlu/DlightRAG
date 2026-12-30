@@ -138,3 +138,41 @@ it('clears the rendered strip immediately when moving to a new chat (conversatio
 
   expect(strip.querySelector('.region') === null, 'stale queue strip must disappear on new chat').to.equal(true);
 });
+
+it('drops a stale overlapping queue refresh on the same conversation', async () => {
+  let resolveFirst!: (value: Response) => void;
+  let firstSignal: AbortSignal | undefined;
+  let calls = 0;
+  window.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    calls += 1;
+    if (calls === 1) {
+      firstSignal = init?.signal ?? undefined;
+      return await new Promise<Response>((resolve) => {
+        resolveFirst = resolve;
+      });
+    }
+    return new Response(JSON.stringify({items: [wire('m-fresh', 2, 'fresh item')]}), {
+      status: 200,
+      headers: {'Content-Type': 'application/json'},
+    });
+  }) as typeof fetch;
+
+  const strip = document.createElement('dl-queue-strip') as DlQueueStrip;
+  strip.conversationId = 'c-1';
+  document.body.append(strip);
+  await waitFor(() => calls === 1);
+
+  strip.refresh();
+  await waitFor(() => strip.querySelector('.summary')?.textContent?.includes('1 queued') === true);
+  expect(firstSignal?.aborted, 'newer refresh aborts superseded request').to.equal(true);
+  strip.querySelector<HTMLButtonElement>('.summary')!.click();
+  await settle(strip);
+  expect(strip.querySelector('.content')?.textContent?.trim()).to.equal('fresh item');
+
+  resolveFirst(new Response(JSON.stringify({items: [wire('m-stale', 1, 'stale item')]}), {
+    status: 200,
+    headers: {'Content-Type': 'application/json'},
+  }));
+  await settle(strip);
+  expect(strip.querySelector('.content')?.textContent?.trim()).to.equal('fresh item');
+});

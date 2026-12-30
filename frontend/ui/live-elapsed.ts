@@ -8,29 +8,10 @@
  */
 
 import {getLocale} from '../i18n/locale.ts';
+import {subscribeSecondTick} from '../lib/clock.ts';
 import {elapsed, toolTime} from '../lib/date-format.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {html, type PropertyValues, type TemplateResult} from 'lit';
-
-const TICK_MS = 1000;
-const subscribers = new Set<() => void>();
-let sharedTimer: ReturnType<typeof setInterval> | null = null;
-
-export function subscribeSecondTick(listener: () => void): () => void {
-  subscribers.add(listener);
-  if (sharedTimer === null) {
-    sharedTimer = setInterval(() => {
-      for (const callback of [...subscribers]) callback();
-    }, TICK_MS);
-  }
-  return () => {
-    subscribers.delete(listener);
-    if (subscribers.size === 0 && sharedTimer !== null) {
-      clearInterval(sharedTimer);
-      sharedTimer = null;
-    }
-  };
-}
 
 export class DlLiveElapsed extends LightElement {
   static override properties = {

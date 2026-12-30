@@ -24,6 +24,7 @@ import {
 } from '../lib/activity.ts';
 import {
   type ActivityReader,
+  findToolCall,
   formatToolArgs,
   TrajectoryController,
   type TrajectoryProjection,
@@ -40,6 +41,7 @@ import {LightElement} from '../lib/lit-host.ts';
 import {roomBelow} from '../lib/window-fit.ts';
 import styles from '../styles/activity.module.css';
 import sessionStyles from '../styles/agent-session.module.css';
+import stepRowStyles from '../styles/step-row.module.css';
 import {foldView} from './fold.ts';
 import './live-elapsed.ts';
 import {loadOlderControl} from './load-older.ts';
@@ -761,10 +763,7 @@ export class DlActivity extends LightElement {
         id: 'activity.detailFailed',
       })}</p>`;
     }
-    const call =
-      (callId !== undefined ? state.toolCalls.find((item) => item.id === callId) : undefined)
-      ?? state.toolCalls.find((item) => item.name === meta?.toolName)
-      ?? state.toolCalls[0];
+    const call = findToolCall(state, callId, meta?.toolName);
     const formattedArgs = call ? formatToolArgs(call.arguments) : '';
     const pills = usagePills(state.usage);
     const targetPath = extractAgentspacePath(meta?.toolName, step.subject, call?.arguments);
@@ -919,8 +918,8 @@ export class DlActivity extends LightElement {
               <span class=${styles.durationGroup}>
                 <span class=${styles.duration}>${duration}</span>
                 ${ratio > 0 ? html`
-                  <span class=${styles.waterfallTrack} aria-hidden="true">
-                    <span class=${styles.waterfallFill}
+                  <span class=${stepRowStyles.waterfallTrack} aria-hidden="true">
+                    <span class=${stepRowStyles.waterfallFill}
                       data-state=${step.state === 'failed' ? 'failed' : 'ok'}
                       style=${`--wf: ${Math.round(ratio * 100)}%`}></span>
                   </span>` : nothing}

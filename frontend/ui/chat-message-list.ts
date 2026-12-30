@@ -17,6 +17,7 @@ import {
   type ChatTurnView,
   type ProcessEntry,
 } from '../lib/chat-views.ts';
+import {subscribeSecondTick} from '../lib/clock.ts';
 import {dateTime, toolTime} from '../lib/date-format.ts';
 import {firstSentence} from '../lib/first-sentence.ts';
 import {raise} from '../lib/dom.ts';
@@ -70,10 +71,6 @@ export interface ChatChildFork {
   readonly title: string | null;
 }
 
-export interface ChatOpenConversationDetail {
-  readonly conversationId: string;
-}
-
 export type ChatView =
   | {kind: 'new'}
   | {kind: 'loading'}
@@ -103,9 +100,6 @@ export interface ChatRunActionDetail {
 export interface ChatReconnectDetail {
   runId: string;
 }
-
-/** How often a live turn's process-group clock redraws; the same interval the time is shown at. */
-const ELAPSED_TICK_MS = 1000;
 
 function shownToolDuration(row: ToolRow, now: number): string {
   return toolTime(rowDurationMs(row, now), row.state === 'running');
@@ -265,7 +259,7 @@ export class DlChatMessageList extends LightElement {
   readonly #quietOpen = new Set<string>();
   #stickAfterUpdate = true;
   #scrollFrame = 0;
-  #elapsedTimer: ReturnType<typeof setInterval> | null = null;
+  #elapsedUnsubscribe: (() => void) | null = null;
   #elapsedTick = 0;
   #now = performance.now();
   #pendingTurnAnchor: string | null = null;
@@ -300,16 +294,16 @@ export class DlChatMessageList extends LightElement {
     for (const url of liveObjectUrls(this.turns)) URL.revokeObjectURL(url);
   }
 
-  /** One view clock for every live process group: it exists only while a mounted turn
-   *  still works, so an idle transcript schedules nothing. */
+  /** One view clock for every live process group: subscribes to the page's shared 1 Hz clock only
+   *  while a mounted turn still works, so an idle transcript schedules nothing. */
   #syncElapsedTimer(): void {
     const running = this.turns.some((turn) => this.#counting(turn));
-    if (running && this.#elapsedTimer === null) {
-      this.#elapsedTimer = setInterval(() => {
+    if (running && this.#elapsedUnsubscribe === null) {
+      this.#elapsedUnsubscribe = subscribeSecondTick(() => {
         this.#now = performance.now();
         this.#elapsedTick += 1;
         this.requestUpdate();
-      }, ELAPSED_TICK_MS);
+      });
     } else if (!running) {
       this.#stopElapsedTimer();
     }
@@ -322,9 +316,9 @@ export class DlChatMessageList extends LightElement {
   }
 
   #stopElapsedTimer(): void {
-    if (this.#elapsedTimer === null) return;
-    clearInterval(this.#elapsedTimer);
-    this.#elapsedTimer = null;
+    if (this.#elapsedUnsubscribe === null) return;
+    this.#elapsedUnsubscribe();
+    this.#elapsedUnsubscribe = null;
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {
@@ -617,7 +611,7 @@ export class DlChatMessageList extends LightElement {
   }
 
   #openConversation(conversationId: string): void {
-    raise(this, 'dl-chat-open-conversation', {conversationId});
+    raise(this, 'dl-conversation-select', {conversationId});
   }
 
   #lineage(): TemplateResult | typeof nothing {
@@ -1408,7 +1402,6 @@ declare global {
     'dl-chat-reconnect': CustomEvent<ChatReconnectDetail>;
     'dl-chat-retry-turn': CustomEvent<ChatRetryTurnDetail>;
     'dl-chat-view-action': CustomEvent<ChatViewActionDetail>;
-    'dl-chat-open-conversation': CustomEvent<ChatOpenConversationDetail>;
   }
 }
 

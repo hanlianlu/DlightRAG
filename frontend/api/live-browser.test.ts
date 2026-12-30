@@ -12,6 +12,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {onSignedOut} from './wire.ts';
 import {
   FRAME_HEADER_BYTES,
   LIVE_CLOSE_NO_RUN,
@@ -573,4 +574,24 @@ test('LiveInputQueue clamps single and coalesced wheel deltas to [-10_000, 10_00
     {type: 'wheel', action: 'wheel', x: 10, y: 10, delta_x: -10_000, delta_y: 10_000, sequence: 1},
     {type: 'wheel', action: 'wheel', x: 12, y: 12, delta_x: 10_000, delta_y: -10_000, sequence: 2},
   ]);
+});
+
+test('closing the frames socket with 4401 (unauthenticated) signals sign-out via noteRefusal(401)', async () => {
+  install();
+  let signedOut = 0;
+  const stop = onSignedOut(() => { signedOut += 1; });
+  const controller = new AbortController();
+  const watching = watchLiveBrowser('run-1', handlers(watcher()), controller.signal, {
+    reconnectDelayMs: 1,
+  });
+  try {
+    const socket = await opened(0);
+    socket.drop(LIVE_CLOSE_UNAUTHENTICATED, 'unauthenticated');
+    await assert.rejects(watching, (err: unknown) => (
+      err instanceof LiveBrowserRefusal && err.status === LIVE_CLOSE_UNAUTHENTICATED
+    ));
+    assert.equal(signedOut, 1);
+  } finally {
+    stop();
+  }
 });

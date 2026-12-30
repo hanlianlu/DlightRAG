@@ -1649,33 +1649,14 @@ export async function getAnswerActivityEntryDetail(
   return parseWire(response, activityEntryDetail);
 }
 
-/** The messages of one agent's transcript that hold the reader's words, oldest first. */
-const traceSearch = v.pipe(
-  v.object({
-    messages: v.array(activityMessage),
-    terms: v.optional(v.array(v.string())),
-    total: v.optional(v.number()),
-    match: v.optional(v.string()),
-  }),
-  v.transform((w) => ({messages: w.messages, terms: w.terms ?? [], total: w.total ?? w.messages.length, match: w.match ?? 'all'})),
-);
-export type TraceSearch = Omit<v.InferOutput<typeof traceSearch>, 'messages'> & {
-  messages: ActivityMessage[];
-};
-
-/** Search one agent's transcript: the Run's main agent when `childSessionId` is null. */
-export async function getAnswerTraceSearch(
-  runId: string,
-  text: string,
+/** Fetch a previously uploaded conversation attachment blob through the wire auth boundary. */
+export async function fetchConversationAttachmentBlob(
+  url: string,
   signal?: AbortSignal,
-): Promise<TraceSearch> {
-  const query = new URLSearchParams({q: text});
-  const response = await fetch(
-    `/web/api/answer/${encodeURIComponent(runId)}/transcript/search?${query.toString()}`,
-    {signal},
-  );
-  const answer = await parseWire(response, traceSearch);
-  return {...answer, messages: readAgents(answer.messages)};
+): Promise<Blob> {
+  const response = await fetch(url, {signal});
+  if (!response.ok) throw await apiError(response);
+  return await response.blob();
 }
 
 export async function forkAnswerRun(

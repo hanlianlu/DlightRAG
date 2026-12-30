@@ -33,6 +33,13 @@ export function agentIsCounting(row: AgentChildStatus): boolean {
   return row.pendingQuestions > 0 || (row.status === 'running' && row.startedAt !== null);
 }
 
+/** Epoch ms start time while an agent is actively running (for `<dl-live-elapsed>`), else null. */
+export function agentRunningStartMs(child: AgentChildStatus): number | null {
+  if (child.status !== 'running' || child.startedAt === null) return null;
+  const start = Date.parse(child.startedAt);
+  return Number.isNaN(start) ? null : start;
+}
+
 /** How long the child's current Operation has run, or took; nothing when the server gave no start. */
 export function agentElapsed(child: AgentChildStatus, now: number): string {
   const start = child.startedAt === null ? Number.NaN : Date.parse(child.startedAt);

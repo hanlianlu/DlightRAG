@@ -348,3 +348,34 @@ it('renders HTML previews inside DlActiveArtifactFrame with strict CSP and refre
   panel.refresh();
   await waitFor(() => panel.textContent?.includes('fresh.txt') === true);
 });
+
+it('closes only the snapshot picker on capture Escape and restores focus without leaking to outer panels', async () => {
+  serve();
+
+  let outerSawEscape = false;
+  const onOuterEscape = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape') outerSawEscape = true;
+  };
+  document.addEventListener('keydown', onOuterEscape);
+  try {
+    const panel = document.createElement('dl-inspector-agentspace') as DlInspectorAgentspace;
+    panel.handles = handles();
+    panel.active = true;
+    document.body.append(panel);
+    await waitFor(() => panel.querySelector('[data-snapshot-trigger]') !== null);
+
+    const trigger = panel.querySelector<HTMLButtonElement>('[data-snapshot-trigger]')!;
+    trigger.focus();
+    trigger.click();
+    await panel.updateComplete;
+    expect(panel.querySelector('[role="listbox"]') !== null).to.equal(true);
+
+    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    await panel.updateComplete;
+    expect(panel.querySelector('[role="listbox"]') === null).to.equal(true);
+    expect(outerSawEscape, 'capture Escape stops before reaching outer inspector').to.equal(false);
+    expect(document.activeElement === trigger).to.equal(true);
+  } finally {
+    document.removeEventListener('keydown', onOuterEscape);
+  }
+});

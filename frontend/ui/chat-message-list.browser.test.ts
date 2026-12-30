@@ -473,7 +473,7 @@ it('copies a settled answer via the one-click Copy button and shows brief Copied
   }
 });
 
-it('renders clickable Forked from parent link and child fork links that emit dl-chat-open-conversation', async () => {
+it('renders clickable Forked from parent link and child fork links that emit dl-conversation-select', async () => {
   const list = document.createElement('dl-chat-message-list') as DlChatMessageList;
   list.view = {
     kind: 'ready',
@@ -488,7 +488,7 @@ it('renders clickable Forked from parent link and child fork links that emit dl-
   };
   list.turns = [turn({state: 'succeeded', presentation: answer})];
   const opened: string[] = [];
-  list.addEventListener('dl-chat-open-conversation', (event) => {
+  list.addEventListener('dl-conversation-select', (event) => {
     opened.push((event as CustomEvent<{conversationId: string}>).detail.conversationId);
   });
   document.body.append(list);

@@ -84,7 +84,7 @@ html[data-color-mode='light'] .theme-icon-moon {
     color: var(--color-text-secondary);
     min-width: 172px;
     padding: var(--space-tight);
-    z-index: 1000;
+    z-index: var(--z-popover);
 }
 
 #theme-menu[hidden] {
@@ -915,7 +915,7 @@ dl-chat-composer {
     }
 
     .panel {
-        z-index: 101;
+        z-index: var(--z-inspector);
     }
 
 }

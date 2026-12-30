@@ -21,7 +21,6 @@ export interface TraceQueryDetail {
 /** A Run whose steps can be searched; the box needs nothing else of one. */
 interface SearchableTraces {
   searchSteps?(text: string, before: string | null, signal: AbortSignal): Promise<unknown>;
-  search?(text: string): Promise<unknown>;
 }
 
 const SEARCH_DEBOUNCE_MILLISECONDS = 200;

@@ -316,7 +316,7 @@ def _apply_openrouter_explicit_cache(
     - When no volatile tail trails the request (``stable_prefix is None`` or covers all
       messages), also sets top-level ``cache_control: {"type": "ephemeral"}`` in ``extra_body``
       so OpenRouter automatically anchors the final cacheable block (including tool results).
-    - When a volatile suffix trails (visual lane or ephemeral repair envelope), omits top-level
+    - When a volatile suffix trails (the visual lane), omits top-level
       ``cache_control`` and instead marks the last wire-safe message (``user``, or ``assistant``
       without ``tool_calls`` — never ``tool`` messages) inside ``stable_prefix`` so the volatile
       suffix is never cached and OpenRouter's ``ToolResponseMessage`` schema stays valid.

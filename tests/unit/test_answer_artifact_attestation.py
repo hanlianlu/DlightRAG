@@ -131,6 +131,32 @@ def test_attested_only_when_a_skill_with_a_contract_was_loaded_and_its_verifier_
     assert derived.verdict.reason is None
 
 
+def test_a_seal_the_skills_gate_attested_is_the_verdict_however_the_verifier_was_run() -> None:
+    """The gate read the attached file's own bytes: what the command line shows of the verifier adds nothing to that."""
+    hidden = _bash(f"python tmp/{_SKILL}/{_VERIFIER} case.json; echo EXIT=$?")
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("tool_start", {"call_id": "attach", "tool_name": "attach_artifact"}),
+        (
+            "tool_progress",
+            {
+                "call_id": "attach",
+                "tool_name": "attach_artifact",
+                "attached_file": "artifact-case",
+                "attached_digest": "d" * 64,
+                "sealed_skill": _SKILL,
+            },
+        ),
+    ]
+
+    def ended(outcome: str) -> tuple[RecordedToolCall, ...]:
+        end = {"call_id": "attach", "tool_name": "attach_artifact", "outcome": outcome}
+        return tool_calls_from_events([*events, ("tool_end", end)])
+
+    assert _verdict(_load(), hidden).reason == "skill_loaded_without_verifier"
+    assert _verdict(_load(), hidden, *ended("succeeded")).status == "attested"
+    assert _verdict(_load(), hidden, *ended("failed")).status == "unattested"
+
+
 def test_unattested_no_skill_loaded() -> None:
     """The measured defect: a Run that ran tools and never loaded the Skill at all."""
     verdict = _verdict(

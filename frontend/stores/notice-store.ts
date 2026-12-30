@@ -21,6 +21,7 @@ import {
 } from '../api/notices.ts';
 import {deletePushSubscription, putPushSubscription} from '../api/push.ts';
 import {ApiError} from '../api/wire.ts';
+import {browserVisibility, type PageVisibility} from '../lib/connectivity.ts';
 import {LatestRequest} from '../lib/latest-request.ts';
 import {readStored, writeStored} from '../lib/storage.ts';
 import {type BrowserPushDriver, browserPushDriver} from '../lib/web-push.ts';
@@ -89,6 +90,7 @@ export interface NoticeStoreOptions {
   pollIntervalMs?: number;
   applyBadge?: (count: number) => void;
   pushDriver?: BrowserPushDriver;
+  visibility?: PageVisibility;
 }
 
 export class NoticeStore extends Store {
@@ -96,6 +98,7 @@ export class NoticeStore extends Store {
   readonly #pollIntervalMs: number;
   readonly #applyBadge: (count: number) => void;
   readonly #pushDriver: BrowserPushDriver;
+  readonly #visibility: PageVisibility;
   readonly #summaryReads = new LatestRequest();
   readonly #targetReads = new LatestRequest();
   readonly #openReads = new LatestRequest();
@@ -133,6 +136,7 @@ export class NoticeStore extends Store {
     this.#pollIntervalMs = options.pollIntervalMs ?? SUMMARY_POLL_MS;
     this.#applyBadge = options.applyBadge ?? defaultApplyBadge;
     this.#pushDriver = options.pushDriver ?? browserPushDriver();
+    this.#visibility = options.visibility ?? browserVisibility;
   }
 
   get summary(): NoticeUnread { return this.#summary; }
@@ -302,23 +306,16 @@ export class NoticeStore extends Store {
   startPolling(): void {
     if (this.#polling) return;
     this.#polling = true;
-    const visible = (): boolean => this.#isVisible();
-    if (visible()) void this.refreshSummary();
+    if (this.#isVisible()) void this.refreshSummary();
     this.#timer = setInterval(() => {
-      if (visible()) void this.refreshSummary();
+      if (this.#isVisible()) void this.refreshSummary();
     }, this.#pollIntervalMs);
-    if (typeof document !== 'undefined') {
-      const onVisibility = (): void => {
-        if (document.visibilityState === 'visible') {
-          this.#unreadEpoch += 1;
-          void this.refreshSummary();
-        }
-      };
-      document.addEventListener('visibilitychange', onVisibility);
-      this.#visibilityCleanup = () => {
-        document.removeEventListener('visibilitychange', onVisibility);
-      };
-    }
+    this.#visibilityCleanup = this.#visibility.onChange(() => {
+      if (this.#isVisible()) {
+        this.#unreadEpoch += 1;
+        void this.refreshSummary();
+      }
+    });
   }
 
   stopPolling(): void {
@@ -534,7 +531,7 @@ export class NoticeStore extends Store {
   }
 
   #isVisible(): boolean {
-    return typeof document === 'undefined' || document.visibilityState === 'visible';
+    return this.#visibility.visible();
   }
 
   get #totalUnread(): number {

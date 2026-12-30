@@ -1403,3 +1403,147 @@ it('signing out leaves no kept page behind for the next reader of this page', as
   expect(built.afterSignOut, 'the Run still held the page its last reader read').to.equal(true);
   expect(judgements.current(rated, null), 'the judgement outlived the reader who gave it').to.equal(null);
 });
+
+it('routes dl-conversation-select and dl-schedule-intent from Settings (sibling of sidebar) through dl-app', async () => {
+  const app = await appCountingChildReads({children: 0, transcript: 0, child: 0}, 'run-4');
+  const settings = app.querySelector('dl-settings-dialog')!;
+  const sidebar = app.querySelector<HTMLElement & {
+    selectConversation(id: string): Promise<void>;
+    handleScheduleIntent(detail: unknown): Promise<void>;
+  }>('dl-conversation-sidebar')!;
+
+  const selected: string[] = [];
+  const scheduleAsks: unknown[] = [];
+  const origSelect = sidebar.selectConversation.bind(sidebar);
+  const origSchedule = sidebar.handleScheduleIntent.bind(sidebar);
+  sidebar.selectConversation = async (id: string) => { selected.push(id); };
+  sidebar.handleScheduleIntent = async (detail: unknown) => { scheduleAsks.push(detail); };
+  try {
+    settings.dispatchEvent(new CustomEvent('dl-conversation-select', {
+      bubbles: true,
+      composed: true,
+      detail: {conversationId: 'conv-from-settings'},
+    }));
+    settings.dispatchEvent(new CustomEvent('dl-schedule-intent', {
+      bubbles: true,
+      composed: true,
+      detail: {intent: 'open', scheduleId: 'sched-from-settings', trigger: null},
+    }));
+    expect(selected).to.deep.equal(['conv-from-settings']);
+    expect(scheduleAsks).to.deep.equal([{intent: 'open', scheduleId: 'sched-from-settings', trigger: null}]);
+  } finally {
+    sidebar.selectConversation = origSelect;
+    sidebar.handleScheduleIntent = origSchedule;
+  }
+});
+
+it('carries an error toast from a closing sidebar dialog into the shell toast region instead of back into the unmounting dialog', async () => {
+  window.matchMedia = desktopMedia;
+  window.fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.startsWith('/web/api/notices/summary')) {
+      return response({unread: {action: 1, alert: 0, info: 0}});
+    }
+    if (url.startsWith('/web/api/notices/read') && method === 'POST') {
+      return response({detail: 'Notice service down'}, 503);
+    }
+    if (url.startsWith('/web/api/notices')) {
+      return response({
+        notices: [{
+          notice_id: 'n-carry',
+          type: 'schedule.paused',
+          audience: 'owner',
+          severity: 'action',
+          title: 'Blocked goal',
+          body: 'Needs review',
+          target: null,
+          resolution: 'producer',
+          opened_seq: 9,
+          opened_at: '2026-12-30T00:00:00Z',
+          last_raised_at: '2026-12-30T00:00:00Z',
+          occurrences: 1,
+          resolved_at: null,
+          read: false,
+        }],
+        next_cursor: null,
+      });
+    }
+    return bootstrapResponse(input);
+  };
+  const app = document.createElement('dl-app') as DlApp;
+  document.body.appendChild(app);
+  await app.ready;
+
+  const noticesBtn = app.querySelector<HTMLButtonElement>('#notices-btn')!;
+  noticesBtn.click();
+  await waitFor(() => app.querySelector<HTMLDialogElement>('#notices-dialog')?.open === true);
+  const dialog = app.querySelector<HTMLDialogElement>('#notices-dialog')!;
+  await waitFor(() => dialog.querySelector('[data-mark-all-read]') !== null);
+
+  dialog.querySelector<HTMLButtonElement>('[data-mark-all-read]')!.click();
+  const dialogErrorRegion = dialog.querySelector<DlToastRegion>('dl-toast-region[tone="error"]')!;
+  await waitFor(() => dialogErrorRegion.classList.contains('visible'));
+
+  dialog.close();
+  await waitFor(() => app.querySelector('#notices-dialog') === null);
+  const shellErrorRegions = Array.from(app.querySelectorAll<DlToastRegion>('dl-toast-region[tone="error"]'))
+    .filter((region) => region.closest('dialog') === null);
+  expect(shellErrorRegions).to.have.length(1);
+  expect(shellErrorRegions[0]!.visible, 'carried toast stays visible in the shell region').to.equal(true);
+  expect(shellErrorRegions[0]!.textContent).to.contain('Notice service down');
+});
+
+it('restores focus to a chat-feature trigger after closing DlContinuationDialog clears shell inert', async () => {
+  window.matchMedia = desktopMedia;
+  const app = await appCountingChildReads({children: 0, transcript: 0, child: 0}, 'run-focus');
+  const chat = app.querySelector('dl-chat-feature')!;
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.textContent = 'Fork trigger';
+  chat.appendChild(trigger);
+  trigger.focus();
+
+  const continuation = app.querySelector<HTMLElement & {open(opener?: HTMLElement | null): void}>('dl-continuation-dialog')!;
+  continuation.open(trigger);
+  await waitFor(() => continuation.querySelector<HTMLDialogElement>('dialog')?.open === true);
+  await app.updateComplete;
+  expect(chat.hasAttribute('inert'), 'open modal marks chat-feature inert').to.equal(true);
+
+  continuation.querySelector<HTMLDialogElement>('dialog')!.close('cancel');
+  await waitFor(() => !chat.hasAttribute('inert') && document.activeElement === trigger);
+  expect(document.activeElement === trigger).to.equal(true);
+});
+
+it('does not resurrect notices polling after 401 sign-out when unread notices existed', async () => {
+  window.matchMedia = desktopMedia;
+  let summaryCalls = 0;
+  window.fetch = async (input) => {
+    const url = String(input);
+    if (url.startsWith('/web/api/notices/summary')) {
+      summaryCalls += 1;
+      return response({unread: {action: 2, alert: 0, info: 0}});
+    }
+    return bootstrapResponse(input);
+  };
+  const app = document.createElement('dl-app') as DlApp;
+  document.body.appendChild(app);
+  await app.ready;
+  await waitFor(() => app.handles.notices.waitingCount === 2);
+
+  let startedAfterSignOut = false;
+  const origStartPolling = app.handles.notices.startPolling.bind(app.handles.notices);
+  app.handles.notices.startPolling = () => {
+    startedAfterSignOut = true;
+    origStartPolling();
+  };
+  try {
+    noteRefusal(401);
+    await waitFor(() => app.signedOut === true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(startedAfterSignOut, 'disconnected notices section must not restart polling on sign-out').to.equal(false);
+    expect(summaryCalls).to.be.greaterThan(0);
+  } finally {
+    app.handles.notices.startPolling = origStartPolling;
+  }
+});

@@ -915,7 +915,9 @@ export class DlInspectorFiles extends LightElement {
         })}
       ` : nothing}
       ${!this.loading && !this.error && files.length === 0 && !this.#tracker.active ? html`
-        <div class="empty-state">${msg(str`No files ingested in workspace “${this.#workspace}”.`, {id: 'inspectorFiles.emptyState'})}</div>
+        <div class="dl-empty-state ${fileStyles['file-empty-state']}">
+          <p class="dl-note dl-empty-state-body">${msg(str`No files ingested in workspace “${this.#workspace}”.`, {id: 'inspectorFiles.emptyState'})}</p>
+        </div>
       ` : nothing}
       ${this.acceptedFiles > 0 && this.#tracker.active ? html`
         <div class=${`${fileStyles['ingest-queue-notice']} ${fileStyles['ingest-queue-notice--inline']}`}>

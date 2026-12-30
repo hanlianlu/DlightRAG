@@ -43,14 +43,6 @@ body.conversation-drawer-open {
     padding: var(--space-tight) 0;
 }
 
-.empty-state {
-    color: var(--color-text-muted);
-    font-size: var(--font-size-detail);
-    line-height: var(--line-height-control);
-    padding: var(--space-section) var(--space-component);
-    text-align: center;
-}
-
 mjx-container {
     color: inherit;
 }
@@ -80,7 +72,7 @@ mjx-container {
     transform: translateX(-50%) translateY(var(--toast-slide));
     transition: opacity var(--duration-overlay) linear, transform var(--duration-overlay) linear;
     width: max-content;
-    z-index: 200;
+    z-index: var(--z-toast);
 }
 
 .toast[tone='error'] {
@@ -136,7 +128,7 @@ mjx-container {
     padding: var(--space-component) var(--space-section);
     border-radius: var(--radius-popover);
     font-size: var(--font-size-detail);
-    z-index: 200;
+    z-index: var(--z-toast);
     box-shadow: var(--shadow-toast);
 }
 
@@ -156,7 +148,7 @@ mjx-container {
     inset: 0;
     background: var(--color-overlay-backdrop);
     border: 1px dashed var(--color-overlay-border);
-    z-index: 150;
+    z-index: var(--z-drop-overlay);
     align-items: center;
     justify-content: center;
 }
@@ -186,7 +178,7 @@ mjx-container {
     position: fixed;
     top: var(--space-layout);
     transform: translateX(-50%);
-    z-index: 1000;
+    z-index: var(--z-bootstrap);
 }
 
 .bootstrap-status--error {

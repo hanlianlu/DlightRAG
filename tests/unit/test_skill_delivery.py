@@ -209,7 +209,7 @@ def test_a_command_naming_the_verifier_is_evidence_that_it_ran() -> None:
     preview = ledger.preview()
 
     assert preview is not None
-    assert preview.verifiers[0].named is True
+    assert preview.verifiers[0].passed is True
     # Everything the record would report is covered: the preview says nothing.
     assert preview.text() == ""
 
@@ -338,7 +338,7 @@ def test_a_verifier_passes_by_its_exit_code_and_not_by_what_it_printed() -> None
     unrun = _ledger()
     unrun.record_execution(tool_name="bash", command=f"grep -n check_ {_VERIFIER}", failed=False)
     reading = unrun.preview()
-    assert reading is not None and reading.verifiers[0].named is False
+    assert reading is not None and reading.verifiers[0].passed is False
     assert "no command recorded so far" in reading.text()
 
 
@@ -374,6 +374,30 @@ def test_the_answer_label_follows_the_gate_attestation_not_the_reads_or_the_veri
     assert sealed is not None
     assert sealed.unsealed_labels == ()
     assert sealed.sealed_attested == (_SKILL,)
+
+
+def test_a_seal_the_gate_attested_answers_for_the_verifier_however_its_command_was_written() -> (
+    None
+):
+    """A Run that sealed, attached and was attested was told that its verifier had never run, because the command ended in an
+    `echo`: a round more over a long history, for a proof the gate had just read from the file itself."""
+    ledger = DeliveryLedger()
+    ledger.record_load(
+        skill=_SKILL, verifier=_VERIFIER, required_reads=(), sealed_artifact=_SEALED_DECLARATION
+    )
+    ledger.record_execution(
+        tool_name="bash", command=f"python {_VERIFIER} c.json; echo EXIT=$?", failed=False
+    )
+    before = ledger.preview()
+    assert before is not None and "no command recorded so far" in before.text()
+
+    ledger.record_sealed_attestation(_SKILL, "artifact-case")
+    after = ledger.preview()
+    assert after is not None and after.text() == ""
+
+    ledger.withdraw_attestations({"artifact-case"})
+    withdrawn = ledger.preview()
+    assert withdrawn is not None and "no command recorded so far" in withdrawn.text()
 
 
 def test_a_refused_attested_file_takes_the_attestation_back_until_the_gate_attests_again() -> None:

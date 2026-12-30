@@ -28,6 +28,7 @@ import {
 } from '../api/goal.ts';
 import {type IconName, icon } from '../design-system/index.ts';
 import {goalPhaseLabel} from '../lib/goal-phase.ts';
+import {LatestRequest} from '../lib/latest-request.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {localizedText} from '../lib/localized-text.ts';
 import {goalCommandErrorText} from '../lib/web-commands.ts';
@@ -51,6 +52,7 @@ export class DlGoalBar extends LightElement {
   #capError: string | null = null;
   #busy = false;
   #failure: string | null = null;
+  readonly #read = new LatestRequest();
 
   constructor() {
     super();
@@ -59,12 +61,28 @@ export class DlGoalBar extends LightElement {
 
   override connectedCallback(): void {
     super.connectedCallback();
-    void this.#load();
+    if (this.hasUpdated && this.conversationId) void this.#load();
+  }
+
+  override disconnectedCallback(): void {
+    this.#read.cancel();
+    super.disconnectedCallback();
+  }
+
+  protected override willUpdate(changed: PropertyValues<this>): void {
+    super.willUpdate(changed);
+    if (changed.has('conversationId') && !this.conversationId) {
+      this.#read.cancel();
+      this.#goal = null;
+      this.#editing = false;
+      this.#capPrompt = false;
+      this.#capError = null;
+    }
   }
 
   protected override updated(changed: PropertyValues<this>): void {
     super.updated(changed);
-    if (changed.has('conversationId')) {
+    if (changed.has('conversationId') && this.conversationId) {
       this.#editing = false;
       this.#capPrompt = false;
       this.#capError = null;
@@ -80,22 +98,26 @@ export class DlGoalBar extends LightElement {
   async #load(): Promise<void> {
     const conversationId = this.conversationId ?? null;
     if (!conversationId) {
+      this.#read.cancel();
       this.#goal = null;
       this.requestUpdate();
       return;
     }
+    const signal = this.#read.start();
     try {
-      const goal = await readConversationGoal(conversationId, this.lifetime);
-      if (!this.isConnected || this.conversationId !== conversationId) return;
+      const goal = await readConversationGoal(conversationId, signal);
+      if (!this.#read.isCurrent(signal) || !this.isConnected || this.conversationId !== conversationId) return;
       this.#goal = goal;
       if (goal === null || goal.roundsLeft > 0) {
         this.#capPrompt = false;
         this.#capError = null;
       }
     } catch {
-      if (!this.isConnected) return;
+      if (!this.#read.isCurrent(signal) || !this.isConnected) return;
       // A bar that cannot read a goal draws nothing; the conversation itself is unaffected.
       this.#goal = null;
+    } finally {
+      this.#read.finish(signal);
     }
     this.requestUpdate();
   }

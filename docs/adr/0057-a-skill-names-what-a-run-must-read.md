@@ -62,7 +62,7 @@ required_reads:
 
 | Recorded Finding | Status | Reason |
 |---|---|---|
-| Verifier executed and exited clean | `attested` | none |
+| Sealed artifact attested by the Skill's gate (§4), or verifier executed and exited clean | `attested` | none |
 | Verifier executed and exited non-zero | `unattested` | `verifier_reported_failures` |
 | Load unnamed / log pruned / Skill missing from catalog | `unknown` | `skill_name_unavailable` / `records_pruned` / `contract_unavailable` |
 | No Skill loaded | `unattested` | `no_skill_loaded` |
@@ -78,7 +78,9 @@ required_reads:
 - **Preview and corrective turns**: `attach_artifact` returns the same findings (missing or modified files,
   verifier status, sealed-gate refusal, missing HTML report source
   [ADR 0038](0038-an-interactive-report-is-built-by-a-toolkit.md)), and at most two advisory corrective turns
-  precede the answer; neither blocks completion.
+  precede the answer; neither blocks completion. What a corrective turn is told stays in the history as a message
+  in the user's place, marked as the harness's: the work after it answers it, and a provider refuses a draft that
+  carried no reasoning where nothing stands between it and that work.
 - **No reader-time withholding**: Ordinary Artifacts are always delivered with their derived record;
   there is no `delivery.json`, no request-level delivery contract field, and no reader-time withholding
   toggle.

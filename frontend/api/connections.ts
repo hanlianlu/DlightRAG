@@ -2,7 +2,7 @@
 /** The redacted Settings Connections wire; no credential or catalogue reply is accepted. */
 import * as v from 'valibot';
 import {csrfHeaders} from './csrf.ts';
-import {type ApiError, apiErrorFromBody, parseWire, refusalBody, refusalEnvelope} from './wire.ts';
+import {type ApiError, apiErrorFromBody, noteRefusal, parseWire, refusalBody, refusalEnvelope} from './wire.ts';
 
 /** `[[name, value], ...]`: what an endpoint needs stated, which is configuration and not a secret. */
 const endpointHeaders = v.array(v.tuple([v.string(), v.string()]));
@@ -64,6 +64,7 @@ async function connectionsRefusal(response: Response): Promise<ConnectionsApiErr
   const body = await refusalBody(response);
   const {kind, message} = refusalEnvelope(body);
   if (typeof kind !== 'string') return apiErrorFromBody(response.status, body);
+  noteRefusal(response.status);
   return new ConnectionsApiError(response.status, kind, typeof message === 'string' ? message : '');
 }
 

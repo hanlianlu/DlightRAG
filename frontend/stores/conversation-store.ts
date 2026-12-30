@@ -75,6 +75,7 @@ export class ConversationStore extends Store {
   #viewRevision = 0;
   #listRevision = 0;
   #mutationPending = false;
+  #resetEpoch = 0;
   /** The read that fills the view; opening, closing, or deleting a conversation ends the one under way. */
   readonly #viewRead = new LatestRequest();
   readonly #listPages: KeysetPager<ConversationPage>;
@@ -370,9 +371,10 @@ export class ConversationStore extends Store {
     title: string,
     signal?: AbortSignal,
   ): Promise<ConversationMutationResult> {
-    return this.#mutate(async () => {
+    return this.#mutate(async (isStale) => {
       try {
         const renamed = await this.#api.rename(conversationId, title, signal);
+        if (isStale()) return 'error';
         this.#upsert(renamed);
         const cached = this.#historyCache.get(conversationId);
         if (cached !== undefined) {
@@ -380,7 +382,7 @@ export class ConversationStore extends Store {
         }
         return 'ok';
       } catch (error) {
-        if (!this.#isMissing(error)) return 'error';
+        if (isStale() || !this.#isMissing(error)) return 'error';
         this.#removeSummary(conversationId);
         this.#historyCache.delete(conversationId);
         if (this.#activeConversationId === conversationId) {
@@ -399,7 +401,7 @@ export class ConversationStore extends Store {
     conversationId: string,
     signal?: AbortSignal,
   ): Promise<ConversationMutationResult> {
-    return this.#mutate(async () => {
+    return this.#mutate(async (isStale) => {
       // Only a deletion that goes ahead ends the read that fills the view: one refused because another
       // change is under way would leave the view loading, and nothing to say it had stopped.
       if (this.#activeConversationId === conversationId) this.#abortView();
@@ -407,9 +409,10 @@ export class ConversationStore extends Store {
       try {
         await this.#api.delete(conversationId, signal);
       } catch (error) {
-        if (!this.#isMissing(error)) return 'error';
+        if (isStale() || !this.#isMissing(error)) return 'error';
         result = 'missing';
       }
+      if (isStale()) return 'error';
       this.#removeSummary(conversationId);
       this.#historyCache.delete(conversationId);
       this.#unloadedCommands.delete(conversationId);
@@ -431,7 +434,7 @@ export class ConversationStore extends Store {
   ): Promise<{readonly deletedIds: readonly string[]; readonly failedIds: readonly string[]}> {
     const uniqueIds = [...new Set(conversationIds)];
     if (uniqueIds.length === 0) return {deletedIds: [], failedIds: []};
-    return this.#runMutation(async () => {
+    return this.#runMutation(async (isStale) => {
       const targetSet = new Set(uniqueIds);
       if (this.#activeConversationId !== null && targetSet.has(this.#activeConversationId)) {
         this.#abortView();
@@ -441,24 +444,26 @@ export class ConversationStore extends Store {
       const batchDelete = this.#api.deleteMany;
       if (batchDelete) {
         for (let start = 0; start < uniqueIds.length; start += BATCH_DELETE_CONVERSATIONS_MAX) {
-          if (signal?.aborted) break;
+          if (signal?.aborted || isStale()) break;
           const chunk = uniqueIds.slice(start, start + BATCH_DELETE_CONVERSATIONS_MAX);
           try {
             await batchDelete(chunk, signal);
+            if (isStale()) break;
             deletedIds.push(...chunk);
           } catch (error) {
-            if (isAbortError(error) || signal?.aborted) break;
+            if (isAbortError(error) || signal?.aborted || isStale()) break;
             failedIds.push(...chunk);
           }
         }
       } else {
         for (const id of uniqueIds) {
-          if (signal?.aborted) break;
+          if (signal?.aborted || isStale()) break;
           try {
             await this.#api.delete(id, signal);
+            if (isStale()) break;
             deletedIds.push(id);
           } catch (error) {
-            if (isAbortError(error) || signal?.aborted) break;
+            if (isAbortError(error) || signal?.aborted || isStale()) break;
             if (this.#isMissing(error)) {
               deletedIds.push(id);
             } else {
@@ -467,6 +472,7 @@ export class ConversationStore extends Store {
           }
         }
       }
+      if (isStale()) return {deletedIds: [], failedIds: uniqueIds};
       if (deletedIds.length > 0) {
         const deletedSet = new Set(deletedIds);
         const before = this.#conversations.length;
@@ -494,13 +500,14 @@ export class ConversationStore extends Store {
   }
 
   async deleteAll(signal?: AbortSignal): Promise<ConversationMutationResult> {
-    return this.#mutate(async () => {
+    return this.#mutate(async (isStale) => {
       this.#abortView();
       try {
         await this.#api.deleteAll(signal);
       } catch {
         return 'error';
       }
+      if (isStale()) return 'error';
       this.#conversations = [];
       this.#listRevision += 1;
       this.#historyCache.clear();
@@ -516,6 +523,25 @@ export class ConversationStore extends Store {
     this.#historyCache.clear();
   }
 
+  /** Forget every conversation, cached history, and in-flight read (used on sign-out). */
+  reset(): void {
+    this.#resetEpoch += 1;
+    this.#listPages.reset(null);
+    this.#viewRead.cancel();
+    this.#olderMessages.reset(null);
+    this.#conversations = [];
+    this.#activeConversationId = null;
+    this.#history = null;
+    this.#historyCache.clear();
+    this.#unloadedCommands.clear();
+    this.#listState = 'loading';
+    this.#viewState = 'new';
+    this.#mutationPending = false;
+    this.#listRevision += 1;
+    this.#viewRevision += 1;
+    this.changed();
+  }
+
   #cacheHistory(conversationId: string, entry: ConversationHistory): void {
     this.#historyCache.delete(conversationId);
     this.#historyCache.set(conversationId, entry);
@@ -526,20 +552,27 @@ export class ConversationStore extends Store {
     }
   }
 
-  async #runMutation<T>(operation: () => Promise<T>, onBusy: T): Promise<T> {
+  async #runMutation<T>(
+    operation: (isStale: () => boolean) => Promise<T>,
+    onBusy: T,
+  ): Promise<T> {
     if (this.#mutationPending) return onBusy;
+    const epoch = this.#resetEpoch;
+    const isStale = (): boolean => epoch !== this.#resetEpoch;
     this.#mutationPending = true;
     this.changed();
     try {
-      return await operation();
+      return await operation(isStale);
     } finally {
-      this.#mutationPending = false;
-      this.changed();
+      if (!isStale()) {
+        this.#mutationPending = false;
+        this.changed();
+      }
     }
   }
 
   async #mutate(
-    operation: () => Promise<ConversationMutationResult>,
+    operation: (isStale: () => boolean) => Promise<ConversationMutationResult>,
   ): Promise<ConversationMutationResult> {
     return this.#runMutation(operation, 'error');
   }

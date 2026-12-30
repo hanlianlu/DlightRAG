@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import {afterEach, beforeEach, mock, test} from 'node:test';
 import type {MemoryOperationEvent, RunMemoryChange} from '../api/memory.ts';
-import {MemoryNotices, type PageVisibility} from './memory-notices.ts';
+import type {PageVisibility} from '../lib/connectivity.ts';
+import {MemoryNotices} from './memory-notices.ts';
 
 const change = (id: string, writer: RunMemoryChange['writer'] = 'conversation'): RunMemoryChange => ({
   memoryId: `memory-${id}`,

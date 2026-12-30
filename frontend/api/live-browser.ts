@@ -404,7 +404,10 @@ export async function watchLiveBrowser(
     if (!await mayWatch(options, signal)) return;
     const closed = await followFrames(runId, watcher, signal);
     if (signal.aborted || closed.ended) return;
-    if (closed.refusal !== null) throw new LiveBrowserRefusal(closed.code, closed.refusal);
+    if (closed.refusal !== null) {
+      if (closed.code === LIVE_CLOSE_UNAUTHENTICATED) noteRefusal(401);
+      throw new LiveBrowserRefusal(closed.code, closed.refusal);
+    }
     // A socket that ended because nobody was looking is not a dropped one: the loop goes
     // straight back to the question above rather than scheduling a reconnect for it.
     if (!await mayWatch(options, signal)) return;

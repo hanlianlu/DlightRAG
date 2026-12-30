@@ -33,6 +33,7 @@ import type {
 import {icon} from '../design-system/index.ts';
 import {type AgentId, agentIdOf, agentKey, agentOfRow, MAIN_AGENT, RUN_AGENT, sameAgent} from '../lib/agent-id.ts';
 import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
+import {browserVisibility} from '../lib/connectivity.ts';
 import {elapsed, timeOfDay, toolTime} from '../lib/date-format.ts';
 import {LightElement, NarrowController} from '../lib/lit-host.ts';
 import {KeysetPager} from '../lib/paged.ts';
@@ -223,6 +224,7 @@ export class DlInspectorTraces extends LightElement {
   #followTimer: ReturnType<typeof setTimeout> | null = null;
   #activityFollowTimer: ReturnType<typeof setTimeout> | null = null;
   #reconcile: ReturnType<typeof setInterval> | null = null;
+  #stopVisibility: (() => void) | null = null;
   /** The words the transcript search settled on: what the switcher and pages are narrowed to. */
   #query = '';
   /** The matches of those words, grouped by the agent whose words they are; null when not searching. */
@@ -471,9 +473,14 @@ export class DlInspectorTraces extends LightElement {
   protected override updated(): void {
     // The events are the cadence while a Run is on screen; this reads the pages again when they
     // have had nothing to say, which is what a child settling quietly or a dropped frame looks like.
-    const following = this.active && this.source !== null && this.run?.status === 'running';
+    const following = this.isConnected && this.active && this.source !== null && this.run?.status === 'running';
     if (following && this.#reconcile === null) {
-      this.#reconcile = setInterval(() => { void this.#refresh('reconcile'); }, RECONCILE_MILLISECONDS);
+      this.#reconcile = setInterval(() => {
+        if (browserVisibility.visible()) void this.#refresh('reconcile');
+      }, RECONCILE_MILLISECONDS);
+      this.#stopVisibility = browserVisibility.onChange(() => {
+        if (browserVisibility.visible()) void this.#refresh('reconcile');
+      });
     } else if (!following) {
       this.#stopReconcile();
     }
@@ -482,6 +489,8 @@ export class DlInspectorTraces extends LightElement {
   #stopReconcile(): void {
     if (this.#reconcile !== null) clearInterval(this.#reconcile);
     this.#reconcile = null;
+    this.#stopVisibility?.();
+    this.#stopVisibility = null;
   }
 
   #following(runId: string): boolean {

@@ -5,6 +5,7 @@ import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import type {ConversationGoalPhase, ConversationSummary} from '../api/conversations.ts';
 import {
+  Dismissal,
   type DlMenu,
   icon,
   isImeKey,
@@ -66,6 +67,11 @@ export class DlConversationList extends LightElement {
   declare openMenuId: string | null;
   declare renameId: string | null;
 
+  readonly #menuDismissal = new Dismissal({
+    root: () => (this.openMenuId ? this.#row(this.openMenuId) : null),
+    dismiss: (restoreFocus) => { this.closeMenu(restoreFocus); },
+  });
+
   constructor() {
     super();
     this.handles = productionHandles();
@@ -81,13 +87,15 @@ export class DlConversationList extends LightElement {
     new StoreController(this, () => [this.handles.conversations, this.handles.runActivity]);
   }
 
-  override connectedCallback(): void {
-    super.connectedCallback();
-    document.addEventListener('click', (event) => {
-      if (!this.openMenuId || !(event.target instanceof Node)) return;
-      if (this.#row(this.openMenuId)?.contains(event.target)) return;
-      this.openMenuId = null;
-    }, {signal: this.lifetime});
+  override disconnectedCallback(): void {
+    this.#menuDismissal.disarm();
+    this.openMenuId = null;
+    super.disconnectedCallback();
+  }
+
+  protected override updated(): void {
+    if (this.isConnected && this.openMenuId !== null) this.#menuDismissal.arm();
+    else this.#menuDismissal.disarm();
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {

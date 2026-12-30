@@ -4,6 +4,7 @@ import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
 import {repeat} from 'lit/directives/repeat.js';
 import {
+  Dismissal,
   type DlMenu,
   icon,
   type IconName,
@@ -152,6 +153,22 @@ export class DlChatComposer extends LightElement {
   #requestEffort: AgentEffort | null = null;
   #delivery: AnswerDelivery = 'queue';
   #effortInitialized = false;
+  readonly #effortDismissal = new Dismissal({
+    root: () => this.querySelector('.composer-effort'),
+    dismiss: (restoreFocus) => {
+      this.effortMenuOpen = false;
+      if (restoreFocus) this.querySelector<HTMLButtonElement>('#composer-effort')?.focus();
+    },
+  });
+  readonly #skillDismissal = new Dismissal({
+    root: () => this.querySelector('#composer'),
+    dismiss: (restoreFocus) => {
+      this.skillMenuOpen = false;
+      this.skillActive = -1;
+      this.#clearEscapeConfirm();
+      if (restoreFocus) this.focusInput();
+    },
+  });
 
   constructor() {
     super();
@@ -211,7 +228,6 @@ export class DlChatComposer extends LightElement {
     // so a reload - a provider return included - finds the message where the reader left it.
     window.addEventListener('pagehide', this.#flushDraft, {signal});
     document.addEventListener('visibilitychange', this.#flushDraft, {signal});
-    document.addEventListener('click', this.#closeMenus, {signal});
     document.addEventListener('dragenter', this.#dragEnter, {signal});
     document.addEventListener('dragleave', this.#dragLeave, {signal});
     document.addEventListener('dragover', this.#dragOver, {signal});
@@ -220,6 +236,11 @@ export class DlChatComposer extends LightElement {
   }
 
   override disconnectedCallback(): void {
+    this.#effortDismissal.disarm();
+    this.#skillDismissal.disarm();
+    this.effortMenuOpen = false;
+    this.skillMenuOpen = false;
+    this.skillActive = -1;
     super.disconnectedCallback();
     // A write still owed must not land once the box is gone: a sign-out forgets the draft, and
     // a debounce firing behind it would put the words back.
@@ -228,6 +249,14 @@ export class DlChatComposer extends LightElement {
       this.#draftWrite = null;
     }
     this.#clearEscapeConfirm();
+  }
+
+  protected override updated(): void {
+    if (this.isConnected && this.effortMenuOpen) this.#effortDismissal.arm();
+    else this.#effortDismissal.disarm();
+    const skillShown = this.isConnected && this.skillMenuOpen && this.#menuItems().length > 0;
+    if (skillShown) this.#skillDismissal.arm();
+    else this.#skillDismissal.disarm();
   }
 
   focusInput(): void {

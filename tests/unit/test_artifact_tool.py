@@ -471,7 +471,7 @@ async def test_a_successful_attach_previews_the_record_the_reader_will_see(
     # The path is what a model can ``read`` from the workspace root, and the line says what counts.
     assert "not read: skills/sealed-report/references/grounding-protocol.md" in result.text_content
     assert "last line" in result.text_content
-    assert "no command recorded so far named sealed-report's verifier" in result.text_content
+    assert "no command recorded so far shows that sealed-report's verifier" in result.text_content
     assert "withholds nothing and changes no file" in result.text_content
     # Nothing here names a Skill's text, so a reader's surfaces have nothing to withhold of it.
     assert result.reader_text is None

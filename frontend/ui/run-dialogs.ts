@@ -4,6 +4,7 @@
 import {msg} from '@lit/localize';
 import {html} from 'lit';
 import {raise} from '../lib/dom.ts';
+import {FocusReturn} from '../lib/focus-return.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {publishModalState, showOwnedModal} from './modal.ts';
 
@@ -12,7 +13,15 @@ export interface ContinuationResult {
 }
 
 export class DlContinuationDialog extends LightElement {
-  open(): void {
+  readonly #returnFocus = new FocusReturn();
+
+  override disconnectedCallback(): void {
+    this.#returnFocus.discard();
+    super.disconnectedCallback();
+  }
+
+  open(returnFocus?: HTMLElement | null): void {
+    this.#returnFocus.remember(returnFocus);
     void this.updateComplete.then(() => {
       const dialog = this.#dialog();
       if (!dialog) return;
@@ -57,12 +66,14 @@ export class DlContinuationDialog extends LightElement {
   }
 
   #emitClose(): void {
-    publishModalState(this);
     const dialog = this.#dialog();
+    if (dialog?.open) return;
+    publishModalState(this);
     const value = dialog?.returnValue;
     raise(this, 'dl-continuation-result', {
       query: value === 'continue' ? (this.#input()?.value.trim() ?? null) : null,
     });
+    this.#returnFocus.restoreNow(() => Boolean(this.#dialog()?.open));
   }
 }
 

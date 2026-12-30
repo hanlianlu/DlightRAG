@@ -51,7 +51,7 @@ import styles from '../styles/run-overview.module.css';
 import {agentGlyph, agentStateText} from './agent-status.ts';
 import type {AgentSwitcherPaging} from './agent-switcher.ts';
 import {artifactDeliveryRecord} from './artifact-attestation.ts';
-import {subscribeSecondTick} from './live-elapsed.ts';
+import {subscribeSecondTick} from '../lib/clock.ts';
 import './live-elapsed.ts';
 import {markBadge, markLabel} from './run-mark.ts';
 import {tokenCountLabel} from './token-count.ts';
