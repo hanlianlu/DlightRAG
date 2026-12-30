@@ -16,6 +16,7 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import SecretStr
 
@@ -72,7 +73,7 @@ class CredentialCipher:
             self._active = raw["active"]
             if self._active not in self._keys:
                 raise ValueError
-        except Exception:
+        except TypeError, ValueError:
             raise KeyRingError("Credential deployment keyring is invalid") from None
 
     @property
@@ -124,7 +125,7 @@ class CredentialCipher:
                 self._aad(label, binding),
             )
             return SecretStr(plaintext.decode())
-        except Exception:
+        except InvalidTag, KeyError, TypeError, ValueError:
             raise UnreadableEnvelope from None
 
 

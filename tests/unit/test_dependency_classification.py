@@ -444,7 +444,7 @@ async def _get_failure(
     async with client_module.AsyncClient(verify=verify, timeout=timeout, trust_env=False) as client:
         try:
             await client.get(url)
-        except Exception as exc:  # noqa: BLE001 - the failure is the subject
+        except Exception as exc:  # the failure is the subject
             return exc
     raise AssertionError("the request did not fail")
 
@@ -626,7 +626,7 @@ async def _s3_failure(endpoint: str) -> BaseException:
         s3: Any = client  # aiobotocore generates its operations at runtime
         try:
             await s3.get_object(Bucket="bucket", Key="key")
-        except Exception as exc:  # noqa: BLE001 - the failure is the subject
+        except Exception as exc:  # the failure is the subject
             return exc
     raise AssertionError("the request did not fail")
 
@@ -638,7 +638,7 @@ async def _azure_failure(endpoint: str) -> BaseException:
     try:
         downloader = await client.get_blob_client("container", "blob").download_blob()
         await downloader.readall()
-    except Exception as exc:  # noqa: BLE001 - the failure is the subject
+    except Exception as exc:  # the failure is the subject
         return exc
     finally:
         await client.close()

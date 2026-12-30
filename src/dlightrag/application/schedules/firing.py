@@ -257,10 +257,6 @@ class ScheduleFirer:
         """
         self._checks = checks
 
-    async def wait_for_checks(self) -> None:
-        """Wait for the checks the look has started to end: for a caller that must see what they did."""
-        await asyncio.gather(*tuple(self._checking.values()), return_exceptions=True)
-
     async def stop_checks(self) -> None:
         """End the checks still running: the process is stopping, and a check is tried again."""
         tasks = tuple(self._checking.values())
@@ -722,7 +718,7 @@ class ScheduleFirer:
                 and goal.rounds_started <= 1
             ):
                 await self._goals.clear(owner_id=owner_id, session_id=session_id, run_id="")
-        except Exception:
+        except Exception:  # noqa: BLE001 - the fire has failed already; the goal stays
             logger.warning("Could not clear the goal %s of a fire that did not start", goal_id)
 
     async def previous_work(

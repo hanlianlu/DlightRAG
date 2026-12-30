@@ -482,3 +482,69 @@ async def test_notice_page_route_serves_app_shell(
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "DlightRAG" in res.text
+
+
+@pytest.mark.asyncio
+async def test_mark_target_read_route_clears_viewed_conversation_unread_and_resolves_ends_when_read(
+    client: AsyncClient, notices_service: tuple[DlightragConfig, Notices]
+) -> None:
+    from dlightrag.application.notices.core_types import GOAL_COMPLETED, GoalCompletedParams
+
+    _, service = notices_service
+    alice = _owner(_ALICE)
+    bob = _owner(_BOB)
+    cid_a = "13aa4ea2-f9d7-5bb5-bd92-e5e8c34a02df"
+    cid_b = "1b403067-afeb-5081-af44-9041011080a1"
+
+    await service.raise_notice(
+        GOAL_COMPLETED.draft(
+            alice,
+            "g-done-a",
+            GoalCompletedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_a),
+        )
+    )
+    await service.raise_notice(
+        GOAL_BLOCKED.draft(
+            alice,
+            "g-blocked-a",
+            GoalBlockedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_a),
+        )
+    )
+    await service.raise_notice(
+        GOAL_COMPLETED.draft(
+            alice,
+            "g-done-b",
+            GoalCompletedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_b),
+        )
+    )
+    await service.raise_notice(
+        GOAL_COMPLETED.draft(
+            bob,
+            "g-bob-a",
+            GoalCompletedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_a),
+        )
+    )
+
+    resp = await client.post(
+        "/web/api/notices/read-target",
+        json={"kind": "conversation", "ref": cid_a},
+        headers=_as(_ALICE, client),
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"unread": {"action": 1, "alert": 0, "info": 0}}
+
+    alice_open = (
+        await client.get("/web/api/notices", params={"state": "open"}, headers=_as(_ALICE))
+    ).json()["notices"]
+    by_type = {n["type"]: n for n in alice_open}
+    assert set(by_type) == {"goal.blocked", "goal.completed"}
+    assert by_type["goal.blocked"]["read"] is True
+    assert by_type["goal.completed"]["target"] == {"kind": "conversation", "ref": cid_b}
+    assert by_type["goal.completed"]["read"] is False
+
+    bob_summary = (await client.get("/web/api/notices/summary", headers=_as(_BOB))).json()
+    assert bob_summary == {"unread": {"action": 1, "alert": 0, "info": 0}}

@@ -2,7 +2,7 @@
 
 DlightRAG's traces are how a Run is reviewed, how cost is attributed, and what
 evaluators and dashboards target. This document is their contract.
-`tests/unit/test_observability.py` fails when a name leaves the vocabulary, is unused or
+`tests/contracts/test_observability.py` fails when a name leaves the vocabulary, is unused or
 carries a dynamic value, or when core code restates an observation kind;
 `tests/unit/test_observability_wire.py` reads what the OTLP exporter renders (the trace
 tree, attribution, usage buckets and masking) off a recording span exporter.

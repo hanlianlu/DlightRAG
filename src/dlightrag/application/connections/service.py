@@ -45,6 +45,7 @@ from dlightrag.engine.agent.tools.contracts import (
 from dlightrag.engine.ai.messages import ToolDefinition
 from dlightrag.engine.ai.tokens import declaration_tokens
 from dlightrag.engine.credential_cipher import CredentialCipher
+from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
 
 from .client_metadata import client_metadata_document, client_metadata_url
 from .credentials import (
@@ -370,7 +371,10 @@ class Connections:
                     task.cancel()
                     await asyncio.gather(watcher, task, return_exceptions=True)
                     self._calls.pop(key, None)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError, RunCancellationObserved, LeaseLostError:
+            # The Run was told to stop: that says nothing about the Connection, so no
+            # observation is recorded against it.
+            dispatch = None
             raise
         except RemoteToolError as exc:
             # The server answered cleanly and reported a tool-level error (e.g. invalid
@@ -394,7 +398,7 @@ class Connections:
                         await self._store.observe_call(
                             owner_id=claim.owner_id, dispatch=dispatch, error=error
                         )
-                except Exception:
+                except Exception:  # noqa: BLE001 - the call's result stands without its observation
                     logger.warning("Connection observation unavailable")
 
     async def _call_mcp(
@@ -419,7 +423,8 @@ class Connections:
             raise
         except ConnectionsError:
             raise
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - nothing foreign may reach the model
+            logger.warning("MCP call failed (%s)", type(exc).__name__)
             raise ConnectionsError("MCP call failed") from None
 
     async def _watch_call(
@@ -439,7 +444,10 @@ class Connections:
                 await self._store.wait_dispatch_change(0.25)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - unknown authority cancels the call
+            logger.warning(
+                "Connection authority unreadable; cancelling the call (%s)", type(exc).__name__
+            )
             # Losing local authority visibility cannot authorize further I/O.
             task.cancel()
 
@@ -569,16 +577,18 @@ class Connections:
                     watcher.cancel()
                     task.cancel()
                     await asyncio.gather(watcher, task, return_exceptions=True)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError, RunCancellationObserved, LeaseLostError:
+            dispatch = None  # as for a tool call: a stop is no fact about the Connection
             raise
         except ConnectionsError as exc:
             error = "authentication" if exc.status == 401 else "transport"
             raise
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - nothing foreign may reach the model
             # A read has no dispatch ledger and its result is model-visible: anything the
             # transport did not already sanitize becomes one safe product line, and the
             # observation below records the health fact.
             error = "transport"
+            logger.warning("MCP resource request failed (%s)", type(exc).__name__)
             raise ConnectionsError("MCP resource request failed") from None
         finally:
             if dispatch is not None:
@@ -587,7 +597,7 @@ class Connections:
                         await self._store.observe_call(
                             owner_id=claim.owner_id, dispatch=dispatch, error=error
                         )
-                except Exception:
+                except Exception:  # noqa: BLE001 - the read's result stands without its observation
                     logger.warning("Connection observation unavailable")
 
     async def _read_mcp(
@@ -1026,7 +1036,7 @@ class Connections:
                         break
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception:  # noqa: BLE001 - without its lease the flow is cancelled
                 logger.warning("Authorization lease unavailable; cancelling flow")
             if task is not None:
                 task.cancel()
@@ -1066,7 +1076,7 @@ class Connections:
                     instructions=instructions,
                 )
                 await self._resolve_needs_authorization(flow.owner_id, flow.connection_id)
-        except (Exception, asyncio.CancelledError) as exc:
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - all logged here
             # The one place that sees every way an authorization can end without publishing: a
             # cancelled task, a failure the SDK wrapped, and a failure of our own. Silence here
             # left an operator with a card that said nothing and a flow row that said less.
@@ -1080,7 +1090,7 @@ class Connections:
             await asyncio.gather(watcher, return_exceptions=True)
             try:
                 await self._store.finish_oauth_flow(flow=flow)
-            except Exception:
+            except Exception:  # noqa: BLE001 - an unfinished flow expires on its own
                 logger.warning("Authorization cleanup unavailable; flow will expire")
 
     def _validate_endpoint(self, endpoint: str) -> None:
@@ -1369,7 +1379,8 @@ class Connections:
                 if exc.status == 401
                 else "discovery"
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - published as its state
+            logger.warning("Connection refresh failed (%s)", _failure_name(exc))
             error = "discovery"
         published = await self._store.publish(
             claim=claim,
@@ -1432,7 +1443,7 @@ class Connections:
                 await self.maintain()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception:  # noqa: BLE001 - the upkeep loop outlives any one pass
                 logger.warning(
                     "Connection maintenance unavailable; check credential deployment and storage"
                 )
@@ -1467,7 +1478,7 @@ class Connections:
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception:  # noqa: BLE001 - the refresh loop outlives any one pass
                 logger.warning("Connection refresh store unavailable; retrying")
             await self._store.wait_refresh(sleep)
 

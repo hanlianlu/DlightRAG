@@ -118,7 +118,7 @@ These mechanics belong to `RunRuntime`, not to product vocabulary
 
 An Answer's routing row maps the Run to one Agent Session and Lane. Session Entries are immutable
 and parent-linked, and Lane registers select a branch head without copying history. Recovery
-restores the persisted typed `OperationState` and drives the same pure `next_action` interpreter as
+restores the persisted typed `RunOperationState` and drives the same pure `next_action` interpreter as
 live execution (only the transient flag that a compaction was declined is not persisted, so it is
 asked again). Recovery and Fork rebuild from the local Context Projection, never a remote
 conversation id.

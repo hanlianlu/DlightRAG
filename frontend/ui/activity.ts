@@ -8,6 +8,7 @@
 
 import {msg, str} from '@lit/localize';
 import {html, nothing, type PropertyValues, type TemplateResult} from 'lit';
+import {keyed} from 'lit/directives/keyed.js';
 import {repeat} from 'lit/directives/repeat.js';
 import type {ActivityMessage} from '../api/conversations.ts';
 import {icon, rovingFocusKeydown} from '../design-system/index.ts';
@@ -119,7 +120,16 @@ export class DlActivity extends LightElement {
   declare focusSequence: number | null;
   declare focusNonce: number;
 
-  readonly #trajectory = new TrajectoryController(this);
+  readonly #trajectory = new TrajectoryController(this, {
+    onLoaded: ({initial}) => {
+      if (initial) {
+        this.#placed = false;
+        this.#following = false;
+        this.#pausedByScroll = false;
+        this.#anchor = null;
+      }
+    },
+  });
   /** The page of words this pane has already gone to, so it goes there once. */
   #revealed: string | null = null;
   /** Whether a newly asked step still has to be scrolled to: it may not be loaded yet. */
@@ -131,9 +141,18 @@ export class DlActivity extends LightElement {
   #following = false;
   /** Where the pane stood before older steps came in above what the reader is looking at. */
   #anchor: {height: number; top: number} | null = null;
-  /** The scroller this window is fitted to, and what watches it for changes. */
+  /** The scroller this window is fitted to, and what watches it + pre-pane siblings for changes. */
   #room: HTMLElement | null = null;
   #roomObserver: ResizeObserver | null = null;
+  #observedTargets = new Set<Element>();
+  #fitDirty = true;
+  #lastMaxHeight: number | null = null;
+  #fitFrame: number | null = null;
+  #hadHeaderBar = false;
+  /** Fold keys the reader currently has open (for lazy body mounting of long tool/thinking steps). */
+  #openFolds = new Set<string>();
+  /** True when the reader scrolled up from bottom during a live run (shows Jump to latest). */
+  #pausedByScroll = false;
 
   constructor() {
     super();
@@ -168,7 +187,12 @@ export class DlActivity extends LightElement {
   override disconnectedCallback(): void {
     this.#roomObserver?.disconnect();
     this.#roomObserver = null;
+    this.#observedTargets.clear();
     this.#room = null;
+    if (this.#fitFrame !== null) {
+      cancelAnimationFrame(this.#fitFrame);
+      this.#fitFrame = null;
+    }
     this.#scroller?.removeEventListener('scroll', this.#scrolled);
     this.#scroller = null;
     super.disconnectedCallback();
@@ -183,7 +207,12 @@ export class DlActivity extends LightElement {
     if (changed.has('source') || changed.has('agent') || changed.has('found')) {
       this.#placed = false;
       this.#following = false;
+      this.#pausedByScroll = false;
       this.#anchor = null;
+      this.#revealed = null;
+      this.#fitDirty = true;
+      this.#lastMaxHeight = null;
+      if (changed.has('source') || changed.has('agent')) this.#openFolds.clear();
       void this.#trajectory.load(this.source, this.agent, {
         skipStart: this.found !== null,
       });
@@ -203,16 +232,26 @@ export class DlActivity extends LightElement {
     if (this.#following && !(this.#trajectory.running && pane && scrolledToBottom(pane))) {
       this.#following = false;
     }
+    if (this.#pausedByScroll && (!this.#trajectory.running || (pane !== null && scrolledToBottom(pane)))) {
+      this.#pausedByScroll = false;
+    }
   }
 
   protected override updated(): void {
     this.#revealFirstMark();
+    const prevScroller = this.#scroller;
     const pane = this.#bindScroller();
     if (!pane) {
       this.#anchor = null;
       return;
     }
-    this.#fitWindow(pane);
+    if (pane !== prevScroller || this.#fitDirty) {
+      this.#fitWindow(pane);
+    } else if (this.#room !== null) {
+      // Cheaply sync observed siblings/filter bar (pointer walks only, zero layout reads) so
+      // replaced agent headers, late child observations, or filter wrapping always refit.
+      this.#syncFitObservers(this.#room);
+    }
     if (pane.clientHeight === 0) this.#placed = false;
     if (this.#anchor) {
       pane.scrollTop = this.#anchor.top + (pane.scrollHeight - this.#anchor.height);
@@ -220,8 +259,9 @@ export class DlActivity extends LightElement {
     } else if (!this.#placed && this.#trajectory.loaded && pane.clientHeight > 0) {
       this.#placed = true;
       this.#following = this.#trajectory.running;
+      this.#pausedByScroll = false;
       pane.scrollTop = pane.scrollHeight;
-    } else if (this.#following && !(pane?.matches(':hover') ?? false)) {
+    } else if (this.#following) {
       pane.scrollTop = pane.scrollHeight;
     }
     this.#revealFocus();
@@ -260,17 +300,81 @@ export class DlActivity extends LightElement {
     step.setAttribute('data-focus', 'true');
     if (this.#focusPending) {
       this.#following = false;
-      const fold = step.querySelector<HTMLDetailsElement>(':scope > details');
+      const fold = step.querySelector<HTMLDetailsElement>(':scope > details, :scope > div > details');
+      const foldKey = step.dataset.stepKey;
+      const seqNum = step.dataset.sequence !== undefined ? Number(step.dataset.sequence) : Number.NaN;
+      let needsMount = false;
+      if (foldKey && !this.#openFolds.has(foldKey)) {
+        this.#openFolds.add(foldKey);
+        needsMount = true;
+      }
+      if (step.dataset.stepKind === 'tool' && Number.isFinite(seqNum)) {
+        this.#trajectory.ensureDetail(seqNum, {callId: step.dataset.callId});
+      }
       if (fold !== null && !fold.open) fold.open = true;
-      step.scrollIntoView({block: 'center'});
       this.#focusPending = false;
+      if (needsMount) {
+        this.requestUpdate();
+        void this.updateComplete.then(() => {
+          if (step.isConnected) step.scrollIntoView({block: 'center'});
+        });
+      } else {
+        step.scrollIntoView({block: 'center'});
+      }
     }
   }
 
+  #scheduleFit(pane: HTMLElement): void {
+    if (this.#fitFrame !== null) return;
+    this.#fitFrame = requestAnimationFrame(() => {
+      this.#fitFrame = null;
+      if (this.isConnected && this.#scroller === pane) this.#fitWindow(pane);
+    });
+  }
+
+  #syncFitObservers(scroller: HTMLElement): void {
+    if (this.#roomObserver === null) {
+      this.#roomObserver = new ResizeObserver(() => {
+        if (this.#scroller) this.#scheduleFit(this.#scroller);
+      });
+    }
+    const desired = new Set<Element>([scroller]);
+    for (let sibling = this.previousElementSibling; sibling !== null; sibling = sibling.previousElementSibling) {
+      desired.add(sibling);
+    }
+    const filterBar = this.querySelector<HTMLElement>('[data-activity-filters]');
+    if (filterBar) desired.add(filterBar);
+
+    let changed = false;
+    for (const target of this.#observedTargets) {
+      if (!desired.has(target)) {
+        this.#roomObserver.unobserve(target);
+        this.#observedTargets.delete(target);
+        changed = true;
+      }
+    }
+    for (const target of desired) {
+      if (!this.#observedTargets.has(target)) {
+        this.#roomObserver.observe(target);
+        this.#observedTargets.add(target);
+        changed = true;
+      }
+    }
+    if (changed && this.#scroller) this.#scheduleFit(this.#scroller);
+  }
+
   #fitWindow(pane: HTMLElement): void {
+    this.#fitDirty = false;
     const scroller = this.#scrollerAbove();
     if (scroller === null) {
-      pane.style.removeProperty('max-height');
+      this.#roomObserver?.disconnect();
+      this.#roomObserver = null;
+      this.#observedTargets.clear();
+      this.#room = null;
+      if (this.#lastMaxHeight !== null) {
+        pane.style.removeProperty('max-height');
+        this.#lastMaxHeight = null;
+      }
       return;
     }
     const room = roomBelow({
@@ -279,13 +383,21 @@ export class DlActivity extends LightElement {
       scrollerTop: scroller.getBoundingClientRect().top,
       paddingBottom: Number.parseFloat(getComputedStyle(scroller).paddingBottom) || 0,
     });
-    pane.style.maxHeight = `${Math.max(MIN_WINDOW, Math.round(room))}px`;
+    const nextPx = Math.max(MIN_WINDOW, Math.round(room));
+    const shrunk = this.#lastMaxHeight !== null && nextPx < this.#lastMaxHeight;
+    if (nextPx !== this.#lastMaxHeight) {
+      pane.style.maxHeight = `${nextPx}px`;
+      this.#lastMaxHeight = nextPx;
+      // Keep bottom-pinned followers pinned when a taller sibling shrinks maxHeight.
+      if (shrunk && this.#following) pane.scrollTop = pane.scrollHeight;
+    }
     if (this.#room !== scroller) {
       this.#roomObserver?.disconnect();
+      this.#roomObserver = null;
+      this.#observedTargets.clear();
       this.#room = scroller;
-      this.#roomObserver = new ResizeObserver(() => { this.#fitWindow(pane); });
-      this.#roomObserver.observe(scroller);
     }
+    this.#syncFitObservers(scroller);
   }
 
   #scrollerAbove(): HTMLElement | null {
@@ -308,29 +420,66 @@ export class DlActivity extends LightElement {
 
   #scrolled = (): void => {
     const pane = this.#scroller;
-    this.#following = this.#trajectory.running && pane !== null && scrolledToBottom(pane);
+    const atBottom = pane !== null && scrolledToBottom(pane);
+    this.#following = this.#trajectory.running && atBottom;
+    const paused = this.#trajectory.running && !atBottom && !this.#trajectory.hasNewer;
+    if (paused !== this.#pausedByScroll) {
+      this.#pausedByScroll = paused;
+      this.requestUpdate();
+    }
   };
 
   #selectFilter(next: ActivityFilter): void {
     if (this.#trajectory.filter === next) return;
-    if (!(this.#trajectory.fetchedFilter === 'all'
+    this.#openFolds.clear();
+    if (this.#trajectory.fetchedFilter === 'all'
       && !this.#trajectory.pager.hasOlder
       && !this.#trajectory.hasNewer
-      && this.#trajectory.loaded)) {
-      this.#placed = false;
-      this.#following = false;
-      this.#anchor = null;
+      && this.#trajectory.loaded) {
+      this.#pausedByScroll = false;
     }
     this.#trajectory.selectFilter(next);
   }
 
   #jumpToLatest = (): void => {
+    if (!this.#trajectory.hasNewer && this.#scroller) {
+      this.#following = this.#trajectory.running;
+      this.#pausedByScroll = false;
+      this.#scroller.scrollTop = this.#scroller.scrollHeight;
+      this.requestUpdate();
+      return;
+    }
     this.#placed = false;
     this.#following = false;
+    this.#pausedByScroll = false;
     this.#anchor = null;
     this.#focusPending = false;
     void this.#trajectory.jumpToLatest();
   };
+
+  #setFoldOpen(
+    foldKey: string,
+    open: boolean,
+    sequence?: number | typeof nothing,
+    callId?: string,
+  ): void {
+    const had = this.#openFolds.has(foldKey);
+    if (open) {
+      // Opening a fold at the bottom expands below the summary; release live auto-scroll so
+      // mounting the lazy body does not yank the clicked summary off-screen.
+      if (this.#following) {
+        this.#following = false;
+        if (this.#trajectory.running && !this.#trajectory.hasNewer) {
+          this.#pausedByScroll = true;
+        }
+      }
+      this.#openFolds.add(foldKey);
+      if (typeof sequence === 'number') this.#trajectory.ensureDetail(sequence, {callId});
+    } else {
+      this.#openFolds.delete(foldKey);
+    }
+    if (had !== open) this.requestUpdate();
+  }
 
   #revealFirstMark(): void {
     if (this.terms.length === 0) {
@@ -391,28 +540,47 @@ export class DlActivity extends LightElement {
       ready
       && localCounts !== null
       && this.found === null
-      && (this.#trajectory.pager.hasOlder || this.#trajectory.hasNewer);
+      && (this.#trajectory.pager.hasOlder
+        || this.#trajectory.hasNewer
+        || this.#trajectory.filterLoading
+        || this.#pausedByScroll);
+    const hasHeaderBar = (showFilterBar || showScopeNote) && counts !== null;
+    if (hasHeaderBar !== this.#hadHeaderBar) {
+      this.#hadHeaderBar = hasHeaderBar;
+      this.#fitDirty = true;
+    }
     const loadedForFilter = localCounts === null ? 0 : localCounts[activeFilter];
     const totalForFilter = counts !== null && counts[activeFilter] > loadedForFilter
       ? counts[activeFilter]
       : null;
 
     return html`
-      ${(showFilterBar || showScopeNote) && counts !== null ? html`
+      ${hasHeaderBar ? html`
         <div class=${styles.filterBarWrap} data-activity-filters>
           ${showFilterBar ? this.#filterBar(counts, activeFilter) : nothing}
           ${showScopeNote ? html`
             <span class="dl-note ${styles.scopeNote}" data-activity-scope
                   data-activity-anchored=${this.#trajectory.hasNewer ? 'true' : nothing}>
-              ${this.#trajectory.hasNewer
-                ? html`
-                  <span>${msg('Showing earlier steps', {id: 'activity.showingEarlier'})}</span>
-                  <button type="button" class="dl-text-action" data-jump-latest @click=${this.#jumpToLatest}>
-                    ${msg('Jump to latest', {id: 'activity.jumpToLatest'})}
-                  </button>`
-                : totalForFilter !== null
-                  ? msg(str`Showing latest ${loadedForFilter} of ${totalForFilter} steps`, {id: 'activity.loadedOfTotal'})
-                  : msg(str`Showing latest ${loadedForFilter} steps (earlier steps not loaded)`, {id: 'activity.loadedPartial'})}
+              ${this.#trajectory.filterLoading
+                ? html`<span role="status">${msg('Loading activity…', {id: 'activity.loading'})}</span>`
+                : this.#trajectory.hasNewer
+                  ? html`
+                    <span>${msg('Showing earlier steps', {id: 'activity.showingEarlier'})}</span>
+                    <button type="button" class="dl-text-action" data-jump-latest @click=${this.#jumpToLatest}>
+                      ${msg('Jump to latest', {id: 'activity.jumpToLatest'})}
+                    </button>`
+                  : html`
+                    ${this.#trajectory.pager.hasOlder
+                      ? (totalForFilter !== null
+                        ? msg(str`Showing latest ${loadedForFilter} of ${totalForFilter} steps`, {id: 'activity.loadedOfTotal'})
+                        : msg(str`Showing latest ${loadedForFilter} steps (earlier steps not loaded)`, {id: 'activity.loadedPartial'}))
+                      : nothing}
+                    ${this.#pausedByScroll
+                      ? html`
+                        <button type="button" class="dl-text-action" data-jump-latest @click=${this.#jumpToLatest}>
+                          ${msg('Jump to latest', {id: 'activity.jumpToLatest'})}
+                        </button>`
+                      : nothing}`}
             </span>
           ` : nothing}
         </div>
@@ -450,9 +618,12 @@ export class DlActivity extends LightElement {
       })}
       ${shownSteps.length === 0 && this.brief.trim() === ''
         ? html`<p class="dl-note ${sessionStyles.quiet}">${msg('No activity yet.', {id: 'activity.none'})}</p>`
-        : html`<ol class=${styles.steps} role="list">
+        : keyed(
+          `${this.source?.runId ?? ''}:${this.agent ?? ''}:${this.#trajectory.fetchedFilter}`,
+          html`<ol class=${styles.steps} role="list">
             ${repeat(shownSteps, (step) => step.key, (step) => this.#step(step, projection, maxDuration, totalTurns))}
-          </ol>`}
+          </ol>`,
+        )}
     `;
   }
 
@@ -566,7 +737,7 @@ export class DlActivity extends LightElement {
     callId: string | undefined,
   ): TemplateResult | typeof nothing {
     if (typeof sequence !== 'number') return nothing;
-    const state = this.#trajectory.detailOf(sequence);
+    const state = this.#trajectory.detailOf(sequence, callId);
     const subjectPath = extractAgentspacePath(meta?.toolName, step.subject);
     if (state === undefined) {
       return subjectPath === null ? nothing : html`
@@ -656,13 +827,13 @@ export class DlActivity extends LightElement {
           : msg('Brief', {id: 'activity.brief'})}</span>`,
         body: step.reasoning === undefined
           ? step.text
-          : html`${this.#thinkingFold(step.reasoning)}${step.text}`,
+          : html`${this.#thinkingFold(step.reasoning, `${step.key}:thinking`)}${step.text}`,
         wordless: step.reasoning !== undefined,
         stepKind: 'brief',
       });
     }
     if (step.kind === 'thinking') {
-      return html`<li class=${styles.step} data-sequence=${sequence} data-step-kind="thinking">${this.#turnHeader(meta, totalTurns)}${this.#thinkingFold(step.text)}</li>`;
+      return html`<li class=${styles.step} data-sequence=${sequence} data-step-kind="thinking" data-step-key=${step.key}>${this.#turnHeader(meta, totalTurns)}${this.#thinkingFold(step.text, step.key)}</li>`;
     }
     if (step.kind === 'compaction') {
       const range =
@@ -689,7 +860,7 @@ export class DlActivity extends LightElement {
       });
     }
     if (step.kind === 'say') {
-      const thinking = step.reasoning === undefined ? nothing : this.#thinkingFold(step.reasoning);
+      const thinking = step.reasoning === undefined ? nothing : this.#thinkingFold(step.reasoning, `${step.key}:thinking`);
       return folded(step.text, this.terms.length > 0)
         ? html`<li class=${styles.step} data-sequence=${sequence} data-step-kind="say">${thinking}${foldView({
           as: 'div',
@@ -764,12 +935,13 @@ export class DlActivity extends LightElement {
     const prefix = this.#turnHeader(meta, totalTurns);
     const canInspect = typeof sequence === 'number' && this.source?.entryDetail !== undefined;
     const hasLongOutput = step.full.trim() !== step.excerpt;
-    const onToggle = canInspect && typeof sequence === 'number'
-      ? (open: boolean) => {
-          if (open) this.#trajectory.ensureDetail(sequence);
-        }
-      : undefined;
-    const detailPanel = this.#toolDetailPanel(step, meta, sequence, callId);
+    const isOpen = this.#openFolds.has(step.key);
+    const onToggle = (open: boolean) => {
+      this.#setFoldOpen(step.key, open, canInspect ? sequence : nothing, callId);
+    };
+    const detailPanel = isOpen || this.terms.length > 0
+      ? this.#toolDetailPanel(step, meta, sequence, callId)
+      : nothing;
     if (!hasLongOutput && !canInspect) {
       return html`<li class="${styles.step} ${tone}" data-sequence=${sequence} data-result-sequence=${resultSequence} data-call-id=${callId ?? nothing} data-step-kind="tool">${prefix}${line}</li>`;
     }
@@ -782,14 +954,18 @@ export class DlActivity extends LightElement {
       sequence,
       resultSequence,
       stepKind: 'tool',
+      stepKey: step.key,
       prefix,
       after: detailPanel,
+      lazy: this.terms.length === 0,
+      open: isOpen,
       onToggle,
     });
   }
 
-  #thinkingFold(text: string): TemplateResult {
+  #thinkingFold(text: string, foldKey: string): TemplateResult {
     const preview = thinkingPreview(text);
+    const isOpen = this.#openFolds.has(foldKey);
     return html`<div class=${styles.thinking}>${foldView({
       as: 'div',
       label: html`
@@ -801,6 +977,9 @@ export class DlActivity extends LightElement {
       body: text,
       wordless: true,
       prose: true,
+      lazy: this.terms.length === 0,
+      open: isOpen,
+      onToggle: (open) => { this.#setFoldOpen(foldKey, open); },
     })}</div>`;
   }
 }

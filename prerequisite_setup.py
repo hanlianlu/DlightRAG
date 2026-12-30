@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import fnmatch
+import http.client
 import json
 import os
 import platform
@@ -1199,7 +1200,7 @@ def probe_readiness(url: str, *, opener=None) -> bool:
     try:
         with opener(url, timeout=5) as resp:
             return 200 <= getattr(resp, "status", 200) < 300
-    except Exception:
+    except OSError, http.client.HTTPException:
         return False
 
 
@@ -1389,7 +1390,7 @@ def _bring_up_stack(console, *, profile: str | None = None, recreate_writers: bo
         if recreate_writers:
             _default_runner(docker_recreate_writers_command(profile=profile))
         _default_runner(docker_up_command(profile=profile))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - the wizard prints whatever stopped it and fails
         console.print(f"[red]docker compose up failed:[/red] {exc}")
         return 1
     if wait_for_readiness(API_READY_URL):
@@ -1578,7 +1579,7 @@ def _wipe_data(console, *, runner=_default_runner) -> bool:
         _prepare_compose(say=console.print)
         runner(["uv", "run", "scripts/reset_workspace.py", "--all", "-y"])
         runner([*docker_compose_run(), "-c", WIPE_COMMAND])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - printed, with the command to run by hand
         console.print(
             f"[yellow]Couldn't erase data automatically ({exc}); "
             f"run `uv run scripts/reset_workspace.py --all` yourself.[/yellow]"

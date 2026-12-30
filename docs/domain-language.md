@@ -12,7 +12,7 @@ _Avoid_: Agentspace (the agent's own files); bare Workspace (工作区) is this 
 
 **Run**:
 A durable submitted operation with one common identity, lifecycle, event log, cancellation path, and terminal result. `run_kind` (`retrieval`, `answer`, or `corpus_mutation`) and `lane` (`query` or `corpus_mutation`) are data on this record rather than separate runtimes.
-_Avoid_: job, task, `QueryRun`
+_Avoid_: job, task, QueryRun
 
 **Agent Session**:
 The owner-scoped durable parent-linked Entry Tree (`UserMessage`, `AssistantMessage`, `ToolResult`, `ControlMessage`, `Compaction`) shared by a conversation's Answer Runs. Stable Lane heads select branches without copying shared history, and the tree remains durable while at least one routed Answer Run references it; a Web Conversation identity alone is not a second history authority. Bounded model context is projected from one Lane's ancestry using at most one active branch-local compaction summary (continuation memory, never citable Evidence) plus retained turns and re-readable handles.
@@ -80,7 +80,7 @@ _Avoid_: answer mode (there is only one kind), Published Artifact
 
 **Retrieval**:
 An owner-scoped Run (`run_kind=retrieval`, `lane=query`) returning corpus Evidence without generating an Answer. Retrieval inside an Answer Run is an internal Retrieval Stage, never a nested Run.
-_Avoid_: inline Retrieval, `QueryRun`
+_Avoid_: inline Retrieval, QueryRun
 
 **Corpus Mutation Run**:
 A Workspace-scoped Run (`run_kind=corpus_mutation`, `lane=corpus_mutation`) covering ingest, replace, delete, retry, reset, and Workspace Delete. Runs execute FIFO within one Corpus Workspace and concurrently across Workspaces, committing an upstream handoff before non-idempotent LightRAG effects ([Run runtime](run-runtime.md#corpus-mutations)).

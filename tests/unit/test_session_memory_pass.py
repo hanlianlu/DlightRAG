@@ -1661,7 +1661,7 @@ async def test_consolidate_profile_fuses_duplicates_and_rejects_adds() -> None:
     memory = _Memory(profile_records=records)
     session_pass = _pass(_Store(), memory, model=model)
 
-    settled = await session_pass.consolidate_profile(owner_id=OWNER, run_id=RUN)
+    settled = await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN)
 
     assert settled == 1
     assert len(memory.applied) == 1
@@ -1830,7 +1830,7 @@ async def test_consolidate_profile_substitutes_fused_anchor_into_subsequent_batc
     memory = _Memory(profile_records=records)
     session_pass = _pass(_Store(), memory, model=model)
 
-    settled = await session_pass.consolidate_profile(owner_id=OWNER, run_id=RUN)
+    settled = await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN)
 
     assert settled == 2
     assert len(model.asked) == 2
@@ -1915,7 +1915,7 @@ async def test_consolidate_profile_paginates_past_100_records_and_stamps_consoli
     memory = _Memory(profile_records=records)
     session_pass = _pass(_Store(), memory, model=model)
 
-    settled = await session_pass.consolidate_profile(owner_id=OWNER, run_id=RUN)
+    settled = await session_pass.maybe_consolidate_profile(owner_id=OWNER, run_id=RUN)
 
     assert settled == 1
     assert len(model.asked) == 2

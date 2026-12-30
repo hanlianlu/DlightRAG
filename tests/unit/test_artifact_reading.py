@@ -1,6 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The reading of a sealed page before it is delivered (ADR 0138): what an attach decides."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -21,7 +22,7 @@ from dlightrag.engine.agent.run.contract import (
     Shape,
     bill_tool_usage,
 )
-from dlightrag.engine.agent.sealed_artifact import SealedArtifact
+from dlightrag.engine.agent.sealed_artifact import Reader, SealedArtifact
 from dlightrag.engine.agent.tools.contracts import AgentTool, ToolResult, ToolRuntime
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY
 from tests.support.host_sandbox import HostEnvironment
@@ -69,6 +70,7 @@ def _attach_tool(
     run_id: str = "run-1",
     trace: dict | None = None,
     briefs: tuple[str, ...] = ("reader.md",),
+    scripts: dict[str, str] | None = None,
 ) -> AgentTool:
     """The tool as the Module binds it, over a Skill whose sealed ``case.json`` declares its readers."""
     hosts = Hosts.of() if model is None else Hosts.of(SecondReader(model, PROFILE))
@@ -84,7 +86,13 @@ def _attach_tool(
                 skill="sealed-report",
                 name="case.json",
                 gate=tmp_path / "gate.py",
-                readers=tuple(tmp_path / brief for brief in briefs),
+                readers=tuple(
+                    Reader(
+                        tmp_path / brief,
+                        tmp_path / scripts[brief] if scripts and brief in scripts else None,
+                    )
+                    for brief in briefs
+                ),
             ),
         ),
     )
@@ -439,3 +447,125 @@ async def test_the_runs_usage_takes_in_what_its_tools_billed() -> None:
     assert usage is not None
     assert usage["usage_details"] == {"input_tokens": 108, "output_tokens": 2}
     assert usage["inclusive_usage_details"] == usage["usage_details"]
+
+
+_NUMBERS_BRIEF = "Find the number its own reason does not carry."
+_STATES = """\
+import json, sys
+
+for name, value in json.loads(open(sys.argv[1], encoding="utf-8").read()).items():
+    print(f"- `{name}` {value}\\n  Reason: 照上一年 for {name}.")
+"""
+_WITH_NUMBERS = {
+    "briefs": ("reader.md", "numbers.md"),
+    "scripts": {"numbers.md": "numbers.py"},
+}
+_FAULTED = {
+    "points": [{"words": "`growth` 3%", "wrong": "`growth` is not carried", "right": "a filing"}],
+    "retold": "The numbers are given.",
+}
+_SILENT = {"points": [], "retold": "Sell, the page says."}
+
+
+def _numbers_workspace(tmp_path: Path, script: str = _STATES) -> Path:
+    root = _workspace(tmp_path)
+    (tmp_path / "numbers.md").write_text(_NUMBERS_BRIEF, encoding="utf-8")
+    (tmp_path / "numbers.py").write_text(script, encoding="utf-8")
+    _type(root, growth="3%", margin="20%", payout="40%")
+    return root
+
+
+def _type(root: Path, **numbers: str) -> None:
+    (root / "case.json").write_text(json.dumps(numbers), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_reader_with_a_script_is_given_what_it_prints_of_the_sealed_artifact(
+    tmp_path: Path,
+) -> None:
+    root = _numbers_workspace(tmp_path)
+    model = ScriptedModel(lambda asked: _FAULTED if asked.system == _NUMBERS_BRIEF else _SILENT)
+
+    result = await _attach(_attach_tool(tmp_path, model, **_WITH_NUMBERS))
+
+    given = {asked.system: asked.text for asked in model.asked}
+    assert given[_NUMBERS_BRIEF].startswith("- `growth` 3%\n  Reason: 照上一年 for growth.")
+    assert "worth 136" in given[_BRIEF] and "worth 136" not in given[_NUMBERS_BRIEF]
+    # its quote stands in what it was given, not on the page
+    assert result.is_error and "mend: a filing" in result.text_content
+    assert "do not stand on the page" not in result.text_content
+    # the argument is retold by the reader of the page
+    assert "Sell, the page says." in result.text_content
+    assert "The numbers are given." not in result.text_content
+    kept = (root / "reading-numbers.md").read_text(encoding="utf-8")
+    assert kept.endswith(given[_NUMBERS_BRIEF] + "\n")
+    assert result.effects.workspace_inventory is not None
+    assert [fact.relative_path for fact in result.effects.workspace_inventory.upserts] == [
+        "artifacts/reading-numbers.md",
+        "artifacts/reading.md",
+    ]
+
+
+@pytest.mark.parametrize(
+    "second", [_SILENT, RuntimeError("the provider is not there")], ids=["silent", "unread"]
+)
+@pytest.mark.asyncio
+async def test_a_number_that_moved_without_a_point_stops_the_second_attach_once(
+    tmp_path: Path, second: Reply
+) -> None:
+    root = _numbers_workspace(tmp_path)
+    replies: dict[str, Reply] = {_BRIEF: _SILENT, _NUMBERS_BRIEF: _FAULTED}
+    model = ScriptedModel(lambda asked: replies[asked.system])
+    tool = _attach_tool(tmp_path, model, **_WITH_NUMBERS)
+    assert (await _attach(tool)).is_error
+
+    replies[_BRIEF] = second
+    _type(root, growth="4%", margin="25%", tax_rate="21%")  # payout is gone
+    result = await _attach(tool)
+
+    assert result.is_error
+    assert "No point of a reader stopped it. This is the last reading" in result.text_content
+    for moved in (
+        "- `margin`\n  was: 20%\n  now: 25%",
+        "- `payout`\n  was: 40%\n  now: (not there)",
+        "- `tax_rate`\n  was: (not there)\n  now: 21%",
+    ):
+        assert moved in result.text_content
+    assert "- `growth`" not in result.text_content  # a point had named it
+    assert [asked.system for asked in model.asked][2:] == [_BRIEF]
+
+    _type(root, growth="5%", margin="30%", tax_rate="25%")
+    assert _published(await _attach(tool)) and len(model.asked) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_number_a_point_had_named_may_move(tmp_path: Path) -> None:
+    root = _numbers_workspace(tmp_path)
+    model = ScriptedModel(lambda asked: _FAULTED if asked.system == _NUMBERS_BRIEF else _SILENT)
+    tool = _attach_tool(tmp_path, model, **_WITH_NUMBERS)
+    assert (await _attach(tool)).is_error
+
+    _type(root, growth="4%", margin="20%", payout="40%")
+    result = await _attach(tool)
+
+    assert _published(result) and "nothing stopped them" in result.text_content
+
+
+@pytest.mark.parametrize(
+    "script",
+    ["raise SystemExit('no such field')", "pass", "print('word ' * 3_000_000)"],
+    ids=["fails", "prints-nothing", "too-long"],
+)
+@pytest.mark.asyncio
+async def test_a_script_that_makes_no_text_leaves_the_other_readers_points(
+    tmp_path: Path, script: str
+) -> None:
+    root = _numbers_workspace(tmp_path, script)
+    model = ScriptedModel(_STOPPING)
+
+    result = await _attach(_attach_tool(tmp_path, model, **_WITH_NUMBERS))
+
+    assert result.is_error and _QUOTING["wrong"] in result.text_content
+    assert "no answer came back from numbers.md" in result.text_content
+    assert [asked.system for asked in model.asked] == [_BRIEF]
+    assert (root / "reading-numbers.md").exists() == script.startswith("print")

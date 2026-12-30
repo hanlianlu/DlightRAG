@@ -19,7 +19,7 @@ def test_contains_predicate_escapes_pattern_language() -> None:
 async def test_empty_visibility_subset_never_queries_storage() -> None:
     idx = pg_metadata_index.PGMetadataIndex(workspace="finance")
 
-    async def run(_operation):  # noqa: ANN001, ANN202
+    async def run(_operation):
         raise AssertionError("empty caller subset must not query PostgreSQL")
 
     idx._run = run  # type: ignore[method-assign]

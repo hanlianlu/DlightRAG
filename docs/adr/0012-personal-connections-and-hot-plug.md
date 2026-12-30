@@ -50,7 +50,7 @@ impose competing demands on reliability, context capacity, and prompt-prefix sta
 - **OAuth preflight and single effect authority**: OAuth refresh uses a Grant-leased token-only preflight
   followed by the full effect gate so SDK authentication never silently replays a foreground effect.
   Existing Effect Intent/Settlement, never-replay semantics, Run/Child leases, fencing, and cancellation
-  remain the sole durable effect authority — there is no `InvocationPermit` table or second runtime.
+  remain the sole durable effect authority — there is no invocation-permit table or second runtime.
 
 ### 3. Whole-Catalogue Tool Surface and Visible Cost
 

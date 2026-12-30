@@ -58,7 +58,7 @@ class KeyRingMaintenance:
                 page = await reseal_page(
                     store, self._cipher, after=self._resume[index], limit=self._page_size
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - raised once every store has had its page
                 failure = failure or exc
                 continue
             self._resume[index] = page.resume
@@ -83,7 +83,7 @@ class KeyRingMaintenance:
                 await self.maintain()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - the upkeep loop outlives any one pass
                 # A store that is down says only what kind of failure it was, never its text.
                 logger.warning("Key ring maintenance failed (%s)", type(exc).__name__)
             await asyncio.sleep(_MAINTENANCE_SECONDS)

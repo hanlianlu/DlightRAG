@@ -720,7 +720,7 @@ async def run_one(
             reply = await model(list(request.messages))
             latency = time.monotonic() - began
             break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - each failure is that case's recorded result
             failure = scrub(f"{type(exc).__name__}: {exc}", secret_values)[:600]
             if not is_transport_error(exc) or attempts > MAX_TRANSPORT_RETRIES:
                 break
@@ -742,7 +742,7 @@ async def run_one(
     parse_error: str | None = None
     try:
         verdict = cast(ConsolidationVerdict, VERDICT.parse(reply.text))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - recorded as the case's parse error
         parse_error = scrub(f"{type(exc).__name__}: {exc}", secret_values)[:600]
     proposed: list[ProposedWrite] = []
     planned: list[WriteRecord] = []
@@ -883,7 +883,7 @@ async def run_matrix(
         async with gate:
             try:
                 model = model_for(item.config)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - recorded as the case's error
                 record = RunRecord(
                     config=item.config.name,
                     label=label,
@@ -1075,7 +1075,7 @@ async def judge_writes(
         try:
             verdict = cast(JudgeVerdict, JUDGE_OUTPUT.parse(reply.text))
             validate_judgement(case, planned, verdict)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - an unusable verdict is retried, then reported
             problem = f"{type(exc).__name__}: {str(exc)[:300]}"
             continue
         return verdict
@@ -1137,7 +1137,7 @@ async def judge_missing(
         return []
     try:
         judge = judge_factory()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported as the judge being unavailable
         return [f"judge unavailable: {type(exc).__name__}: {exc}"]
     gate = asyncio.Semaphore(max(1, concurrency))
     lock = asyncio.Lock()
@@ -1149,7 +1149,7 @@ async def judge_missing(
         async with gate:
             try:
                 verdict = await judge_writes(judge, case, planned)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - reported among the run's judge failures
                 async with lock:
                     failures.append(f"{case.id}: {type(exc).__name__}: {str(exc)[:300]}")
                 return
@@ -1739,7 +1739,7 @@ def main_checkout(repo_root: Path = REPO_ROOT) -> Path:
     A git worktree has neither; its common git directory sits in the primary checkout.
     """
     try:
-        common = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        common = subprocess.run(  # fixed argv, no shell
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],  # noqa: S607
             cwd=repo_root,
             capture_output=True,

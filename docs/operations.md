@@ -1482,7 +1482,8 @@ curl -sS 'http://127.0.0.1:8123/?default_format=TabSeparated' --data-binary \
 
 `postgres-exporter` reaches the application database at `127.0.0.1:5432` through the host
 gateway with the local defaults. A deployment that changed them sets
-`DLIGHTRAG_POSTGRES_USER`, `__PASSWORD`, `__HOST`, `__PORT` and `__DATABASE` in
+`DLIGHTRAG_POSTGRES_USER`, `DLIGHTRAG_POSTGRES_PASSWORD`, `DLIGHTRAG_POSTGRES_HOST`,
+`DLIGHTRAG_POSTGRES_PORT` and `DLIGHTRAG_POSTGRES_DATABASE` in
 `stack/.env`, which is a separate Compose project. Its exposition is on `127.0.0.1:9187`.
 
 ### Retention

@@ -1026,7 +1026,7 @@ async def test_an_overloaded_model_is_retried_then_deferred_as_an_outage(
     gemini = _Gemini(*(httpx2.Response(503, json=body) for _ in range(requests)))
     model = _tool_model(gemini, max_retries=max_retries)
     try:
-        with pytest.raises(Exception) as raised:  # noqa: B017 - the SDK's status error
+        with pytest.raises(Exception) as raised:  # the SDK's status error
             await model(messages=[_QUESTION], tools=[_VIEW])
     finally:
         await model.aclose()
@@ -1055,7 +1055,7 @@ async def test_a_rejected_request_is_named_and_never_retried(
     gemini = _Gemini(httpx2.Response(400, json=body))
     model = _tool_model(gemini, max_retries=2)
     try:
-        with pytest.raises(Exception) as raised:  # noqa: B017 - the SDK's status error
+        with pytest.raises(Exception) as raised:  # the SDK's status error
             await model(messages=[_QUESTION], tools=[_VIEW])
     finally:
         await model.aclose()
@@ -1091,7 +1091,7 @@ async def _transport_failure(base_url: str) -> BaseException:
     provider = provider_for(_settings(base_url=base_url))
     try:
         await provider.complete([_QUESTION], _MODEL)
-    except Exception as exc:  # noqa: BLE001 - the failure is the subject
+    except Exception as exc:  # the failure is the subject
         return exc
     finally:
         await provider.aclose()

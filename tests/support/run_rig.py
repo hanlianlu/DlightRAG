@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -27,6 +27,7 @@ from dlightrag.engine.ai.capacity import ModelProfile
 from dlightrag.engine.rag.retrieval.results import RetrievalResult
 from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.errors import RunExecutionError
+from tests.support.run_session import run_session
 from tests.support.workspace_store import InMemoryWorkspaceStore
 
 
@@ -47,37 +48,27 @@ class RunRig:
     """The public failure the last driven Run ended with: the refusal of a Run whose contract
     changed since it was accepted, or the stop at its first model call."""
 
-    async def run(self, executor: AnswerExecutor, prepared_input: Mapping[str, Any]) -> Any:
+    async def run(self, executor: AnswerExecutor, prepared_input: Mapping[str, Any]) -> RunSession:
         """Execute the Run accepted as ``prepared_input``, and return the session it ran under.
 
         The session holds the claim ``owner-1``, ``trusted-run``, ``trusted-worker`` and epoch 7,
         whatever ``prepared_input`` says.
         """
-        session = MagicMock(
+        session = run_session(
             owner_id="owner-1",
             run_id="trusted-run",
             worker_id="trusted-worker",
             fencing_epoch=7,
             started_at=datetime.datetime(2026, 3, 14, 9, 26, tzinfo=datetime.UTC),
             prepared_input=dict(prepared_input),
-            durable_progress_version=0,
-            workspace_epoch=None,
-            checkpoint=None,
+            session_repository=MemoryAgentSessionRepository[Any](fencing_epoch=7),
+            workspace_store=InMemoryWorkspaceStore(),
         )
-        for method in (
-            "check_cancelled",
-            "enter_phase",
-            "emit_token",
-            "flush_tokens",
-            "reset_output",
-        ):
-            setattr(session, method, AsyncMock())
-        session.execution.session_repository = MemoryAgentSessionRepository[Any](fencing_epoch=11)
-        session.execution.workspace_store = InMemoryWorkspaceStore()
-        session.execution.fencing_epoch = 11
-
-        with pytest.raises(RunExecutionError) as ended:
-            await executor.execute(cast(RunSession, session))
+        try:
+            with pytest.raises(RunExecutionError) as ended:
+                await executor.execute(session)
+        finally:
+            await session.aclose()
         self.failure = ended.value
         return session
 

@@ -175,7 +175,7 @@ async def deployment(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[
         for lightrag in state.opened:
             try:
                 await lightrag.finalize_storages()
-            except Exception:  # noqa: BLE001 - teardown must still drop the database
+            except Exception:  # teardown must still drop the database
                 pass
         await pg_pool.close()
         await drop_database(database)

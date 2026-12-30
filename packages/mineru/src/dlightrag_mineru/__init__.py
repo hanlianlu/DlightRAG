@@ -15,11 +15,12 @@ resolved by the application and passed in.
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _version
+
 __all__ = ["__version__"]
 
 try:
-    from importlib.metadata import version as _version
-
     __version__ = _version("dlightrag-mineru")
-except Exception:  # pragma: no cover - a source checkout without the wheel
+except PackageNotFoundError:  # pragma: no cover - a source checkout without the wheel
     __version__ = "0.0.0"

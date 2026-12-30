@@ -142,7 +142,7 @@ async def test_pg_run_store_multiplexes_run_event_subscribers_over_one_hub_liste
 
     try:
         # Exactly one callback registered on PGNotificationHub regardless of subscriber count.
-        assert len(hub._subscribers[RUN_EVENTS_CHANNEL]) == 1  # noqa: SLF001
+        assert len(hub._subscribers[RUN_EVENTS_CHANNEL]) == 1
 
         await asyncio.sleep(0.02)
         # Initial live welcome (None) wakes active subscribers once; clear before targeted checks.
@@ -164,11 +164,11 @@ async def test_pg_run_store_multiplexes_run_event_subscribers_over_one_hub_liste
 
         # Detaching one leaves the hub listener attached for the other.
         unsub_a()
-        assert len(hub._subscribers[RUN_EVENTS_CHANNEL]) == 1  # noqa: SLF001
+        assert len(hub._subscribers[RUN_EVENTS_CHANNEL]) == 1
 
         # Detaching the last subscriber removes the multiplexer callback from the hub.
         unsub_b()
-        assert len(hub._subscribers[RUN_EVENTS_CHANNEL]) == 0  # noqa: SLF001
+        assert len(hub._subscribers[RUN_EVENTS_CHANNEL]) == 0
     finally:
         await hub.aclose()
 

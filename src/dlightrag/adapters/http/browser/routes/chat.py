@@ -182,7 +182,7 @@ async def index() -> FileResponse:
 
 @page_router.get("/conversations/{conversation_id}", response_class=FileResponse)
 async def conversation_page(
-    conversation_id: str,  # noqa: ARG001 - the browser router owns selection
+    conversation_id: str,  # the browser router owns selection
 ) -> FileResponse:
     """Serve the same application document for one explicit client route."""
     return app_html_response("index.html")

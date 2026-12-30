@@ -141,6 +141,11 @@ class FakeWork:
         return self.committed
 
 
+async def _checks_ended(firer: ScheduleFirer) -> None:
+    "Wait for the checks a look started, so that what they did can be read."
+    await asyncio.gather(*tuple(firer._checking.values()), return_exceptions=True)
+
+
 @dataclass
 class World:
     clock: Clock
@@ -177,7 +182,7 @@ class World:
 
     async def look(self) -> None:
         await self.firer.look()
-        await self.firer.wait_for_checks()
+        await _checks_ended(self.firer)
 
     def current(self, schedule: Schedule) -> Schedule:
         return self.store.schedules[schedule.schedule_id]
@@ -568,7 +573,7 @@ async def test_two_checks_of_one_schedule_never_run_together() -> None:
     assert len(world.executor.calls) == 1
 
     world.executor.gate.set()
-    await world.firer.wait_for_checks()
+    await _checks_ended(world.firer)
     world.clock.advance(minutes=5)
     await world.look()
     assert len(world.executor.calls) == 2
@@ -887,7 +892,7 @@ async def test_only_as_many_schedules_are_claimed_as_there_is_room_to_check_and_
     assert len(unclaimed) == 2
     assert all(world.current(item).next_fire_at == FIRST_CHECK for item in unclaimed)
     world.executor.gate.set()
-    await world.firer.wait_for_checks()
+    await _checks_ended(world.firer)
     await world.look()
     assert len(world.executor.calls) == 6
 
@@ -934,7 +939,7 @@ async def test_a_schedule_is_checked_once_at_a_time_in_a_process() -> None:
 
     assert world.executor.running == 1
     world.executor.gate.set()
-    await world.firer.wait_for_checks()
+    await _checks_ended(world.firer)
     assert len(world.executor.calls) == 1
     assert schedule.schedule_id not in world.firer._checking
 

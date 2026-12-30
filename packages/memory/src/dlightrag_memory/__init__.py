@@ -1,11 +1,12 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Narrow host interface for independent Profile Memory."""
 
-try:
-    from importlib.metadata import version as _version
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _version
 
+try:
     __version__ = _version("dlightrag-memory")
-except Exception:
+except PackageNotFoundError:
     __version__ = "0.0.0"
 
 from dlightrag_memory.errors import MemoryWriteRejectedError

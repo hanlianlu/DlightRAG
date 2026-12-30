@@ -16,7 +16,7 @@ const TICK_MS = 1000;
 const subscribers = new Set<() => void>();
 let sharedTimer: ReturnType<typeof setInterval> | null = null;
 
-function subscribeSecondTick(listener: () => void): () => void {
+export function subscribeSecondTick(listener: () => void): () => void {
   subscribers.add(listener);
   if (sharedTimer === null) {
     sharedTimer = setInterval(() => {

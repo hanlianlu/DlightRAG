@@ -103,7 +103,10 @@ async def _workspace_is_registered(request: Request, workspace: str) -> bool:
     """
     try:
         return bool(await get_application(request).corpora.workspace_exists(workspace))
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - fail open: access was checked before
+        logger.warning(
+            "Workspace registry lookup failed (%s); serving as if registered", type(exc).__name__
+        )
         return True
 
 

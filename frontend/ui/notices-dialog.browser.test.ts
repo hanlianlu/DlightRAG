@@ -159,3 +159,29 @@ it('shows the line a run wrote as the characters it is: no Markdown, no markup, 
 
   dialogEl.close();
 });
+
+it('closes when clicking the backdrop scrim outside the frame, but not when clicking inside', async () => {
+  window.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('/web/api/notices/summary')) {
+      return jsonResponse({unread: {action: 0, alert: 0, info: 0}});
+    }
+    return jsonResponse({notices: [], next_cursor: null});
+  }) as typeof fetch;
+
+  const dialogEl = document.createElement('dl-notices-dialog') as DlNoticesDialog;
+  dialogEl.handles = createAppHandles();
+  document.body.append(dialogEl);
+
+  const opened = dialogEl.open(null);
+  await waitFor(() => dialogEl.querySelector<HTMLDialogElement>('#notices-dialog')?.open === true);
+  const dialog = dialogEl.querySelector<HTMLDialogElement>('#notices-dialog')!;
+  const title = dialog.querySelector<HTMLElement>('#notices-dialog-title')!;
+
+  title.click();
+  expect(dialog.open).to.equal(true);
+
+  dialog.click();
+  await opened;
+  expect(dialog.open).to.equal(false);
+});

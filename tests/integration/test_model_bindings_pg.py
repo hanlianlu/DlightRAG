@@ -133,7 +133,7 @@ async def store_of(pool: Any) -> PGModelBindingsStore:
 
 async def count(pool: Any, table: str) -> int:
     async with pool.acquire() as conn:
-        return await conn.fetchval(f"SELECT count(*) FROM {table}")  # noqa: S608 - a fixed table name
+        return await conn.fetchval(f"SELECT count(*) FROM {table}")  # a fixed table name
 
 
 async def test_the_first_publication_creates_the_head_and_a_stale_one_changes_nothing(

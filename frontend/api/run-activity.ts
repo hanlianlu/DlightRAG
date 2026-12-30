@@ -3,7 +3,7 @@
 
  * One bounded page, newest first: the page polls it to say which conversation is running and
  * which has an answer the reader has not opened yet. Read-only: nothing here accepts an action.
- * The wire format and the item's fields are frozen in docs/research/background-callbacks/p0-design.md.
+ * The item is the server's `WebRunActivity`; a field that is missing or of another type is refused here.
  * `goalRound` states that the Run is a goal round's continuation, which is activity like any other
  * but not a completion the page should announce; the unread marker stays. `quiet` states that the Run is
  * a Schedule's Fire's that told its owner nothing: it is activity, but no news, so it leaves no unread

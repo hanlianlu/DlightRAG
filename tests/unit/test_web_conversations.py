@@ -2818,8 +2818,8 @@ async def test_the_goal_command_names_the_person_whose_command_it_is_as_the_one_
     service = _command_service(
         store, goal_store=FakeGoalStore(), goal_rounds=None, parent_run_id=None
     )
-    rounds = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
-    service._goal_rounds = rounds  # noqa: SLF001
+    rounds = FakeGoalRounds(goals=service._goals)
+    service._goal_rounds = rounds
 
     await service.command(person, _CID, "goal", "ship the report")  # type: ignore[arg-type]
 
@@ -2832,12 +2832,12 @@ async def test_an_independent_goal_command_carries_the_choice_to_its_first_round
     goal_store = FakeGoalStore()
     store = AsyncMock()
     service = _command_service(store, goal_store=goal_store, goal_rounds=None, parent_run_id=None)
-    rounds = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
-    service._goal_rounds = rounds  # noqa: SLF001
+    rounds = FakeGoalRounds(goals=service._goals)
+    service._goal_rounds = rounds
 
     await service.command(None, _CID, "goal", "ship the report", independent=True)
-    plain = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
-    service._goal_rounds = plain  # noqa: SLF001
+    plain = FakeGoalRounds(goals=service._goals)
+    service._goal_rounds = plain
     await service.command(None, _CID, "goal", "clear")
     await service.command(None, _CID, "goal", "ship another")
 
@@ -2852,15 +2852,15 @@ async def test_a_goal_command_carries_the_browsers_zone_to_its_first_round() -> 
     service = _command_service(
         store, goal_store=FakeGoalStore(), goal_rounds=None, parent_run_id=None
     )
-    rounds = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
-    service._goal_rounds = rounds  # noqa: SLF001
+    rounds = FakeGoalRounds(goals=service._goals)
+    service._goal_rounds = rounds
 
     await service.command(None, _CID, "goal", "ship the report", timezone="Asia/Shanghai")
 
     assert rounds.timezone == "Asia/Shanghai"
     # A command that names none (another client) passes none: the round is for the conversation's own.
-    plain = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
-    service._goal_rounds = plain  # noqa: SLF001
+    plain = FakeGoalRounds(goals=service._goals)
+    service._goal_rounds = plain
     await service.command(None, _CID, "goal", "clear")
     await service.command(None, _CID, "goal", "ship another")
     assert plain.timezone is None
@@ -2873,8 +2873,8 @@ async def test_the_choice_is_not_asked_of_a_conversation_that_already_has_a_turn
     service = _command_service(
         store, goal_store=FakeGoalStore(), goal_rounds=None, parent_run_id="run-1"
     )
-    rounds = FakeGoalRounds(goals=service._goals)  # noqa: SLF001
-    service._goal_rounds = rounds  # noqa: SLF001
+    rounds = FakeGoalRounds(goals=service._goals)
+    service._goal_rounds = rounds
 
     await service.command(None, _CID, "goal", "ship the report", independent=True)
 
@@ -2890,7 +2890,7 @@ async def test_an_independent_goal_whose_first_round_did_not_start_is_not_kept()
     goal_store = FakeGoalStore()
     store = AsyncMock()
     service = _command_service(store, goal_store=goal_store, goal_rounds=None, parent_run_id=None)
-    service._goal_rounds = FakeGoalRounds(continues=False, goals=service._goals)  # noqa: SLF001
+    service._goal_rounds = FakeGoalRounds(continues=False, goals=service._goals)
 
     await service.command(None, _CID, "goal", "ship the report", independent=True)
 
@@ -3855,6 +3855,80 @@ async def test_delete_many_returns_before_slow_disk_reclaim_finishes() -> None:
     release.set()
     await service.drain_reclaims()
     assert sorted(reclaimed) == ["session-1", "session-2"]
+
+
+async def test_deleting_conversations_resolves_their_notices_without_failing_on_sink_errors() -> (
+    None
+):
+    from dlightrag.application.access.principal import owner_id_from_user
+    from dlightrag.application.notices.model import Audience, TargetKind
+    from dlightrag.application.web_conversations.service import WebConversationService
+    from tests.support.notices import RecordingSink
+
+    owner = owner_id_from_user(None)
+    cid_upper = _CID.upper()
+    cid_b = "00000000-0000-7000-8000-000000000002"
+    sink = RecordingSink()
+    store = AsyncMock()
+    service = WebConversationService(
+        store=store,
+        answers=answers_double(),
+        max_attachments=6,
+        cursor_secret=b"unit-test-cursor-secret",
+        notices=sink,
+    )
+
+    store.delete_conversation.return_value = ConversationDeletion(conversations=0)
+    assert await service.delete(None, _CID) is False
+    assert sink.resolved_targets == []
+
+    store.delete_conversation.return_value = ConversationDeletion(conversations=1)
+    assert await service.delete(None, cid_upper) is True
+    assert sink.resolved_targets == [(Audience.owned_by(owner), TargetKind.CONVERSATION, (_CID,))]
+
+    sink.resolved_targets.clear()
+    store.delete_conversations.return_value = ConversationDeletion(conversations=2)
+    assert await service.delete_many(None, [cid_upper, cid_b]) == 2
+    assert sink.resolved_targets == [
+        (Audience.owned_by(owner), TargetKind.CONVERSATION, (_CID, cid_b))
+    ]
+
+    sink.resolved_targets.clear()
+    store.delete_all_conversations.return_value = ConversationDeletion(conversations=3)
+    assert await service.delete_all(None) == 3
+    assert sink.resolved_targets == [(Audience.owned_by(owner), TargetKind.CONVERSATION, None)]
+
+    # A broken notice sink must never fail conversation deletion.
+    broken = WebConversationService(
+        store=store,
+        answers=answers_double(),
+        max_attachments=6,
+        cursor_secret=b"unit-test-cursor-secret",
+        notices=RecordingSink(fails=True),
+    )
+    assert await broken.delete(None, _CID) is True
+    assert await broken.delete_many(None, [_CID, cid_b]) == 2
+    assert await broken.delete_all(None) == 3
+
+    # Retention pruning of empty conversations also resolves notices per owner.
+    prune_sink = RecordingSink()
+    prune_store = AsyncMock()
+    prune_store.prune_empty_conversations.return_value = ConversationDeletion(
+        conversations=2,
+        pruned=(("owner-a", _CID), ("owner-b", cid_b)),
+    )
+    prune_service = WebConversationService(
+        store=prune_store,
+        answers=answers_double(),
+        max_attachments=6,
+        cursor_secret=b"unit-test-cursor-secret",
+        notices=prune_sink,
+    )
+    assert await prune_service._prune_empty_batch() == 2
+    assert prune_sink.resolved_targets == [
+        (Audience.owned_by("owner-a"), TargetKind.CONVERSATION, (_CID,)),
+        (Audience.owned_by("owner-b"), TargetKind.CONVERSATION, (cid_b,)),
+    ]
 
 
 async def test_batch_delete_route_deletes_selected_conversations_and_validates_bounds(

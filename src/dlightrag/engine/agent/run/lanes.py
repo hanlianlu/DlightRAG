@@ -459,7 +459,7 @@ async def record_fork_point(
         )
     except LeaseLostError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a fork point is a convenience; never fail a Run
         # Deliberately no exception text and no traceback: a store failure's
         # message may carry a connection string, and this hook is a convenience
         # rather than an operator diagnostic. The kind is enough to find it.

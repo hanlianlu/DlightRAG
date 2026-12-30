@@ -71,7 +71,7 @@ A Product Document spans LightRAG state, DlightRAG projections, and corpus files
   both locales, names only the agent's durable per-conversation files, carried across Runs with a snapshot per
   Run.
 - Reader surfaces and agentspace-owned declarations say `Agentspace`; corpus code and the Files panel say
-  `Workspace`. `tests/unit/test_agentspace_vocabulary.py` and `frontend/agentspace.structure.test.ts` reject
+  `Workspace`. `tests/contracts/test_agentspace_vocabulary.py` and `frontend/agentspace.structure.test.ts` reject
   cross-vocabulary declarations and duplicate `frontend/api/` exports.
 - Persisted and wire names keep `workspace`, to avoid breaking migrations, clients or prompt-cache prefixes
   ([ADR 0015](0015-prompt-prefix-stability-and-cache-anchored-accounting.md)): the

@@ -120,6 +120,8 @@ from tests.support.modules import (
     registry_of,
 )
 from tests.support.plans import agent_run_plan
+from tests.support.run_session import emitted, run_session
+from tests.support.run_store import MemoryRunStore
 from tests.support.session_turns import commit_turn
 from tests.support.tool_shapes import ToolShape
 from tests.unit.conftest import OtlpExport, answer_image_policy
@@ -194,7 +196,7 @@ async def test_a_fork_whose_point_cannot_be_resolved_refuses_instead_of_using_th
     with pytest.raises(RunExecutionError) as raised:
         await resolve_fork_seed(
             cast(Any, store),
-            cast(RunSession, MagicMock(owner_id="owner", run_id="child")),
+            run_session(run_id="child"),
             cast(Any, request),
             await MemoryAgentSessionRepository[None]().load(session_id),
         )
@@ -226,12 +228,9 @@ async def _reclaimed(*, holder_ended: bool | None) -> Any:
     row = None if holder_ended is None else SimpleNamespace(terminal=holder_ended)
     store = MagicMock(get_run=AsyncMock(return_value=row))
     repository, session_id = await _lane_held_by("run-earlier")
-    session = MagicMock(owner_id="owner", run_id="run-next")
-    session.execution.session_repository = repository
-    session.execution.fencing_epoch = 1
     return await reclaim_lane(
         cast(Any, store),
-        cast(RunSession, session),
+        run_session(run_id="run-next", session_repository=repository),
         await repository.load(session_id),
         LaneId.main(),
     )
@@ -370,7 +369,7 @@ async def test_a_fork_refuses_a_projection_its_point_never_had() -> None:
         )
         return await resolve_fork_seed(
             cast(Any, store),
-            cast(RunSession, MagicMock(owner_id="owner", run_id="child")),
+            run_session(run_id="child"),
             cast(Any, request),
             snapshot,
         )
@@ -1293,13 +1292,9 @@ async def test_child_model_calls_inherit_run_scheduler_ownership() -> None:
 
     executor = build_answer_executor()
     executor._execute = execute  # type: ignore[method-assign]
-    run_a = asyncio.create_task(
-        executor.execute(cast(RunSession, MagicMock(owner_id="owner", run_id="run-a")))
-    )
+    run_a = asyncio.create_task(executor.execute(run_session(run_id="run-a")))
     await second_queued.wait()
-    run_b = asyncio.create_task(
-        executor.execute(cast(RunSession, MagicMock(owner_id="owner", run_id="run-b")))
-    )
+    run_b = asyncio.create_task(executor.execute(run_session(run_id="run-b")))
     await asyncio.sleep(0)
     release_first.set()
 
@@ -1317,7 +1312,7 @@ async def test_actionable_answer_errors_keep_their_public_message() -> None:
     )
 
     with pytest.raises(RunExecutionError) as raised:
-        await executor.execute(cast(RunSession, MagicMock()))
+        await executor.execute(run_session())
 
     assert raised.value.kind == "answer_input_overflow"
     assert raised.value.public_message == "Attached documents exceed the context window."
@@ -1338,36 +1333,30 @@ async def test_transient_answer_dependency_interruption_defers_same_run(
     executor = build_answer_executor()
     executor._now = lambda: now
     executor._execute = AsyncMock(side_effect=error)  # type: ignore[method-assign]
-    session = MagicMock(
-        owner_id="owner",
-        run_id="same-run",
-        checkpoint={checkpoint_key: 2},
-    )
-    session.check_cancelled = AsyncMock()
-    session.reset_output = AsyncMock()
+    store = MemoryRunStore()
+    session = run_session(store, run_id="same-run", checkpoint={checkpoint_key: 2})
 
-    outcome = await executor.execute(cast(RunSession, session))
+    outcome = await executor.execute(session)
 
     assert isinstance(outcome, Deferred)
     assert outcome.checkpoint == {checkpoint_key: 3, "dependency_deferrals": 1}
     assert (outcome.next_attempt_at - now).total_seconds() == 20
-    session.check_cancelled.assert_awaited_once_with()
-    session.reset_output.assert_awaited_once_with()
+    assert [event.event_type for event in emitted(store, "same-run")] == ["reset"]
+
+    with pytest.raises(RunCancellationObserved):
+        await executor.execute(run_session(run_id="same-run", cancel_requested=True))
 
 
 async def test_an_answer_run_whose_outages_spent_its_deferrals_stops() -> None:
     executor = build_answer_executor()
     executor._execute = AsyncMock(side_effect=ProviderUnavailableError())  # type: ignore[method-assign]
-    session = MagicMock(
-        owner_id="owner",
+    session = run_session(
         run_id="same-run",
         checkpoint={"providers_unavailable_attempt": 10, "dependency_deferrals": 10},
     )
-    session.check_cancelled = AsyncMock()
-    session.reset_output = AsyncMock()
 
     with pytest.raises(DependencyRetriesExhausted) as raised:
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
     assert raised.value.kind == "dependency_unavailable"
     assert raised.value.component == "providers"
@@ -1416,16 +1405,12 @@ async def test_a_recovery_copy_the_volume_fails_defers_and_the_next_claim_copies
     executor._execute = claim  # type: ignore[method-assign]
 
     def attempt(fencing_epoch: int, checkpoint: Mapping[str, Any]) -> RunSession:
-        session = MagicMock(
-            owner_id="owner",
+        return run_session(
             run_id=run_id,
+            fencing_epoch=fencing_epoch,
             workspace_epoch=store.workspace_epoch,
             checkpoint=checkpoint,
-            execution=MagicMock(fencing_epoch=fencing_epoch),
         )
-        session.check_cancelled = AsyncMock()
-        session.reset_output = AsyncMock()
-        return cast(RunSession, session)
 
     from dlightrag.engine.agent.run import agentspace as run_agentspace
 
@@ -1460,9 +1445,7 @@ async def test_the_run_trace_carries_question_attribution_and_hands_the_pipeline
     executor = build_answer_executor()
     executor._telemetry = otlp_export.telemetry
     executor._execute = AsyncMock(return_value=Succeeded({"answer": "the answer"}))  # type: ignore[method-assign]
-    session = MagicMock(
-        owner_id="owner",
-        run_id="run-1",
+    session = run_session(
         prepared_input={
             "query": "why the sky is blue",
             "agent_session_id": "sess-1",
@@ -1470,7 +1453,7 @@ async def test_the_run_trace_carries_question_attribution_and_hands_the_pipeline
         },
     )
 
-    await executor.execute(cast(RunSession, session))
+    await executor.execute(session)
 
     (span,) = otlp_export.spans()
     assert span.name == "run-answer"
@@ -1498,16 +1481,9 @@ async def test_a_deferred_run_reports_why_it_has_no_answer(otlp_export: OtlpExpo
     executor._telemetry = otlp_export.telemetry
     executor._now = lambda: datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
     executor._execute = AsyncMock(side_effect=ConnectionError("provider down"))  # type: ignore[method-assign]
-    session = MagicMock(
-        owner_id="owner",
-        run_id="run-1",
-        checkpoint={"providers": 2},
-        prepared_input={"query": "q"},
-    )
-    session.check_cancelled = AsyncMock()
-    session.reset_output = AsyncMock()
+    session = run_session(checkpoint={"providers": 2}, prepared_input={"query": "q"})
 
-    outcome = await executor.execute(cast(RunSession, session))
+    outcome = await executor.execute(session)
 
     assert isinstance(outcome, Deferred)
     (span,) = otlp_export.spans()
@@ -1524,11 +1500,10 @@ async def test_a_cancelled_run_is_recorded_as_a_cancelled_outcome(
     executor = build_answer_executor()
     executor._telemetry = otlp_export.telemetry
     executor._execute = AsyncMock(side_effect=RunCancellationObserved())  # type: ignore[method-assign]
-    session = MagicMock(owner_id="owner", run_id="run-1", prepared_input={"query": "q"})
-    session.cancel_requested = True
+    session = run_session(prepared_input={"query": "q"}, cancel_requested=True)
 
     with pytest.raises(RunCancellationObserved):
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
     (span,) = otlp_export.spans()
     assert span.status.status_code is StatusCode.UNSET
@@ -1552,10 +1527,10 @@ async def test_a_failed_run_trace_names_the_kind_its_settlement_will_carry(
     executor = build_answer_executor()
     executor._telemetry = otlp_export.telemetry
     executor._execute = AsyncMock(side_effect=failure)  # type: ignore[method-assign]
-    session = MagicMock(owner_id="owner", run_id="run-1", prepared_input={"query": "q"})
+    session = run_session(prepared_input={"query": "q"})
 
     with pytest.raises(type(failure)):
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
     (span,) = otlp_export.spans()
     assert span.status.status_code is StatusCode.ERROR
@@ -1570,17 +1545,13 @@ async def test_a_run_that_spent_its_deferrals_names_the_dependency_kind(
     executor._telemetry = otlp_export.telemetry
     executor._now = lambda: datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
     executor._execute = AsyncMock(side_effect=ConnectionError("provider down"))  # type: ignore[method-assign]
-    session = MagicMock(
-        owner_id="owner",
-        run_id="run-1",
+    session = run_session(
         checkpoint={"dependency_deferrals": MAX_DEPENDENCY_DEFERRALS},
         prepared_input={"query": "q"},
     )
-    session.check_cancelled = AsyncMock()
-    session.reset_output = AsyncMock()
 
     with pytest.raises(DependencyRetriesExhausted):
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
     (span,) = otlp_export.spans()
     assert span.status.status_code is StatusCode.ERROR
@@ -1596,10 +1567,10 @@ async def test_a_lost_agent_lane_is_a_retryable_session_busy(
     executor._execute = AsyncMock(  # type: ignore[method-assign]
         side_effect=OperationConflictError("Lane already owns an active Host turn")
     )
-    session = MagicMock(owner_id="owner", run_id="run-lane")
+    session = run_session(run_id="run-lane")
 
     with pytest.raises(RunExecutionError) as raised:
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
     assert raised.value.kind == "session_busy"
     assert raised.value.public_message.startswith("Another answer in this conversation")
@@ -1613,10 +1584,10 @@ async def test_unknown_errors_map_to_generic_public_message(
     executor._execute = AsyncMock(  # type: ignore[method-assign]
         side_effect=RuntimeError("postgres://user:secret@host/db")
     )
-    session = MagicMock(owner_id="owner", run_id="run-correlated")
+    session = run_session(run_id="run-correlated")
 
     with pytest.raises(RunExecutionError) as raised:
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
     assert raised.value.kind == "answer_stream_failed"
     assert raised.value.public_message == "Answer run failed."
@@ -2218,15 +2189,9 @@ async def test_a_settled_run_records_the_state_it_ended_at() -> None:
         ),
         record_fork_point=AsyncMock(return_value=head.value),
     )
-    session = MagicMock(
-        owner_id="owner",
-        run_id="run-fork-point",
-        worker_id="worker-1",
-        fencing_epoch=1,
-    )
-    session.execution.session_repository = repository
+    session = run_session(run_id="run-fork-point", session_repository=repository)
 
-    await executor.execute(cast(RunSession, session))
+    await executor.execute(session)
 
     executor._store.record_fork_point.assert_awaited_once_with(
         owner_id="owner",
@@ -2251,9 +2216,9 @@ async def test_a_store_failure_costs_the_point_and_not_the_settled_run(
     executor._store = MagicMock(
         load_routing=AsyncMock(side_effect=RuntimeError("postgres://user:secret@host/db"))
     )
-    session = MagicMock(owner_id="owner", run_id="run-no-fork-point")
+    session = run_session(run_id="run-no-fork-point")
 
-    outcome = await executor.execute(cast(RunSession, session))
+    outcome = await executor.execute(session)
 
     assert outcome is not None
     assert "could not record its fork point (RuntimeError)" in caplog.text
@@ -2274,13 +2239,17 @@ async def test_a_lost_claim_reports_an_unwritten_point_without_failing_the_run()
         ),
         record_fork_point=AsyncMock(return_value=False),
     )
-    session = MagicMock(owner_id="owner", run_id="run-fenced-out", worker_id="w", fencing_epoch=9)
     snapshot = MagicMock()
     snapshot.tree.lane.return_value.head_entry_id = None
-    session.execution.session_repository = MagicMock(load=AsyncMock(return_value=snapshot))
+    session = run_session(
+        run_id="run-fenced-out",
+        worker_id="w",
+        fencing_epoch=9,
+        session_repository=MagicMock(load=AsyncMock(return_value=snapshot)),
+    )
     run_trace = MagicMock()
 
-    await record_fork_point(cast(Any, store), cast(RunSession, session), run_trace)
+    await record_fork_point(cast(Any, store), session, run_trace)
 
     run_trace.update.assert_called_once_with(metadata={"fork_point": "unwritten"})
 
@@ -2324,12 +2293,9 @@ async def test_the_recorded_point_is_the_runs_lane_not_the_sessions_selected_one
         ),
         record_fork_point=AsyncMock(return_value=True),
     )
-    session = MagicMock(
-        owner_id="owner", run_id="run-forked", worker_id="worker-1", fencing_epoch=1
-    )
-    session.execution.session_repository = repository
+    session = run_session(run_id="run-forked", session_repository=repository)
 
-    await executor.execute(cast(RunSession, session))
+    await executor.execute(session)
 
     # No projection was ever committed on the branch, and the parent's is not it.
     executor._store.record_fork_point.assert_awaited_once_with(
@@ -2356,16 +2322,14 @@ async def test_an_unreadable_plane_costs_the_run_its_notes_and_states_why(tmp_pa
 
     store.load_session_notes = unreadable  # type: ignore[method-assign]
     executor = build_answer_executor()
-    session = MagicMock(
-        owner_id="owner",
+    session = run_session(
         run_id="01930000-0000-7000-8000-0000000000d3",
-        workspace_epoch=None,
-        execution=MagicMock(fencing_epoch=1, workspace_store=store),
         prepared_input={"agent_session_id": session_id},
+        workspace_store=store,
     )
 
     claimed = await claim_run_agentspace(
-        session=cast(RunSession, session),
+        session=session,
         workspace_store=store,
         session_id=session_id,
         execution_environment="sandbox",
@@ -2407,19 +2371,18 @@ async def test_a_recovered_attempt_states_the_notes_its_own_epoch_holds(tmp_path
     (existing.workspace / "notes").mkdir(exist_ok=True)
     (existing.workspace / "notes" / "plan.md").write_bytes(b"mine")
 
-    session = MagicMock(
-        owner_id="owner",
+    notes_store = InMemoryWorkspaceStore()
+    session = run_session(
         run_id=run_id,
         workspace_epoch=1,
-        fencing_epoch=1,
-        execution=MagicMock(fencing_epoch=1, workspace_store=InMemoryWorkspaceStore()),
         prepared_input={"agent_session_id": session_id},
+        workspace_store=notes_store,
     )
     executor = build_answer_executor()
 
     claimed = await claim_run_agentspace(
-        session=cast(RunSession, session),
-        workspace_store=session.execution.workspace_store,
+        session=session,
+        workspace_store=notes_store,
         session_id=session_id,
         execution_environment="sandbox",
         workspace_root=str(workspace_root),
@@ -2572,24 +2535,13 @@ async def _drive_execute(
     executor._store.list_artifact_attachments = AsyncMock(return_value=[])
     executor._store.record_fork_point = AsyncMock(return_value=True)
     executor._store.branch_loaded_skills = AsyncMock(return_value=())
-    session = MagicMock(
+    session = run_session(
         owner_id=owner,
         run_id=str(uuid.uuid4()),
-        worker_id="worker-1",
-        fencing_epoch=1,
-        durable_progress_version=0,
         prepared_input=payload,
-        workspace_epoch=None,
-        checkpoint=None,
+        session_repository=repository,
+        workspace_store=workspace_store,
     )
-    session.check_cancelled = AsyncMock()
-    session.enter_phase = AsyncMock()
-    session.emit_token = AsyncMock()
-    session.flush_tokens = AsyncMock()
-    session.reset_output = AsyncMock()
-    session.execution.session_repository = repository
-    session.execution.workspace_store = workspace_store
-    session.execution.fencing_epoch = 1
     return executor, session
 
 
@@ -2613,7 +2565,7 @@ async def test_a_run_that_fails_while_it_is_restored_still_closes_what_it_assemb
     )
 
     with pytest.raises(RunExecutionError):
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
     registry.aclose.assert_awaited_once()
 
@@ -2827,7 +2779,6 @@ async def test_answer_run_attachments_must_match_their_accepted_digest(
 
 
 async def test_a_successful_run_stages_its_session_workspace_head(tmp_path: Any) -> None:
-    from types import SimpleNamespace
 
     from dlightrag.engine.agent.run.agentspace import AgentspaceHeadTarget, RunAgentspace
 
@@ -2842,14 +2793,14 @@ async def test_a_successful_run_stages_its_session_workspace_head(tmp_path: Any)
         spill_dir=tmp_path / "spill",
         environment=MagicMock(),
     )
-    session = SimpleNamespace(run_id="run-head", pending_workspace_head=None)
+    session = run_session(run_id="run-head")
     target = AgentspaceHeadTarget(
         heads_root=tmp_path / "heads",
         session_id="00000000-0000-7000-8000-000000000001",
         expected_head_run_id="run-parent",
     )
 
-    await stage_run_session_head(session=cast(RunSession, session), bound=bound, target=target)
+    await stage_run_session_head(session=session, bound=bound, target=target)
 
     head = session.pending_workspace_head
     assert head is not None
@@ -2861,7 +2812,6 @@ async def test_a_successful_run_stages_its_session_workspace_head(tmp_path: Any)
 
 
 async def test_an_unchanged_workspace_commits_no_head(tmp_path: Any) -> None:
-    from types import SimpleNamespace
 
     from dlightrag.engine.agent.run.agentspace import (
         AgentspaceHeadTarget,
@@ -2878,10 +2828,10 @@ async def test_an_unchanged_workspace_commits_no_head(tmp_path: Any) -> None:
         expected_head_run_id="run-parent",
         seeded_manifest_digest=carried_manifest_digest(workspace),
     )
-    session = SimpleNamespace(run_id="run-head", pending_workspace_head=None)
+    session = run_session(run_id="run-head")
 
     await stage_run_session_head(
-        session=cast(RunSession, session),
+        session=session,
         bound=RunAgentspace(
             epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
         ),
@@ -2909,13 +2859,13 @@ async def test_a_completed_goal_archives_its_workspace_as_a_resource(
     (workspace / "artifacts" / "report.html").write_text("<html></html>")
     (workspace / "tmp").mkdir()
     (workspace / "tmp" / "scratch.txt").write_text("scratch")
-    session = SimpleNamespace(run_id="run-goal", owner_id="owner", pending_publications=[])
+    session = run_session(run_id="run-goal")
     bound = RunAgentspace(
         epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
     )
 
     await archive_completed_goal(
-        session=cast(RunSession, session),
+        session=session,
         bound=bound,
         session_id="session-1",
         goal_service=cast(Any, SimpleNamespace(get=get)),
@@ -2958,10 +2908,10 @@ async def test_a_completed_goal_archive_leaves_out_a_skill_document_and_says_whi
     }.items():
         (workspace / name).parent.mkdir(parents=True, exist_ok=True)
         (workspace / name).write_bytes(content)
-    session = SimpleNamespace(run_id="run-goal", owner_id="owner", pending_publications=[])
+    session = run_session(run_id="run-goal")
 
     await archive_completed_goal(
-        session=cast(RunSession, session),
+        session=session,
         bound=RunAgentspace(
             epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
         ),
@@ -3009,10 +2959,10 @@ async def test_an_active_goal_archives_nothing(tmp_path: Any) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "model.py").write_text("model")
-    session = SimpleNamespace(run_id="run-goal", owner_id="owner", pending_publications=[])
+    session = run_session(run_id="run-goal")
 
     await archive_completed_goal(
-        session=cast(RunSession, session),
+        session=session,
         bound=RunAgentspace(
             epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
         ),
@@ -3035,7 +2985,7 @@ async def test_a_run_executes_on_the_revision_it_was_accepted_with_whatever_the_
     )
 
     with pytest.raises(RunExecutionError):
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
     assert prepared_with == ["sha256:old"]
 
@@ -3055,14 +3005,14 @@ async def test_a_revoked_connection_is_a_terminal_failure_and_an_unreadable_key_
     bindings.fail_with = ModelConnectionRevoked("connection-1")
     executor, session = await _drive_execute(tmp_path=tmp_path, bindings=source)
     with pytest.raises(RunExecutionError) as raised:
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
     assert raised.value.kind == "model_connection_revoked"
     assert "enters its key again" in raised.value.public_message
 
     bindings.fail_with = ModelSecretsUnreadable()
     (tmp_path / "again").mkdir()
     executor, session = await _drive_execute(tmp_path=tmp_path / "again", bindings=source)
-    assert isinstance(await executor.execute(cast(RunSession, session)), Deferred)
+    assert isinstance(await executor.execute(session), Deferred)
 
 
 def test_a_connection_revoked_between_turns_ends_the_operation_with_its_kind() -> None:
@@ -3115,13 +3065,88 @@ def test_an_operation_that_could_not_be_stored_says_what_could_not_be_stored() -
     assert error.public_message.startswith("The context could not be stored")
 
 
+def test_provider_request_rejection_surfaces_sanitized_http_status_without_leaking_internals() -> (
+    None
+):
+    from dlightrag.engine.agent.run.errors import PROVIDER_REQUEST_REJECTED
+    from dlightrag.engine.agent.run.execution.operations import incomplete_operation_error
+    from dlightrag.engine.agent.session.operation import OperationFailed
+    from dlightrag.engine.agent.session.provider_failures import (
+        REASONING_CONTROL_REJECTED_MESSAGE,
+    )
+
+    payment_required = incomplete_operation_error(
+        SimpleNamespace(
+            state=OperationFailed(
+                operation_id=cast(Any, None),
+                turn_count=9,
+                kind="provider_unavailable",
+                detail="Model provider rejected the request (HTTP 402)",
+            )
+        ),
+        message="Agent operation ended as failed.",
+    )
+    assert payment_required.kind == PROVIDER_REQUEST_REJECTED
+    assert payment_required.public_message == "Model provider rejected the request (HTTP 402)"
+
+    reasoning_rejected = incomplete_operation_error(
+        SimpleNamespace(
+            state=OperationFailed(
+                operation_id=cast(Any, None),
+                turn_count=0,
+                kind="provider_unavailable",
+                detail=f"{REASONING_CONTROL_REJECTED_MESSAGE} (HTTP 400)",
+            )
+        ),
+        message="Agent operation ended as failed.",
+    )
+    assert reasoning_rejected.kind == PROVIDER_REQUEST_REJECTED
+    assert reasoning_rejected.public_message == f"{REASONING_CONTROL_REJECTED_MESSAGE} (HTTP 400)"
+
+    internal_exception = incomplete_operation_error(
+        SimpleNamespace(
+            state=OperationFailed(
+                operation_id=cast(Any, None),
+                turn_count=1,
+                kind="provider_unavailable",
+                detail="Model provider request failed: KeyError",
+            )
+        ),
+        message="Agent operation ended as failed.",
+    )
+    assert internal_exception.kind == "run_execution_failed"
+    assert internal_exception.public_message == "Agent operation ended as failed."
+    assert "KeyError" not in internal_exception.public_message
+
+
+async def test_driver_settle_observes_lease_loss_without_logging_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from dlightrag.application.answer.execution.driver import AgentRunDriver
+    from dlightrag.engine.runtime.coordinator import LeaseLostError
+
+    session = run_session(run_id="run-lease-1")
+    driver = object.__new__(AgentRunDriver)
+    driver._context = SimpleNamespace(session=session)  # type: ignore[attr-defined]
+    driver._subagent_host = SimpleNamespace(  # type: ignore[attr-defined]
+        stop=AsyncMock(side_effect=LeaseLostError)
+    )
+
+    with caplog.at_level(logging.INFO):
+        await driver.settle(cancel_children=True, lease_lost=False)
+
+    assert session.lease_lost
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
 async def test_answer_executor_user_cancellation_records_partial_usage_answer_and_fork_point() -> (
     None
 ):
     """When cancel_local raises CancelledError with cancel_requested=True, AnswerExecutor records
     partial usage, streamed partial answer text, and the fork point, and raises RunCancellationObserved."""
     executor = build_answer_executor()
-    recorded_partial: list[dict[str, Any]] = []
     fork_calls = 0
 
     class _FakeDriver:
@@ -3134,6 +3159,8 @@ async def test_answer_executor_user_cancellation_records_partial_usage_answer_an
 
     async def cancelled_body(session: RunSession, _run_trace: object, attempt: Any) -> Succeeded:
         attempt.driver = _FakeDriver()
+        await session.emit_token("Streamed partial draft")
+        session.observe_cancellation()
         raise asyncio.CancelledError
 
     async def fake_fork_point(*_args: Any, **_kwargs: Any) -> None:
@@ -3143,30 +3170,20 @@ async def test_answer_executor_user_cancellation_records_partial_usage_answer_an
     executor._execute = cancelled_body  # type: ignore[method-assign]
     executor._record_fork_point = fake_fork_point  # type: ignore[method-assign]
 
-    session = MagicMock(
-        owner_id="owner",
-        run_id="run-cancel-1",
-        prepared_input={},
-        checkpoint={},
-        cancel_requested=True,
-        lease_lost=False,
-        streamed_text="Streamed partial draft",
-    )
-    session.record_partial_result = recorded_partial.append
+    session = run_session(run_id="run-cancel-1", prepared_input={}, checkpoint={})
 
     with pytest.raises(RunCancellationObserved):
-        await executor.execute(cast(RunSession, session))
+        await executor.execute(session)
 
-    assert recorded_partial == [
-        {
-            "usage": {
-                "usage_details": {"total": 75},
-                "child_usage_details": {},
-                "inclusive_usage_details": {"total": 75},
-            },
-            "answer": "Streamed partial draft",
-        }
-    ]
+    assert session.partial_result == {
+        "usage": {
+            "usage_details": {"total": 75},
+            "child_usage_details": {},
+            "inclusive_usage_details": {"total": 75},
+        },
+        "answer": "Streamed partial draft",
+    }
+    await session.aclose()
     assert fork_calls == 1
 
 

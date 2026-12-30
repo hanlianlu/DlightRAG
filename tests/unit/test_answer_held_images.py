@@ -12,7 +12,6 @@ at the two seams that decide it: what the Run admits, and how a transport addres
 from __future__ import annotations
 
 import logging
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -31,9 +30,9 @@ from dlightrag.engine.evidence.citations.media import (
     held_image_placement,
     placed_image_ids,
 )
-from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.records import RunFetchedResource
 from tests.support.reader_gate import reader_of
+from tests.support.run_session import run_session
 
 _RUN_ID = "0199a0a0-0000-7000-8000-0000000000aa"
 #: The id a `view` call advertises: the resource whose bytes a reader's request is answered from --
@@ -339,7 +338,7 @@ class _EarlierTurns:
 
 
 async def _hold(rows: _Rows, *placed: str, lineage: _EarlierTurns | None = None) -> frozenset[str]:
-    session = cast(RunSession, SimpleNamespace(owner_id="owner", run_id=_RUN_ID))
+    session = run_session(run_id=_RUN_ID)
     return await hold_placed_images(cast(RestoreStore, rows), session, placed, lineage=lineage)
 
 

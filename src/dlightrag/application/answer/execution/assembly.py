@@ -51,7 +51,7 @@ from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
 from dlightrag.engine.agent.skills import SkillsBundle
 from dlightrag.engine.ai.bindings import Bindings
 from dlightrag.engine.ai.capacity import CONTEXT_POLICY, ModelProfile
-from dlightrag.engine.ai.reasoning import ReasoningLevel, request_under_ceiling
+from dlightrag.engine.ai.reasoning import ReasoningLevel, agent_request
 from dlightrag.engine.ai.settings import CHAT_MODEL_SELECTORS, ChatModelSelector
 from dlightrag.engine.ai.telemetry import Telemetry
 from dlightrag.engine.rag.retrieval.models import MetadataFilter, RetrievalOptions
@@ -410,7 +410,7 @@ def _agent_reasoning_request(
     if owns_reasoning:
         return None
     configured = pin.agentic_reasoning
-    level = request_under_ceiling(pin.profile.reasoning, chosen or configured, ceiling)
+    level = agent_request(pin.profile.reasoning, chosen, configured, ceiling)
     return level if chosen is not None or level != configured else None
 
 

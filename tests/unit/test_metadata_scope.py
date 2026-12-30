@@ -79,11 +79,11 @@ async def test_scope_resolver_reports_empty_scope_when_no_document_matches() -> 
         def __init__(self) -> None:
             self.fetches: list[tuple[Any, ...]] = []
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def fetchrow(self, *args):  # noqa: ANN002, ANN202
+        async def fetchrow(self, *args):
             self.fetches.append(args)
             return {"doc_exists": False, "chunk_count": 0}
 
@@ -108,11 +108,11 @@ async def test_scope_resolver_reports_at_threshold_and_sentinel_exactly() -> Non
             self._count = count
             self.fetches: list[tuple[Any, ...]] = []
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def fetchrow(self, *args):  # noqa: ANN002, ANN202
+        async def fetchrow(self, *args):
             self.fetches.append(args)
             return {"doc_exists": True, "chunk_count": self._count}
 
@@ -208,11 +208,11 @@ async def test_retrieval_path_never_binds_a_document_id_array() -> None:
         def __init__(self) -> None:
             self.fetches: list[tuple[Any, ...]] = []
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def fetchrow(self, *args):  # noqa: ANN002, ANN202
+        async def fetchrow(self, *args):
             self.fetches.append(args)
             return {"doc_exists": True, "chunk_count": 2}
 

@@ -234,7 +234,7 @@ def _store_backed_application(
     application.runs = RunService(store=store, scheduler=scheduler)
     application.answers = build_answers(
         store=store,
-        blob_store=PGRunBlobStore(pool=store._operation_pool),  # noqa: SLF001
+        blob_store=PGRunBlobStore(pool=store._operation_pool),
         coordinator=cast(Any, scheduler),
         retrieval=application.retrieval,
         capabilities=cast(Any, _Capabilities()),

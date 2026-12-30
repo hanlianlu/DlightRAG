@@ -152,7 +152,7 @@ async def deduplicated_query_embeddings(
                     raise RuntimeError(
                         f"Expected {len(missing_keys)} query embeddings, got {len(computed)}"
                     )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - release every waiter
                 for key, fut in flight.owned.items():
                     current = cache.get(key)
                     if current is not None and current.future is fut:

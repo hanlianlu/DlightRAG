@@ -190,7 +190,7 @@ async def test_the_run_offers_connection_tools_restored_under_the_session_claim(
         "trusted-worker",
         7,
     )
-    assert claim.check_cancelled is session.check_cancelled
+    assert claim.check_cancelled == session.check_cancelled
     assert resolver.await_args.kwargs["bindings"] == binding.bindings
     assert "mcp_fixture" in offered[0]
 

@@ -252,7 +252,7 @@ class RobustDocumentEmbedder:
             raise
         except MODEL_CALL_REFUSALS:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 "Text document embedding failed; omitting %d item(s)",
                 len(items),
@@ -276,7 +276,7 @@ class RobustDocumentEmbedder:
             raise
         except MODEL_CALL_REFUSALS:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             error_type = type(exc).__name__
             is_transient = (
                 classify_transient_dependency(exc, component_hint="providers") is not None
@@ -361,7 +361,7 @@ class RobustDocumentEmbedder:
             else:
                 task.add_done_callback(_close_image_task_result)
             raise
-        except Exception:  # noqa: BLE001
+        except Exception:
             source = (
                 f"path:{safe_log_text(item.image_path)}" if item.image_path is not None else "bytes"
             )
@@ -433,7 +433,7 @@ async def _aopen_image_result(
             item,
             min_image_pixel=min_image_pixel,
         )
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001 - handed to the awaiting task, which raises it
         return exc
 
 
@@ -489,7 +489,7 @@ async def resolve_direct_image_embedding_enabled(
         return True
     try:
         await embedder.probe_image_embedding()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if classify_transient_dependency(exc, component_hint="providers") is not None:
             logger.warning(
                 "Image/fusion embedding probe failed transiently (%s); "
@@ -514,10 +514,7 @@ async def resolve_direct_image_embedding_enabled(
 def _close_image_task_result(task: asyncio.Task[Image.Image | None | BaseException]) -> None:
     if task.cancelled():
         return
-    try:
-        image = task.result()
-    except BaseException:
-        return
+    image = task.result()
     if isinstance(image, Image.Image):
         image.close()
 

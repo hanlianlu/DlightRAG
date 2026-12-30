@@ -32,6 +32,7 @@ function fakeApi(overrides: Partial<NoticeApi> = {}): NoticeApi {
     summary: async () => ({action: 0, alert: 0, info: 0}),
     markRead: async () => {},
     markAllRead: async () => {},
+    markTargetRead: async () => ({action: 0, alert: 0, info: 0}),
     done: async () => {},
     putPushSubscription: async () => ({subscriptionId: 'sub-0'}),
     deletePushSubscription: async () => {},
@@ -250,4 +251,224 @@ test('configurePush re-subscribes with new VAPID key even when an existing subsc
   assert.deepEqual(subscribedKeys, ['rotated-vapid-key']);
   assert.deepEqual(putEndpoints, ['https://fcm.googleapis.com/fcm/send/new-sub']);
   assert.equal(store.pushSubscribed, true);
+});
+
+test('setActiveConversation auto-reads conversation notices without spamming when empty or unchanged', async () => {
+  const calls: Array<{kind: string; ref: string}> = [];
+  let serverUnread: NoticeUnread = {action: 0, alert: 0, info: 0};
+  const store = new NoticeStore({
+    api: fakeApi({
+      summary: async () => serverUnread,
+      markTargetRead: async (kind, ref) => {
+        calls.push({kind, ref});
+        if (ref === 'conv-a') {
+          serverUnread = {action: 1, alert: 0, info: 0};
+        } else if (ref === 'conv-b') {
+          serverUnread = {action: 0, alert: 0, info: 0};
+        }
+        return serverUnread;
+      },
+    }),
+    applyBadge: () => {},
+  });
+
+  // Zero unread: switching conversations sends no markTargetRead requests.
+  store.setActiveConversation('conv-x');
+  store.setActiveConversation('conv-y');
+  await Promise.resolve();
+  assert.deepEqual(calls, []);
+
+  // Unread notice arrives while viewing conv-y: auto-checked once, and switching to conv-a checks
+  // conv-a once without repeating on idle polls.
+  serverUnread = {action: 1, alert: 0, info: 0};
+  await store.refreshSummary();
+  await Promise.resolve();
+  assert.deepEqual(calls, [{kind: 'conversation', ref: 'conv-y'}]);
+
+  store.setActiveConversation('conv-a');
+  await Promise.resolve();
+  assert.deepEqual(calls, [
+    {kind: 'conversation', ref: 'conv-y'},
+    {kind: 'conversation', ref: 'conv-a'},
+  ]);
+  assert.equal(store.waitingCount, 1);
+
+  await store.refreshSummary();
+  await Promise.resolve();
+  assert.equal(calls.length, 2);
+
+  // Switching to conv-b clears its unread notice immediately and updates the badge count.
+  store.setActiveConversation('conv-b');
+  await Promise.resolve();
+  assert.deepEqual(calls, [
+    {kind: 'conversation', ref: 'conv-y'},
+    {kind: 'conversation', ref: 'conv-a'},
+    {kind: 'conversation', ref: 'conv-b'},
+  ]);
+  assert.equal(store.waitingCount, 0);
+});
+
+test('followRuns marks the active visible conversation read directly when a Run settles', async () => {
+  const targetCalls: string[] = [];
+  let summaryCalls = 0;
+  const listeners = new Set<() => void>();
+  const store = new NoticeStore({
+    api: fakeApi({
+      summary: async () => {
+        summaryCalls += 1;
+        return {action: 0, alert: 0, info: 0};
+      },
+      markTargetRead: async (_kind, ref) => {
+        targetCalls.push(ref);
+        return {action: 0, alert: 0, info: 0};
+      },
+    }),
+    pollIntervalMs: 60_000,
+    applyBadge: () => {},
+  });
+
+  const unsub = store.followRuns({
+    subscribeSettled: (handler) => {
+      listeners.add(handler);
+      return () => { listeners.delete(handler); };
+    },
+  });
+
+  store.startPolling();
+  await Promise.resolve();
+  assert.equal(summaryCalls, 1);
+
+  store.setActiveConversation('conv-live');
+  for (const fn of listeners) fn();
+  await Promise.resolve();
+  assert.deepEqual(targetCalls, ['conv-live']);
+  assert.equal(summaryCalls, 1);
+
+  store.stopPolling();
+  unsub();
+});
+
+test('onTargetDeleted prunes cached open notices, clears dead resolved targets, and refreshes summary', async () => {
+  let summaryCalls = 0;
+  const openItems = [
+    notice({noticeId: 'n-gone', target: {kind: 'conversation', ref: 'c-1'}}),
+    notice({noticeId: 'n-keep', target: {kind: 'conversation', ref: 'c-2'}}),
+    notice({noticeId: 'n-sched', target: {kind: 'schedule', ref: 's-1'}}),
+  ];
+  const resolvedItems = [
+    notice({
+      noticeId: 'n-res-gone',
+      target: {kind: 'conversation', ref: 'c-1'},
+      resolvedAt: new Date('2026-12-06T11:00:00Z'),
+      read: true,
+    }),
+  ];
+  const store = new NoticeStore({
+    api: fakeApi({
+      list: async (opts) => ({
+        notices: opts?.state === 'resolved' ? resolvedItems : openItems,
+        nextCursor: null,
+      }),
+      summary: async () => {
+        summaryCalls += 1;
+        return {action: 1, alert: 0, info: 0};
+      },
+    }),
+    applyBadge: () => {},
+  });
+
+  await store.load('open', 'en');
+  await store.load('resolved', 'en');
+
+  store.onTargetDeleted('conversation', ['c-1']);
+  await Promise.resolve();
+  assert.deepEqual(store.notices('open').map((n) => n.noticeId), ['n-keep', 'n-sched']);
+  assert.equal(store.notices('resolved')[0].target, null);
+  assert.equal(summaryCalls, 1);
+
+  store.onTargetDeleted('conversation');
+  await Promise.resolve();
+  assert.deepEqual(store.notices('open').map((n) => n.noticeId), ['n-sched']);
+  assert.equal(summaryCalls, 2);
+});
+
+test('in-flight summary and read-target responses respect monotonic order and survive navigating away', async () => {
+  let resolveSlowSummary!: (value: NoticeUnread) => void;
+  let resolveTargetRead!: (value: NoticeUnread) => void;
+  let targetCalls = 0;
+
+  const store = new NoticeStore({
+    api: fakeApi({
+      summary: () => new Promise<NoticeUnread>((resolve) => { resolveSlowSummary = resolve; }),
+      markTargetRead: () => {
+        targetCalls += 1;
+        return new Promise<NoticeUnread>((resolve) => { resolveTargetRead = resolve; });
+      },
+    }),
+    applyBadge: () => {},
+  });
+
+  // Seed unread=1, then start a slow summary poll alongside switching to conv-a and immediately navigating away.
+  const firstPoll = store.refreshSummary();
+  resolveSlowSummary({action: 1, alert: 0, info: 0});
+  await firstPoll;
+  assert.equal(store.waitingCount, 1);
+
+  const stalePoll = store.refreshSummary();
+  store.setActiveConversation('conv-a');
+  store.setActiveConversation(null);
+  assert.equal(targetCalls, 1);
+
+  // Target read finishes (clears badge), even though user navigated to New Chat; older poll arriving later cannot clobber it.
+  resolveTargetRead({action: 0, alert: 0, info: 0});
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(store.waitingCount, 0);
+
+  resolveSlowSummary({action: 1, alert: 0, info: 0});
+  await stalePoll;
+  assert.equal(store.waitingCount, 0);
+});
+
+test('followRuns refreshes summary rather than posting read-target when an unrelated conversation settles', async () => {
+  const targetCalls: string[] = [];
+  let summaryCalls = 0;
+  const listeners = new Set<(run?: {conversationId?: string | null}) => void>();
+  const store = new NoticeStore({
+    api: fakeApi({
+      summary: async () => {
+        summaryCalls += 1;
+        return {action: 0, alert: 0, info: 0};
+      },
+      markTargetRead: async (_kind, ref) => {
+        targetCalls.push(ref);
+        return {action: 0, alert: 0, info: 0};
+      },
+    }),
+    pollIntervalMs: 60_000,
+    applyBadge: () => {},
+  });
+
+  const unsub = store.followRuns({
+    subscribeSettled: (handler) => {
+      listeners.add(handler);
+      return () => { listeners.delete(handler); };
+    },
+  });
+  store.startPolling();
+  await Promise.resolve();
+  assert.equal(summaryCalls, 1);
+
+  store.setActiveConversation('conv-active');
+  for (const fn of listeners) fn({conversationId: 'conv-other'});
+  await Promise.resolve();
+  assert.deepEqual(targetCalls, []);
+  assert.equal(summaryCalls, 2);
+
+  for (const fn of listeners) fn({conversationId: 'conv-active'});
+  await Promise.resolve();
+  assert.deepEqual(targetCalls, ['conv-active']);
+
+  store.stopPolling();
+  unsub();
 });

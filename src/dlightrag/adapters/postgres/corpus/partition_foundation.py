@@ -255,7 +255,7 @@ async def _convert_empty_plain_table(conn: Any, spec: PartitionedTableSpec) -> N
     logger.info("Converting empty table %s to a workspace-partitioned parent", table_name)
     await conn.execute(f"ALTER TABLE {pg_identifier(table_name)} RENAME TO {staging}")
     await conn.execute(
-        f"CREATE TABLE {pg_identifier(table_name)} "  # noqa: S608 - validated identifiers
+        f"CREATE TABLE {pg_identifier(table_name)} "  # validated identifiers
         f"(LIKE {staging} INCLUDING DEFAULTS INCLUDING STORAGE INCLUDING COMPRESSION) "
         f"PARTITION BY LIST ({PARTITION_COLUMN})"
     )
@@ -263,12 +263,12 @@ async def _convert_empty_plain_table(conn: Any, spec: PartitionedTableSpec) -> N
     if primary_key is not None:
         constraint_name, columns = primary_key
         await conn.execute(
-            f"ALTER TABLE {pg_identifier(table_name)} "  # noqa: S608
+            f"ALTER TABLE {pg_identifier(table_name)} "
             f"ADD CONSTRAINT {pg_identifier(constraint_name)} "
             f"PRIMARY KEY ({', '.join(pg_identifier(column) for column in columns)})"
         )
     await conn.execute(
-        f"CREATE TABLE {default_child_name(table_name)} "  # noqa: S608
+        f"CREATE TABLE {default_child_name(table_name)} "
         f"PARTITION OF {pg_identifier(table_name)} DEFAULT"
     )
     for indexname, indexdef in indexdefs:
@@ -291,9 +291,7 @@ async def _recover_staging(conn: Any, spec: PartitionedTableSpec) -> None:
         return
     parent_relkind = await _table_relkind(conn, spec.name)
     if parent_relkind is None:
-        await conn.execute(
-            f"ALTER TABLE {staging} RENAME TO {pg_identifier(spec.name)}"  # noqa: S608
-        )
+        await conn.execute(f"ALTER TABLE {staging} RENAME TO {pg_identifier(spec.name)}")
         return
     if parent_relkind == _RELKIND_PARTITIONED:
         # Transactional DDL should never leave this pair behind. Treat a
@@ -351,9 +349,7 @@ async def ensure_partitioned_tables(
             # the legacy table. Without this lock, an old process could commit
             # a row after NOT EXISTS and before RENAME, and the staging drop
             # would then destroy that row.
-            await conn.execute(
-                f"LOCK TABLE {spec.name} IN ACCESS EXCLUSIVE MODE"  # noqa: S608
-            )
+            await conn.execute(f"LOCK TABLE {spec.name} IN ACCESS EXCLUSIVE MODE")
             if not await _table_is_empty(conn, spec.name):
                 raise _loud_incompatible(
                     f"Table {spec.name} is an unpartitioned table that already holds "

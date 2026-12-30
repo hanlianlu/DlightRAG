@@ -15,7 +15,7 @@ from typing import Any
 from dlightrag.engine.agent.session.ids import OperationId
 
 
-class InMemoryChildStore:
+class InMemoryChildSessions:
     """``AgentRunStore``'s Child methods over a dict, with the claim and fence of one process."""
 
     def __init__(self, fencing_epoch: Callable[[], int]) -> None:

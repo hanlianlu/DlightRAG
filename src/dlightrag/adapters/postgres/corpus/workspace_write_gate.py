@@ -76,11 +76,7 @@ _gate_semaphore_capacity: int | None = None
 
 def _gate_capacity() -> int:
     config = pg_pool._active_config()
-    try:
-        size = int(config.storage.postgres.pool_max_size)
-    except Exception:
-        size = 10
-    return max(1, size)
+    return max(1, config.storage.postgres.pool_max_size)
 
 
 def _current_gate_semaphore() -> asyncio.Semaphore:

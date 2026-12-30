@@ -5,6 +5,7 @@ The request exceeded the context window, or the attempt failed: with a detail th
 safe to keep, whether it may be retried, and how long the provider asked to wait.
 """
 
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
@@ -31,9 +32,28 @@ REASONING_CONTROL_REJECTED_MESSAGE = (
 )
 
 
+_PROVIDER_REJECTED_MESSAGE = "Model provider rejected the request"
+_PROVIDER_TEMPORARILY_UNAVAILABLE_MESSAGE = "Model provider is temporarily unavailable"
+_HTTP_STATUS_SUFFIX = re.compile(r"(?: \(HTTP [1-5][0-9]{2}\))?")
+
+
 def reasoning_control_rejection_message(exc: BaseException) -> str | None:
     """Return the operator-facing message for a rejected reasoning control, if any."""
     return REASONING_CONTROL_REJECTED_MESSAGE if is_provider_reasoning_rejection(exc) else None
+
+
+def public_provider_rejection_message(detail: str) -> str | None:
+    """Return ``detail`` when it is a safe non-retryable provider rejection verdict, else None.
+
+    Only verdicts emitted by ``_attempt_detail(..., retryable=False)`` — a curated static
+    verdict plus an optional ``(HTTP NNN)`` status — pass this gate. Unexpected internal
+    exception strings such as ``Model provider request failed: KeyError`` return ``None`` so
+    internal exception class names or raw text never reach a public surface.
+    """
+    for prefix in (_PROVIDER_REJECTED_MESSAGE, REASONING_CONTROL_REJECTED_MESSAGE):
+        if detail.startswith(prefix) and _HTTP_STATUS_SUFFIX.fullmatch(detail[len(prefix) :]):
+            return detail
+    return None
 
 
 def provider_failure(exc: Exception) -> ProviderContextOverflow | ProviderAttemptFailed:
@@ -57,9 +77,9 @@ def _attempt_detail(exc: BaseException, *, retryable: bool) -> str:
     bad level from a bad question.
     """
     if retryable:
-        verdict = "Model provider is temporarily unavailable"
+        verdict = _PROVIDER_TEMPORARILY_UNAVAILABLE_MESSAGE
     else:
-        verdict = reasoning_control_rejection_message(exc) or "Model provider rejected the request"
+        verdict = reasoning_control_rejection_message(exc) or _PROVIDER_REJECTED_MESSAGE
     return f"{verdict}{_http_suffix(exc)}"
 
 
@@ -102,5 +122,6 @@ def _extract_retry_after_seconds(exc: BaseException) -> float | None:
 __all__ = [
     "REASONING_CONTROL_REJECTED_MESSAGE",
     "provider_failure",
+    "public_provider_rejection_message",
     "reasoning_control_rejection_message",
 ]

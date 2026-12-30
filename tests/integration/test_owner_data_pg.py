@@ -239,7 +239,7 @@ async def independent_residue(conn: Any, owner_id: str) -> dict[str, int]:
         else:
             continue
         count = await conn.fetchval(
-            f'SELECT count(*) FROM "{table}" WHERE {predicate}',  # noqa: S608
+            f'SELECT count(*) FROM "{table}" WHERE {predicate}',
             owner_id,
         )
         if count:

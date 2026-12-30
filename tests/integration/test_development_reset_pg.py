@@ -234,7 +234,7 @@ async def test_workspace_reset_clears_corpus_rows_but_keeps_workspace_identity()
             for table in corpus_tables:
                 await conn.execute(f"CREATE TABLE {table} (workspace TEXT, id TEXT)")
                 await conn.execute(
-                    f"INSERT INTO {table} VALUES ('research', 'r1'), ('other', 'o1')"  # noqa: S608
+                    f"INSERT INTO {table} VALUES ('research', 'r1'), ('other', 'o1')"
                 )
             await conn.execute("CREATE TABLE lightrag_without_workspace (id TEXT)")
             await conn.execute("INSERT INTO lightrag_without_workspace VALUES ('kept')")
@@ -251,7 +251,7 @@ async def test_workspace_reset_clears_corpus_rows_but_keeps_workspace_identity()
 
         async with pool.acquire() as conn:
             for table in corpus_tables:
-                remaining = await conn.fetch(f"SELECT workspace FROM {table}")  # noqa: S608
+                remaining = await conn.fetch(f"SELECT workspace FROM {table}")
                 assert [row["workspace"] for row in remaining] == ["other"]
             assert await conn.fetchval("SELECT count(*) FROM lightrag_without_workspace") == 1
             queued = await conn.fetch("SELECT workspace FROM dlightrag_promotion_jobs")

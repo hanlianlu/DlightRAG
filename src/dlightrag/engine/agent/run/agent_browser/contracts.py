@@ -81,8 +81,8 @@ MAX_DOWNLOADS_PER_CALL = 4
 MAX_DIALOGS_PER_CALL = 20
 #: The most download refusals one call reports; a page that raises more has the rest counted.
 MAX_REFUSALS_PER_CALL = 20
-#: The grammar of a ref: the name one snapshot line prints for an element — ``eN``, or ``fN``
-#: before it for an element in a frame the page holds — which the next call acts on. The
+#: The grammar of a ref: the name one snapshot line prints for an element — ``e<n>``, or
+#: ``f<m>e<n>`` for an element in a frame the page holds — which the next call acts on. The
 #: adapter that prints a ref and the tool that accepts one read it here, so the two cannot
 #: drift apart.
 REF_PATTERN = r"(?:f[0-9]+)?e[0-9]+"

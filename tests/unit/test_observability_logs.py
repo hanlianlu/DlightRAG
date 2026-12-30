@@ -137,7 +137,7 @@ def test_a_record_outside_any_home_directory_keeps_its_whole_path() -> None:
     )
     record.funcName = "execute"
 
-    attributes = otlp_module._log_attributes(record)  # noqa: SLF001 - the renderer under test
+    attributes = otlp_module._log_attributes(record)  # the renderer under test
     assert attributes["code.file.path"] == record.pathname
     assert attributes["code.function.name"] == "answer.execute"
 
@@ -242,7 +242,7 @@ def test_no_endpoint_attaches_no_handler() -> None:
     start_log_export(endpoint=None)
 
     assert logging.getLogger().handlers == before
-    assert otlp_module._log_export is None  # noqa: SLF001 - the process state under test
+    assert otlp_module._log_export is None  # the process state under test
 
 
 class _RecordingExporter(LogRecordExporter):

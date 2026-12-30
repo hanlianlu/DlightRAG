@@ -18,7 +18,7 @@ Operational State spans distinct domain authorities — Runs, Agent Sessions, We
 
 ### 1. Owner-Specific Semantic Operational Adapters
 
-Each domain owner retains a narrow semantic persistence port (`RunStore`, `AgentSessionRepository`, `WebConversationStore`, `MemoryStore`, `WorkspaceCatalog`, etc.) rather than sharing a broad `OperationalBackend` or caller-facing CRUD/transaction interface.
+Each domain owner retains a narrow semantic persistence port (`RunStore`, `AgentSessionRepository`, `WebConversationStore`, `MemoryStore`, `WorkspaceCatalog`, etc.) rather than sharing a broad operational backend or caller-facing CRUD/transaction interface.
 
 - The private composition root selects one coherent Operational Adapter Family (currently PostgreSQL).
 - Cross-owner atomicity is represented exclusively by narrow, purpose-built transaction seams (such as accepting a Web turn and its Run together), keeping database transactions private to concrete Adapters and preserving [ADR 0001](0001-application-engine-adapters-architecture.md)'s dependency DAG.

@@ -135,7 +135,7 @@ forever with `FATAL: bogus data in lock file`, run `make postgres-recover`
 ([Startup recovery](docs/postgresql.md#startup-recovery)).
 
 `.env.mineru` is optional, for overrides and title correction (fill
-`MINERU_TITLE_AIDED_API_KEY`, `_BASE_URL` and `_MODEL`, then `make mineru-title-aided`):
+`MINERU_TITLE_AIDED_API_KEY`, `MINERU_TITLE_AIDED_BASE_URL` and `MINERU_TITLE_AIDED_MODEL`, then `make mineru-title-aided`):
 `cp packages/mineru/.env.example .env.mineru`. Where no background user service can be
 installed, run `make mineru-api` instead
 ([Parser Services](docs/operations.md#parser-services)).

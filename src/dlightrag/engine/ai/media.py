@@ -190,7 +190,7 @@ def image_bytes_to_data_uri(raw: bytes, *, fallback_mime: str | None = None) -> 
             buf = io.BytesIO()
             converted.save(buf, format="JPEG", quality=95, optimize=True)
             return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
-    except Exception:
+    except Exception:  # noqa: BLE001 - bytes Pillow cannot convert go on as they came
         mime = (
             fallback_mime if fallback_mime and fallback_mime.startswith("image/") else "image/png"
         )
@@ -201,7 +201,7 @@ def image_data_uri(value: str) -> str:
     """Build a model-safe image data URI from raw base64 or an existing data URI."""
     try:
         raw, declared_mime = decode_image_base64(value)
-    except Exception:
+    except ValueError:
         return value if value.startswith(_DATA_URI_PREFIX) else f"data:image/png;base64,{value}"
     return image_bytes_to_data_uri(raw, fallback_mime=declared_mime)
 
@@ -227,7 +227,7 @@ def bounded_image_data_uri(
     """
     try:
         raw, _ = decode_image_base64(value)
-    except Exception:
+    except AttributeError, TypeError, ValueError:
         return None
 
     max_bytes = max(1, int(max_bytes))
@@ -284,7 +284,7 @@ def bounded_image_data_uri(
                 if next_size == current.size:
                     break
                 current = current.resize(next_size, Image.Resampling.LANCZOS)
-    except Exception:
+    except Exception:  # noqa: BLE001 - an image Pillow cannot handle is skipped
         return None
     return None
 
@@ -303,7 +303,7 @@ def _has_exif_orientation(image: Image.Image) -> bool:
     """Return whether the image carries a non-trivial EXIF orientation tag."""
     try:
         orientation = image.getexif().get(_EXIF_ORIENTATION_TAG)
-    except Exception:
+    except Exception:  # noqa: BLE001 - a damaged EXIF block reads as no rotation
         return False
     return orientation not in (None, 1)
 

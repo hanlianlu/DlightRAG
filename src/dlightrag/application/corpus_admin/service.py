@@ -496,7 +496,7 @@ class CorpusAdmin:
         try:
             rows = await self._maintenance.list_workspace_records()
             records = [_workspace_record(row) for row in rows]
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the default workspace is listed regardless
             logger.warning("Failed to list workspaces from registry: %s", exc)
             return [default_record]
         if not records:

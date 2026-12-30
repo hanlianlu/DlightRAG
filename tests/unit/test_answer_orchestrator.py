@@ -1540,7 +1540,8 @@ def test_a_new_run_starts_from_what_the_sessions_earlier_runs_activated_and_read
     assert ledger.record.read_to_end() == {("case-skill", card)}
     assert ledger.record.shown == {("case-skill", "c" * 64)}
     # What a Run's own earlier attempts recorded is restored too, after the Session's.
-    assert ledger.loaded_skills() == ("case-skill",)
+    preview = ledger.preview()
+    assert preview is not None and preview.skills == ("case-skill",)
 
 
 def _earlier_run_that_handed_over_and_read(

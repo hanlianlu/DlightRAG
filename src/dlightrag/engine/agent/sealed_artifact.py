@@ -23,7 +23,8 @@ not filename or ledger questions:
   the reader-facing label can follow the fact instead of an older attempt's missing read.
 
 Only a built-in Skill may declare a sealed artifact: its gate is product code the harness runs in
-the serving process, not an owner's or an operator's installed script.
+the serving process, not an owner's or an operator's installed script. So is the script that makes
+the text a reader of the page is given in place of its words (ADR 0138): it is run as the gate is.
 """
 
 from __future__ import annotations
@@ -36,15 +37,26 @@ import sys
 import tempfile
 import zipfile
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-#: The gate is a Skill's own check of a small JSON artifact, not a build. The bound is operational
-#: (a gate that hangs must not hold an attach), not a correctness threshold.
-_GATE_TIMEOUT_SECONDS = 120
+#: A gate or a reader's script reads one small JSON artifact, it builds nothing. The bound is
+#: operational (a script that hangs must not hold an attach), not a correctness threshold.
+_SCRIPT_TIMEOUT_SECONDS = 120
 #: Environment variable carrying the staged HTML page path when an HTML deliverable accompanies a
 #: sealed candidate. Passed out-of-band so 1-argument Skill gates that ignore pages never break.
 SEALED_PAGE_ENV = "SEALED_ARTIFACT_PAGE_PATH"
+
+
+@dataclass(frozen=True, slots=True)
+class Reader[PathT: (str, Path)]:
+    """One reading a sealed page gets: its brief and, where the reader is not given the page's
+    words, the script whose output it is given instead (ADR 0138). A declaration names both
+    relative to the Skill (``str``); the harness's contract holds the files (``Path``).
+    """
+
+    brief: PathT
+    reads: PathT | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,15 +66,14 @@ class SealedArtifact:
     ``name`` is a plain file name, not a path: an Artifact under it (or a zip member under it) is a
     candidate for the gate. ``gate`` is the absolute path of the Skill's read-only gate script,
     already checked to be a file inside the Skill directory at discovery. The harness runs it; it
-    does not read the Skill's documents to decide what sealed means. ``readers`` are the absolute
-    paths of the briefs a page delivered with such an artifact is read against (ADR 0138), where the
-    Skill declares any.
+    does not read the Skill's documents to decide what sealed means. ``readers`` are the readings a
+    page delivered with such an artifact gets (ADR 0138), where the Skill declares any.
     """
 
     skill: str
     name: str
     gate: Path
-    readers: tuple[Path, ...] = ()
+    readers: tuple[Reader[Path], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +86,8 @@ class SealedVerdict:
     claimed: bool
     sealed: bool
     reasons: tuple[str, ...] = ()
+    #: The bytes the gate judged: the Artifact's own, or those of the zip member under the name.
+    payload: bytes = field(default=b"", repr=False)
 
     def refusal(self) -> str:
         """The ToolResult text a refused attach carries: the reasons, and what to do next."""
@@ -116,7 +129,12 @@ def contracts(metadata: Iterable[object]) -> tuple[SealedArtifact, ...]:
                 skill=str(getattr(skill, "name", "?")),
                 name=name,
                 gate=root / gate,
-                readers=tuple(root / reader for reader in readers),
+                readers=tuple(
+                    Reader(
+                        root / reader.brief, None if reader.reads is None else root / reader.reads
+                    )
+                    for reader in readers
+                ),
             )
         )
     return tuple(found)
@@ -249,22 +267,23 @@ def _gate_result(stdout: str) -> _GateReport:
     return _GateReport(claimed=True, sealed=False, reasons=(_MALFORMED,))
 
 
-def _run_gate(
-    contract: SealedArtifact, payload: bytes, *, page_bytes: bytes | None = None
-) -> _GateReport:
-    """Run one Skill gate over one candidate payload; every failure is a refusal, never a pass.
+def _run_script(
+    script: Path, name: str, payload: bytes, *, page_bytes: bytes | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run one built-in Skill script over a temporary copy of ``payload`` under the file ``name``.
 
     When an HTML deliverable is attached alongside the candidate, ``page_bytes`` is staged in an
     isolated sibling directory and passed via :data:`SEALED_PAGE_ENV` (never as an extra CLI flag)
     so gates that bind the rendered page's digest can catch post-seal edits without breaking 1-arg
-    Skill gates or colliding with ``contract.name``.
+    Skill gates or colliding with ``name``. Raises ``subprocess.TimeoutExpired`` or ``OSError``
+    where the script did not run to its end.
     """
     with tempfile.TemporaryDirectory(prefix="dlight-sealed-") as directory:
         artifact_dir = Path(directory) / "artifact"
         artifact_dir.mkdir()
-        target = artifact_dir / contract.name
+        target = artifact_dir / name
         target.write_bytes(payload)
-        argv = [sys.executable, str(contract.gate), str(target)]
+        argv = [sys.executable, str(script), str(target)]
         env = {
             "PATH": os.environ.get("PATH", ""),
             "HOME": directory,
@@ -277,38 +296,64 @@ def _run_gate(
             page_target = page_dir / "page.html"
             page_target.write_bytes(page_bytes)
             env[SEALED_PAGE_ENV] = str(page_target)
-        try:
-            # A fixed program from the built-in Skill's own root, executed by path with no shell:
-            # the declaration is checked at discovery, and the payload is a file in a private
-            # temporary directory, never a command string.
-            completed = subprocess.run(  # noqa: S603
-                argv,
-                cwd=str(artifact_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=_GATE_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return _GateReport(
-                claimed=True,
-                sealed=False,
-                reasons=("the gate did not finish within the operational bound",),
-            )
-        except OSError as exc:
-            return _GateReport(
-                claimed=True,
-                sealed=False,
-                reasons=(f"the gate could not be run: {exc.strerror or exc}",),
-            )
+        # A fixed program from the built-in Skill's own root, executed by path with no shell:
+        # the declaration is checked at discovery, and the payload is a file in a private
+        # temporary directory, never a command string.
+        return subprocess.run(  # noqa: S603
+            argv,
+            cwd=str(artifact_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=_SCRIPT_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+
+def _last_error_line(completed: subprocess.CompletedProcess[str]) -> str:
+    return (completed.stderr.strip().splitlines() or ["no output"])[-1]
+
+
+def run_reading_script(script: Path, name: str, payload: bytes) -> str:
+    """What a reader's script prints of the sealed artifact ``payload``, which it finds under the
+    file ``name``. Raises where it failed or printed nothing.
+    """
+    completed = _run_script(script, name, payload)
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"{script.name} exited {completed.returncode}: {_last_error_line(completed)}"
+        )
+    printed = completed.stdout.strip()
+    if not printed:
+        raise RuntimeError(f"{script.name} printed nothing")
+    return printed
+
+
+def _run_gate(
+    contract: SealedArtifact, payload: bytes, *, page_bytes: bytes | None = None
+) -> _GateReport:
+    """Run one Skill gate over one candidate payload; every failure is a refusal, never a pass."""
+    try:
+        completed = _run_script(contract.gate, contract.name, payload, page_bytes=page_bytes)
+    except subprocess.TimeoutExpired:
+        return _GateReport(
+            claimed=True,
+            sealed=False,
+            reasons=("the gate did not finish within the operational bound",),
+        )
+    except OSError as exc:
+        return _GateReport(
+            claimed=True,
+            sealed=False,
+            reasons=(f"the gate could not be run: {exc.strerror or exc}",),
+        )
     report = _gate_result(completed.stdout)
     if report.claimed and completed.returncode != 0 and not report.reasons:
-        tail = completed.stderr.strip().splitlines()[-1:] or ["no output"]
         report = _GateReport(
             claimed=True,
             sealed=False,
-            reasons=(f"the gate exited {completed.returncode}: {tail[0]}",),
+            reasons=(f"the gate exited {completed.returncode}: {_last_error_line(completed)}",),
         )
     elif not report.claimed and completed.returncode != 0:
         # An ordinary file is not a refusal; a gate that says "ordinary" and then fails is broken.
@@ -410,6 +455,7 @@ def attest_bytes(
                 claimed=report.claimed,
                 sealed=report.sealed,
                 reasons=report.reasons,
+                payload=claim.payloads[0],
             )
         )
     claims = [verdict for verdict in verdicts if verdict.claimed]
@@ -425,9 +471,11 @@ __all__ = [
     "CHANGED",
     "SEALED_PAGE_ENV",
     "UNREADABLE",
+    "Reader",
     "SealedArtifact",
     "SealedVerdict",
     "attest_bytes",
     "attest_refused",
     "contracts",
+    "run_reading_script",
 ]

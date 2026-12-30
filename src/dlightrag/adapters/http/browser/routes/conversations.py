@@ -49,6 +49,7 @@ from dlightrag.adapters.http.browser.deps import (
     get_web_conversation_service,
     request_reader,
 )
+from dlightrag.adapters.http.browser.etag import etag_matches
 from dlightrag.adapters.http.browser.run_resources import image_rewrites
 from dlightrag.agent_modules.goals.goal import GoalError
 from dlightrag.application.access.control import AccessAction
@@ -689,13 +690,18 @@ async def read_conversation_agentspace_snapshot_file(
     if item is None:
         raise HTTPException(status_code=404, detail="Workspace file not found")
     etag = f'"{item.content_digest[:16]}-{reader.tag}-{"dl" if download else "pv"}"'
-    if request.headers.get("if-none-match") == etag:
+    if etag_matches(request.headers.getlist("if-none-match"), etag):
         return Response(
             status_code=status.HTTP_304_NOT_MODIFIED,
-            headers={"ETag": etag, "Cache-Control": "private, no-cache"},
+            headers={
+                "ETag": etag,
+                "Cache-Control": "private, no-cache",
+                "Vary": "Accept-Encoding",
+            },
         )
     headers: dict[str, str] = {
         "Cache-Control": "private, no-cache",
+        "Vary": "Accept-Encoding",
         "ETag": etag,
         "X-Content-Type-Options": "nosniff",
         "X-Agentspace-Media-Type": item.media_type,

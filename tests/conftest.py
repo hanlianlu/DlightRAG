@@ -284,7 +284,7 @@ _SESSION.setenv("HOME", str(_SESSION_HOME))
 _hide_operator_inputs(_SESSION)
 
 
-def pytest_unconfigure(config: pytest.Config) -> None:  # noqa: ARG001
+def pytest_unconfigure(config: pytest.Config) -> None:
     _SESSION.undo()
     shutil.rmtree(_SESSION_HOME, ignore_errors=True)
 

@@ -102,8 +102,8 @@ The batch limits, context, sweep and backoff are in
 - **Rendered accounting and reserve**: Each line displays kind, UTC hour (`updated_at` else
   `created_at`), optional scope (`(experience for <scope>, time)`), and optional `owner said: "…"` quote;
   budget counts full rendered overhead (`RECALL_LINE_OVERHEAD = 34`, `RECALL_QUOTE_OVERHEAD = 17`,
-  `RECALL_SCOPE_OVERHEAD = 5`). Injected after the request as non-authoritative user context
-  (`standing_memory_message`). Acceptance reserves the worst-case CJK block (`reserved_auto_recall_text`)
+  `RECALL_SCOPE_OVERHEAD = 5`). Folded into the Run's `<run_context>` on its own request, as
+  non-authoritative user context. Acceptance reserves the worst-case CJK block (`reserved_auto_recall_text`)
   whenever memory is enabled.
 
 ### 5. Skill-Scoped Experiences

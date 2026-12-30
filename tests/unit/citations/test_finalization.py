@@ -113,7 +113,7 @@ class TestFinalizeAnswer:
         calls = 0
         original = indexer_module.CitationIndexer.build_index
 
-        def counted(self, contexts):  # noqa: ANN001, ANN202
+        def counted(self, contexts):
             nonlocal calls
             calls += 1
             return original(self, contexts)

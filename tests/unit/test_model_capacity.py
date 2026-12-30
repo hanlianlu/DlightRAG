@@ -339,9 +339,8 @@ def test_operator_overlay_cannot_declare_reasoning_without_an_output_cap() -> No
 def test_input_ceiling_carries_no_estimator_safety_margin() -> None:
     """Pin the post-removal arithmetic so a safety margin cannot creep back.
 
-    The deleted ``safety_reserve_tokens`` was 1024 tokens against an estimator
-    that undercounts real content by a median of 8%, so it never absorbed the
-    error it was named for. Its absence is load-bearing: these numbers are the
+    A fixed margin never absorbs the error of an estimator that undercounts real
+    content by a median of 8%. Its absence is load-bearing: these numbers are the
     input ceilings the compaction trigger and the output allowance derive from.
     """
     policy = ContextPolicy()

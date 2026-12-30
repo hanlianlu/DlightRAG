@@ -21,6 +21,7 @@ from dlightrag.application.notices.model import (
     NoticeDraft,
     NoticeRecord,
     Reader,
+    TargetKind,
     Unread,
 )
 
@@ -82,6 +83,17 @@ class NoticeStore(Protocol):
         """Resolve the audience's open Notice of ``key``; whether there was one."""
         ...
 
+    async def resolve_target(
+        self,
+        audience: Audience,
+        kind: TargetKind,
+        refs: Collection[str] | None = None,
+    ) -> int:
+        """Resolve every open Notice of ``audience`` targeting ``kind`` (and one of ``refs``, or
+        every ref of that kind when ``refs`` is ``None``), clearing the dead target on each
+        matching Notice."""
+        ...
+
     async def resolve_absent(
         self,
         notice_type: str,
@@ -122,6 +134,19 @@ class NoticeStore(Protocol):
     ) -> None:
         """Mark every open Notice of these types the reader sees, opened no later than
         ``up_to_seq``, as read: one opened since the reader's listing is not marked unseen."""
+        ...
+
+    async def mark_target_read(
+        self,
+        reader: Reader,
+        *,
+        types: Collection[str],
+        ending_types: Collection[str],
+        kind: TargetKind,
+        ref: str,
+    ) -> int:
+        """Mark every open Notice of ``types`` targeting ``(kind, ref)`` visible to ``reader``
+        as read, resolving those whose type is in ``ending_types``; returns the count marked."""
         ...
 
     async def sweep(self, *, types: Collection[str], retention: timedelta, cap: int) -> int:

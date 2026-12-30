@@ -15,6 +15,7 @@ from dlightrag.application.notices.model import (
     NoticeDraft,
     NoticeRecord,
     Reader,
+    TargetKind,
     Unread,
 )
 from dlightrag.application.notices.store import Refusal, Standing, Write
@@ -27,6 +28,9 @@ class RecordingSink:
 
     raised: list[NoticeDraft] = field(default_factory=list)
     resolved: list[tuple[Audience, str]] = field(default_factory=list)
+    resolved_targets: list[tuple[Audience, TargetKind, tuple[str, ...] | None]] = field(
+        default_factory=list
+    )
     reconciled: list[tuple[str, list[NoticeDraft]]] = field(default_factory=list)
     #: Tell the sink to fail the way a broken one would; a producer must not care.
     fails: bool = False
@@ -40,6 +44,16 @@ class RecordingSink:
         if self.fails:
             raise RuntimeError("the sink is broken")
         self.resolved.append((audience, key))
+
+    async def resolve_target(
+        self,
+        audience: Audience,
+        kind: TargetKind,
+        refs: Collection[str] | None = None,
+    ) -> None:
+        if self.fails:
+            raise RuntimeError("the sink is broken")
+        self.resolved_targets.append((audience, kind, None if refs is None else tuple(refs)))
 
     async def reconcile(
         self, notice_type: str, read: Callable[[], Awaitable[Sequence[NoticeDraft]]]
@@ -135,6 +149,30 @@ class FakeNoticeStore:
             self.notices[notice.notice_id] = replace(notice, resolved_at=self._clock.now)
         return bool(found)
 
+    async def resolve_target(
+        self,
+        audience: Audience,
+        kind: TargetKind,
+        refs: Collection[str] | None = None,
+    ) -> int:
+        if refs is not None and not refs:
+            return 0
+        allowed = None if refs is None else set(refs)
+        resolved = 0
+        for notice_id, notice in list(self.notices.items()):
+            if notice.audience != audience or notice.target is None:
+                continue
+            if notice.target.kind is not kind:
+                continue
+            if allowed is not None and notice.target.ref not in allowed:
+                continue
+            if notice.is_open:
+                self.notices[notice_id] = replace(notice, resolved_at=self._clock.now, target=None)
+                resolved += 1
+            else:
+                self.notices[notice_id] = replace(notice, target=None)
+        return resolved
+
     async def resolve_absent(
         self,
         notice_type: str,
@@ -208,6 +246,36 @@ class FakeNoticeStore:
         for n in self.notices.values():
             if reader.sees(n) and n.type in types and n.is_open and n.opened_seq <= up_to_seq:
                 self.reads[(n.notice_id, reader.owner_id)] = self._clock.now
+
+    async def mark_target_read(
+        self,
+        reader: Reader,
+        *,
+        types: Collection[str],
+        ending_types: Collection[str],
+        kind: TargetKind,
+        ref: str,
+    ) -> int:
+        ending = set(ending_types)
+        marked = 0
+        for notice_id, n in list(self.notices.items()):
+            if (
+                not reader.sees(n)
+                or n.type not in types
+                or not n.is_open
+                or n.target is None
+                or n.target.kind is not kind
+                or n.target.ref != ref
+            ):
+                continue
+            if not self._read(reader, n):
+                self.reads[(notice_id, reader.owner_id)] = self._clock.now
+                marked += 1
+            if n.type in ending:
+                self.notices[notice_id] = replace(
+                    n, resolved_at=self._clock.now, resolved_by=reader.owner_id
+                )
+        return marked
 
     async def sweep(self, *, types: Collection[str], retention: timedelta, cap: int) -> int:
         for n in [

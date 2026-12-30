@@ -85,7 +85,6 @@ from dlightrag.engine.agent.tools.contracts import (
 )
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.runtime.blob_chunks import BLOB_CHUNK_BYTES, plan_blob
-from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.policy import (
     MAX_RECLAIMS_WITHOUT_PROGRESS,
     RUN_ABANDONED_ERROR_KIND,
@@ -112,6 +111,7 @@ from dlightrag.engine.runtime.settlements import (
 from tests.support.in_memory_session_repository import RecordingAgentSessionRepository
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
 from tests.support.reader_gate import reader_of
+from tests.support.run_session import run_session
 from tests.support.session_turns import commit_turn
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -1778,11 +1778,9 @@ async def test_the_images_a_run_attached_are_the_rows_its_answer_may_place(pool)
     )
     assert isinstance(outcome, TransactionCommit)
     runs = await _store(pool)
-    run = SimpleNamespace(owner_id=_OWNER, run_id=claimed.run.run_id)
+    run = run_session(owner_id=_OWNER, run_id=claimed.run.run_id)
 
-    held = await hold_placed_images(
-        runs, cast(RunSession, run), {"res-view-held", "res-web-image"}, lineage=None
-    )
+    held = await hold_placed_images(runs, run, {"res-view-held", "res-web-image"}, lineage=None)
 
     assert held == {"res-view-held"}
     served = await runs.read_run_resource_row(

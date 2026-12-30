@@ -112,7 +112,7 @@ def test_the_citation_syntax_is_a_plugin_the_grammar_is_given() -> None:
     from dlightrag.engine.evidence.citations.syntax import citation_markdown
     from dlightrag.engine.markdown.grammar import markdown_parser
 
-    def citations(parser) -> list[str]:  # noqa: ANN001
+    def citations(parser) -> list[str]:
         return [
             token.type
             for block in parser.parse("Revenue grew [1-2].")

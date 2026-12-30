@@ -176,7 +176,7 @@ async def test_grouped_hydration_batches_docs_indexes_and_survivor_images(
     real_index_loader = provenance_module._load_sidecar_artifact_index
     real_image_loader = provenance_module._image_payload_from_path
 
-    def _observe_job(counter: Counter[Path], path: Path, work):  # noqa: ANN001, ANN202
+    def _observe_job(counter: Counter[Path], path: Path, work):
         nonlocal active_jobs, max_active_jobs
         with lock:
             counter[path.resolve()] += 1
@@ -189,10 +189,10 @@ async def test_grouped_hydration_batches_docs_indexes_and_survivor_images(
             with lock:
                 active_jobs -= 1
 
-    def _load_index(path: Path):  # noqa: ANN202
+    def _load_index(path: Path):
         return _observe_job(load_counts, path, real_index_loader)
 
-    def _load_image(path: Path):  # noqa: ANN202
+    def _load_image(path: Path):
         return _observe_job(image_reads, path, real_image_loader)
 
     monkeypatch.setattr(provenance_module, "_load_sidecar_artifact_index", _load_index)

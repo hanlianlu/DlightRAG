@@ -59,7 +59,7 @@ async def areset(
     try:
         cancelled = await shutdown_lightrag_worker_pools(lightrag)
         stats["pending_tasks_cancelled"] = cancelled
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported; the next phase still runs
         errors.append(f"Phase 0 (cancel tasks): {exc}")
         logger.warning("areset Phase 0 failed: %s", exc)
 
@@ -91,7 +91,7 @@ async def areset(
                 if isinstance(outcome, dict) and outcome.get("status") == "error":
                     raise RuntimeError(str(outcome.get("message") or "drop reported an error"))
                 stats["lightrag_storages_dropped"] += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - reported; the next store is still dropped
                 drop_failed = True
                 errors.append(f"Phase 1 ({attr}): {exc}")
                 logger.warning("areset Phase 1 failed for %s: %s", attr, exc)
@@ -100,7 +100,7 @@ async def areset(
         if not drop_failed:
             try:
                 await delete_workspace_configuration(lr.configuration_storage, lr.workspace)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - reported; the next phase still runs
                 errors.append(f"Phase 1 (configuration): {exc}")
                 logger.warning("areset Phase 1 failed for the workspace configuration: %s", exc)
 
@@ -109,7 +109,7 @@ async def areset(
         try:
             await metadata_index.clear()
             stats["domain_stores_dropped"].append("metadata_index")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - reported; the next phase still runs
             errors.append(f"Phase 2 (metadata_index): {exc}")
             logger.warning("areset Phase 2 failed for metadata_index: %s", exc)
 
@@ -117,7 +117,7 @@ async def areset(
     try:
         orphans = await maintenance.clean_orphan_rows(workspace)
         stats["orphan_tables_cleaned"] = orphans
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported; the next phase still runs
         errors.append(f"Phase 3 (orphan tables): {exc}")
         logger.warning("areset Phase 3 failed: %s", exc)
 
@@ -130,7 +130,7 @@ async def areset(
         stats["local_files_removed"] = await asyncio.to_thread(
             _reset_workspace_input, input_root, workspace
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported with the other phases
         errors.append(f"Phase 4 (filesystem): {exc}")
         logger.warning("areset Phase 4 failed: %s", safe_log_text(exc))
 

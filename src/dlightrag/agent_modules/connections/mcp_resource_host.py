@@ -20,6 +20,7 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
     ToolRuntime,
 )
+from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
 
 
 class RunMcpResourceHost:
@@ -106,7 +107,9 @@ class RunMcpResourceHost:
             )
         try:
             return await operation(connection_id)
-        except Exception:
+        except RunCancellationObserved, LeaseLostError:
+            raise
+        except Exception:  # noqa: BLE001 - the port's errors are not a Module's to name
             # The port's failures are already safe product copy; never re-raise remote text
             # or foreign diagnostics into the model-visible result.
             return ToolResult.text(

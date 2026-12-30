@@ -2,8 +2,10 @@
 """Agent Accounts: the identities an Agent registers on third-party sites (ADR 0032).
 
 DlightRAG makes each account's password, seals it under the deployment key ring, and fills it
-into a page by reference, so a password is never in model context. A parent Agent Session's
-accounts persist for its owner; a Child's last for its Run and live only in this process.
+into a page by reference, so the model is never handed it. What a page or a mail yields has the
+password's exact string masked (``passwords.py``): a page that rewrites it on purpose is not
+caught. A parent Agent Session's accounts persist for its owner; a Child's last for its Run and
+live only in this process.
 """
 
 from __future__ import annotations

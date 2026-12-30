@@ -1,9 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """macOS launchd user agent for the MinerU sidecar.
 
-The artifacts and command sequences match the shell manager this replaces
-(``launch_agent.sh``): same label, same plist keys, same log paths, and the same
-retry around ``bootstrap``, because ``bootout`` returns before the old job has
+``bootstrap`` is retried, because ``bootout`` returns before the old job has
 finished tearing down and re-installing over a running agent otherwise fails with
 "5: Input/output error".
 """

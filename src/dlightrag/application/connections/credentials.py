@@ -85,7 +85,7 @@ def credential_transport(secret: SecretStr, *, authentication: str) -> Credentia
     try:
         raw = json.loads(secret.get_secret_value())
         header, prefix = raw["header"], raw["prefix"]
-    except Exception:
+    except KeyError, TypeError, ValueError:
         raise ConnectionsError("Credential needs authorization", 401) from None
     if credential_header_problem(header, prefix) is not None:
         raise ConnectionsError("Credential needs authorization", 401)
@@ -122,9 +122,7 @@ def credential_token(secret: SecretStr, *, authentication: str) -> SecretStr:
         ):
             raise ValueError
         return SecretStr(token)
-    except ConnectionsError:
-        raise
-    except Exception:
+    except AttributeError, KeyError, TypeError, ValueError:
         message = (
             "Credential needs authorization"
             if authentication == "header"

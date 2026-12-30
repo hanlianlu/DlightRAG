@@ -136,6 +136,31 @@ async def test_deleting_a_schedule_resolves_what_it_told_and_a_missing_one_resol
         (AUDIENCE, SCHEDULE_CHECK_SET.key(schedule.schedule_id)),
         (AUDIENCE, SCHEDULE_CHECK_CAPPED.key(schedule.schedule_id)),
     ]
+    from dlightrag.application.notices.model import TargetKind
+
+    assert sink.resolved_targets == [(AUDIENCE, TargetKind.SCHEDULE, (schedule.schedule_id,))]
+
+
+async def test_deleting_a_schedule_canonicalizes_uppercase_uuid_for_notice_resolution() -> None:
+    import uuid
+    from unittest.mock import AsyncMock
+
+    from dlightrag.application.notices.model import TargetKind
+
+    sink = RecordingSink()
+    store = AsyncMock()
+    store.delete.return_value = True
+    service = ScheduleService(
+        store=store,
+        firer=cast(Any, None),
+        settings=SchedulesSettings(),
+        clock=Clock(NOW),
+        notices=sink,
+    )
+    canonical = str(uuid.uuid7())
+    assert await service.delete(DAVE, canonical.upper()) is True
+    assert sink.resolved_targets == [(AUDIENCE, TargetKind.SCHEDULE, (canonical,))]
+    assert (AUDIENCE, SCHEDULE_PAUSED.key(canonical)) in sink.resolved
 
 
 async def test_a_sink_that_cannot_resolve_never_fails_a_resume_or_a_delete() -> None:

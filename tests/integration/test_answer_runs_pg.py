@@ -99,7 +99,7 @@ _ABANDONED_ERROR_MESSAGE = "Run exceeded its reclaim-without-progress bound."
 
 
 def _blob_store(store: PGRunStore) -> PGRunBlobStore:
-    pool = store._operation_pool  # noqa: SLF001 - bind the separate blob seam in tests
+    pool = store._operation_pool  # bind the separate blob seam in tests
     assert pool is not None
     return PGRunBlobStore(pool=pool)
 
@@ -3932,9 +3932,9 @@ class TestAgentControlsAndChildren:
 
                 return _Ctx()
 
-        original_pool = store._operation_pool  # noqa: SLF001
+        original_pool = store._operation_pool
         counting = _CountingPool(original_pool)
-        store._operation_pool = counting  # noqa: SLF001
+        store._operation_pool = counting
         try:
             waiters = [
                 asyncio.create_task(
@@ -3967,7 +3967,7 @@ class TestAgentControlsAndChildren:
                 await asyncio.sleep(0.01)
             assert counting.held == 0
         finally:
-            store._operation_pool = original_pool  # noqa: SLF001
+            store._operation_pool = original_pool
         assert [row["reply"] for row in woke] == ["reply 0", "reply 1"]
 
     async def test_expire_child_guidance_false_after_reply_or_cancel_is_not_lease_loss(

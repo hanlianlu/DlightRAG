@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 
 import {expect} from '@esm-bundle/chai';
-import {modalResult} from './modal.ts';
+import {modalResult, showOwnedModal} from './modal.ts';
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -58,4 +58,47 @@ it('is answered by the close it was asked for, even when the browser delivers an
   answer('discard');
 
   expect(await second).to.equal('discard');
+});
+
+it('dismisses on a direct scrim click when opted in, but ignores clicks inside and drag-out selections', async () => {
+  const {owner, dialog} = question();
+  const form = dialog.querySelector('form')!;
+  const asked = modalResult(owner, dialog, () => undefined, undefined, {onScrimDismiss: true});
+
+  // Dragging from inside the frame out onto the backdrop must not close the dialog.
+  form.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+  dialog.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+  expect(dialog.open).to.equal(true);
+
+  // Clicking directly on the scrim closes and settles the modal.
+  dialog.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+  dialog.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+  expect(await asked).to.equal('');
+  expect(dialog.open).to.equal(false);
+});
+
+it('supports a guarded onScrimDismiss callback on showOwnedModal without leaking listeners', () => {
+  const {owner, dialog} = question();
+  let calls = 0;
+  showOwnedModal(owner, dialog, {
+    onScrimDismiss: () => {
+      calls += 1;
+      if (calls >= 2) dialog.close();
+    },
+  });
+
+  dialog.click();
+  expect(calls).to.equal(1);
+  expect(dialog.open).to.equal(true);
+
+  dialog.click();
+  expect(calls).to.equal(2);
+  expect(dialog.open).to.equal(false);
+
+  // Reopening without onScrimDismiss must not retain the prior listener.
+  showOwnedModal(owner, dialog);
+  dialog.click();
+  expect(calls).to.equal(2);
+  expect(dialog.open).to.equal(true);
+  dialog.close();
 });

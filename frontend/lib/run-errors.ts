@@ -8,7 +8,7 @@
  * dynamic payloads (filenames, limits) keep the server message so
  * no detail is lost. Unknown kinds and unmapped payloads fall back to the
  * server message, then to the localized generic failure copy.
- * tests/unit/test_run_error_kind_vocabulary.py locks the keys to the server.
+ * tests/contracts/test_run_error_kind_vocabulary.py locks the keys to the server.
  *
  * Every function here returns the source and its catalog id together, so a view
  * can hold the copy and a component applies the words with `localizedText` when it

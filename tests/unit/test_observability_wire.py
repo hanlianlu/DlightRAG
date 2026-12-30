@@ -8,6 +8,7 @@ them. Only the network leg is the test's: the exporter is the product's.
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from typing import Any, get_args
@@ -30,7 +31,7 @@ from dlightrag.engine.ai.contracts import ChatProvider
 from dlightrag.engine.ai.providers.base import provider_usage_buckets, usage_to_dict
 from dlightrag.engine.ai.settings import EmbeddingProvider
 from dlightrag.engine.ai.telemetry import SPAN_TYPES
-from tests.unit.conftest import OtlpExport
+from tests.unit.conftest import OtlpExport, OtlpLogs
 
 
 def test_an_observation_opened_in_a_request_is_a_root_and_no_framework_span_is_exported(
@@ -253,7 +254,7 @@ def test_every_provider_the_app_can_produce_is_rendered_for_the_registry() -> No
     from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 
     registry = {member.value for member in gen_ai_attributes.GenAiProviderNameValues}
-    table = otlp_module._GEN_AI_PROVIDERS  # noqa: SLF001
+    table = otlp_module._GEN_AI_PROVIDERS
     providers = _app_provider_literals()
 
     assert set(table) == providers
@@ -378,10 +379,9 @@ async def test_a_cancellation_is_not_an_error(otlp_export: OtlpExport) -> None:
 def test_every_convention_key_the_exporter_writes_is_the_registry_s_own() -> None:
     """The names are checked against the installed registry, not against this suite.
 
-    The defect this holds out was self-consistency: the exporter, its tests, and the
-    documents all agreed on `gen_ai.usage.input_cached_tokens`, a key that exists in
-    no OpenTelemetry revision, and on `code.filepath`/`code.lineno`, which the
-    registry had already replaced. Comparing the constants to the registry's own
+    The defect this holds out is self-consistency: an exporter, its tests and the
+    documents agreeing on a key that exists in no OpenTelemetry revision, or on one
+    the registry has replaced (`code.filepath`, `code.lineno`). Comparing the constants to the registry's own
     strings is the only check that cannot go stale in the same direction.
 
     The registry publishes its stable names under ``opentelemetry.semconv.attributes``
@@ -412,8 +412,8 @@ def test_every_convention_key_the_exporter_writes_is_the_registry_s_own() -> Non
     assert otlp_module.ERROR_TYPE == error_attributes.ERROR_TYPE
 
     # The stable code names, and the deprecated ones are absent from what we emit.
-    assert otlp_module._CODE_FILE_PATH == code_attributes.CODE_FILE_PATH  # noqa: SLF001
-    assert otlp_module._CODE_LINE_NUMBER == code_attributes.CODE_LINE_NUMBER  # noqa: SLF001
+    assert otlp_module._CODE_FILE_PATH == code_attributes.CODE_FILE_PATH
+    assert otlp_module._CODE_LINE_NUMBER == code_attributes.CODE_LINE_NUMBER
     # The deprecated names the registry still carries, against the exporter's whole
     # stated vocabulary rather than against one constant: the assertion this replaces
     # compared the cache-read key to two code-location constants and a literal, which
@@ -619,7 +619,7 @@ async def test_a_failed_initialization_installs_no_op_telemetry(
     try:
         # Nothing was installed, so this is a no-op telemetry: the call is legal
         # and the update goes nowhere.
-        assert otlp_module._installed is None  # noqa: SLF001 - the process state under test
+        assert otlp_module._installed is None  # the process state under test
         async with telemetry.observe("run-answer") as observation:
             observation.update(output={"answer": "ok"})
     finally:
@@ -631,7 +631,7 @@ def test_no_endpoint_is_an_explicit_no_op(caplog: pytest.LogCaptureFixture) -> N
     with caplog.at_level(logging.INFO, logger="dlightrag_observability.otlp"):
         start_telemetry(span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets, endpoint=None)
     try:
-        assert otlp_module._installed is None  # noqa: SLF001 - the process state under test
+        assert otlp_module._installed is None  # the process state under test
         assert [record.getMessage() for record in caplog.records] == [
             "OTLP tracing off (no endpoint configured)"
         ]
@@ -653,7 +653,7 @@ async def test_a_second_start_keeps_the_first_provider_instead_of_leaking_it() -
         span_exporter=first,
     )
     try:
-        installed = otlp_module._installed  # noqa: SLF001 - the process state under test
+        installed = otlp_module._installed  # the process state under test
         assert installed is not None
         telemetry = start_telemetry(
             span_types=SPAN_TYPES,
@@ -663,7 +663,7 @@ async def test_a_second_start_keeps_the_first_provider_instead_of_leaking_it() -
         )
         # A call that asks for no export does not uninstall the one that is running either.
         start_telemetry(span_types=SPAN_TYPES, usage_buckets=provider_usage_buckets, endpoint=None)
-        assert otlp_module._installed is installed  # noqa: SLF001
+        assert otlp_module._installed is installed
         async with telemetry.observe("run-answer"):
             pass
         assert len(first.get_finished_spans()) == 1
@@ -744,3 +744,39 @@ def test_request_id_middleware_binds_traceparent_only_for_web_api_routes(
     assert len(spans["run-answer"].links) == 1
     assert spans["run-answer"].links[0].context.trace_id == int(trace_hex, 16)
     assert spans["run-retrieval"].links == ()
+
+
+async def test_text_the_wire_cannot_encode_is_escaped_and_never_raises(
+    otlp_export: OtlpExport, start_otlp_logs: Callable[..., OtlpLogs]
+) -> None:
+    """A lone surrogate is a string Python holds and UTF-8 has no form for: a model's cut answer
+    or a file name read with ``surrogateescape`` carries one, and one in a span fails its batch."""
+    logs = start_otlp_logs()
+    broken = "a\ud800b"
+
+    with otlp_export.telemetry.trace(session_id=broken, user_id=broken):
+        async with otlp_export.telemetry.observe(
+            "execute-agent-tool",
+            model=broken,
+            tool=broken,
+            input={broken: broken, "cwd": f"/home/operator/{broken}"},
+        ) as observation:
+            observation.update(level="ERROR", status_message=broken, output=[broken])
+            # Handed to the export's own handler: pytest sends what it captures between its
+            # processes, which cannot carry this text either.
+            (handler,) = (
+                h for h in logging.getLogger().handlers if isinstance(h, otlp_module._LogHandler)
+            )
+            record = {"name": "dlightrag.test", "levelno": logging.WARNING, "msg": broken}
+            handler.handle(logging.makeLogRecord({**record, "detail": {broken: broken}}))
+
+    (span,) = otlp_export.spans()
+    (record,) = logs.records()
+    exported = [
+        otlp_export.attributes(span),
+        span.status.description,
+        logs.body(record),
+        dict(logs.attributes(record)),
+    ]
+    json.dumps(exported, ensure_ascii=False, default=list).encode("utf-8")
+    assert otlp_export.payload(span, "dlightrag.input")["a\\ud800b"] == "a\\ud800b"

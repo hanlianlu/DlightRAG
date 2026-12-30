@@ -301,7 +301,7 @@ async def test_a_connection_that_ends_while_the_checks_run_is_refused_inside_the
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     deployment = await Deployment().start()
-    checked = deployment.admin._live_checks  # noqa: SLF001 - the one moment between steps 4 and the commit
+    checked = deployment.admin._live_checks  # the one moment between steps 4 and the commit
 
     async def retire_meanwhile(*args: Any, **kwargs: Any) -> Any:
         result = await checked(*args, **kwargs)
@@ -432,7 +432,7 @@ async def test_delete_revision_removes_unused_evicts_cache_and_refuses_head_or_p
     await deployment.admin.publish(second, expected_revision=first.revision, actor="admin")
     # Warm the process cache with the older revision to confirm eviction on delete.
     await deployment.registry.at(first.revision)
-    assert first.revision in deployment.registry._revisions  # noqa: SLF001
+    assert first.revision in deployment.registry._revisions
 
     # Active head cannot be deleted.
     with pytest.raises(ModelBindingsRevisionInUseError) as head_err:
@@ -451,7 +451,7 @@ async def test_delete_revision_removes_unused_evicts_cache_and_refuses_head_or_p
     deleted = await deployment.admin.delete_revision(first.revision, actor="cleaner")
     assert deleted == first.revision
     assert first.revision not in deployment.bindings_store.published
-    assert first.revision not in deployment.registry._revisions  # noqa: SLF001
+    assert first.revision not in deployment.registry._revisions
     entry = deployment.bindings_store.audit[-1]
     assert (entry.action, entry.actor, entry.from_revision, entry.to_revision) == (
         "delete",

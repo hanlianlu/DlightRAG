@@ -778,7 +778,7 @@ class AgentSessionRuntime[HostDeltaT]:
                     kind="payload_unrepresentable",
                     detail=exc.detail,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - any fault ends the Operation as failed
                 refreshed = await self.restore(
                     session_id=session_id,
                     operation_id=operation_id,
@@ -1138,7 +1138,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 detail=exc.detail,
             )
             return
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the Operation fails as provider_unavailable
             await self._fail(
                 refreshed,
                 kind="provider_unavailable",
@@ -1223,6 +1223,9 @@ class AgentSessionRuntime[HostDeltaT]:
                 assistant.tool_calls,
                 read_only_tools=read_only_tools,
                 repeat_guards=repeat_guards,
+                executable_call_ids=self._executable_call_ids(
+                    view.context.meta, assistant, request
+                ),
             )
             if verdict.wrap_up:
                 # Refusing has not changed course: settle paired synthetic refusals and grant one
@@ -1402,6 +1405,35 @@ class AgentSessionRuntime[HostDeltaT]:
             warning,
             decision.rewritten_content,
         )
+
+    def _executable_call_ids(
+        self,
+        meta: OperationMeta,
+        assistant: AssistantTurn,
+        request: RequestSnapshot,
+    ) -> frozenset[str]:
+        """Call IDs in ``assistant.tool_calls`` that pass pinning, contract, and argument validation
+        and would actually execute if not refused by the loop guard."""
+        if assistant.stop_reason == "length":
+            return frozenset()
+        pinned = meta.plan.tools_by_name
+        defined = request.defined_tools if LOAD_TOOLS in pinned else None
+        admitted: list[str] = []
+        for call in assistant.tool_calls:
+            pinned_tool = pinned.get(call.name)
+            resolved = self._tools.get(call.name)
+            if (
+                pinned_tool is None
+                or resolved is None
+                or resolved.replay_policy != pinned_tool.replay_policy
+                or resolved.read_only != pinned_tool.read_only
+                or resolved.contract_version != pinned_tool.contract_version
+                or resolved.input_schema_digest != pinned_tool.input_schema_digest
+            ):
+                continue
+            if not isinstance(admitted_arguments(call, resolved.input_model, defined=defined), str):
+                admitted.append(call.id)
+        return frozenset(admitted)
 
     def _tool_batch_for_meta(
         self,
@@ -2031,7 +2063,7 @@ class AgentSessionRuntime[HostDeltaT]:
                 self._ephemeral_sink(view),
                 in_source_order,
             )
-        except asyncio.CancelledError, AgentOperationCancelled:
+        except asyncio.CancelledError, AgentOperationCancelled, SessionLeaseLostError:
             raise
         except OperationEffectFailed, TransientDependencyError:
             # A typed outcome of the effect keeps its kind, as on the provider path: a revoked
@@ -2320,7 +2352,7 @@ class AgentSessionRuntime[HostDeltaT]:
             # Cancellation, lease loss, conflicts, dependency outages, and typed Host outcomes
             # propagate rather than being retried or recorded as compaction failures.
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - retried, then the Operation fails and logs it
             if attempt < state.max_attempts:
                 await self._replace_state(
                     view,

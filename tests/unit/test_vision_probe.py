@@ -1,8 +1,12 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Tests for vision probe."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
+import pytest
+
+from dlightrag.engine.ai import vision
 from dlightrag.engine.ai.providers import get_provider
 from dlightrag.engine.ai.vision import probe_image_capability
 from tests.unit.test_provider_attachment_contract import _HttpCapture, bind_mock_http
@@ -42,6 +46,19 @@ class TestProbeImageCapability:
         outcome = await probe_image_capability(provider, model="m")
         assert outcome.status == "unknown"
         assert outcome.failure_kind is not None
+
+    async def test_a_model_that_never_answers_leaves_the_capability_unknown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def never(*_: object, **__: object) -> str:
+            await asyncio.Event().wait()
+            return "unreachable"
+
+        monkeypatch.setattr(vision, "_PROBE_SECONDS", 0.01)
+        provider = AsyncMock()
+        provider.complete = never
+        outcome = await probe_image_capability(provider, model="m")
+        assert (outcome.status, outcome.failure_kind) == ("unknown", "TimeoutError")
 
     async def test_openrouter_no_image_endpoint_is_unsupported(self) -> None:
         # OpenRouter reports a text-only model with a 404 whose message differs

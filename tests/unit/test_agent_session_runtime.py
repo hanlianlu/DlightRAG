@@ -4155,6 +4155,12 @@ async def _drive_one_raising_call(exc: Exception) -> str:
 
 
 @pytest.mark.asyncio
+async def test_a_lease_lost_inside_a_tool_is_not_that_calls_failure() -> None:
+    with pytest.raises(SessionLeaseLostError):
+        await _drive_one_raising_call(SessionLeaseLostError("session"))
+
+
+@pytest.mark.asyncio
 async def test_a_platform_defect_in_a_tool_is_named_as_one_not_passed_through() -> None:
     """Observed live: ``read`` hit an ``IndexError`` in the block detector and the model read only
     ``Tool "read" failed: no such group``: nothing it could act on, so it re-issued the call."""
@@ -5084,3 +5090,184 @@ async def test_mixed_batch_with_single_repeated_call_and_stagnant_cycle_still_tr
     final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
     assert isinstance(final.state, OperationCompleted)
     assert seen_wrap_up[-1] is True
+
+
+@pytest.mark.asyncio
+async def test_same_turn_edit_before_bash_allows_retrying_failed_or_succeeded_command() -> None:
+    """Editing a file and immediately re-running the same compile/test command in one turn must
+    not be blocked by `repeated_call`, for both failed and succeeded (`until_mutation`) commands."""
+    edit_tool = AgentTool(
+        name="edit", description="edit", input_model=_Args, execute=_tool, read_only=False
+    )
+    bash_tool = AgentTool(
+        name="bash",
+        description="bash",
+        input_model=_Args,
+        execute=_tool,
+        read_only=False,
+        repeat_guard="until_mutation",
+    )
+
+    class ScriptedEffects(_Effects):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self.executed_ids: list[str] = []
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: Any,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: SourceOrder,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            self.executed_ids.append(item.call_id)
+            self.tool_outcome = "failed" if item.call_id == "b-1" else "succeeded"
+            return await super().execute_tool(
+                context, item, arguments, attempt_id, emit_ephemeral, in_source_order
+            )
+
+    turns = [
+        _assistant(
+            ToolCall("e-1", "edit", {"value": "v1"}),
+            ToolCall("b-1", "bash", {"value": "compile"}),
+        ),
+        # Previous bash failed; new edit precedes identical bash in the same turn -> allowed.
+        _assistant(
+            ToolCall("e-2", "edit", {"value": "v2"}),
+            ToolCall("b-2", "bash", {"value": "compile"}),
+        ),
+        # Previous bash succeeded (`until_mutation`); another new edit precedes identical bash -> allowed.
+        _assistant(
+            ToolCall("e-3", "edit", {"value": "v3"}),
+            ToolCall("b-3", "bash", {"value": "compile"}),
+        ),
+        _assistant(text="done"),
+    ]
+    effects = ScriptedEffects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, edit_tool, bash_tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="same-turn-edit-bash",
+        content="fix and compile",
+        plan=_plan(edit_tool, bash_tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert effects.executed_ids == ["e-1", "b-1", "e-2", "b-2", "e-3", "b-3"]
+    entries = list((await store.load(session_id)).entries)
+    assert not [
+        e
+        for e in entries
+        if isinstance(e, ToolResultMessageEntry) and e.result.outcome == "repeated_call"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_same_turn_guard_still_refuses_verbatim_replay_reversed_order_and_window_tool() -> (
+    None
+):
+    """A verbatim batch replay `[edit(v1), bash(same)]`, a reversed batch `[bash(same), edit(v2)]`,
+    and a `window`-guarded external call after an edit must all still be refused."""
+    edit_tool = AgentTool(
+        name="edit", description="edit", input_model=_Args, execute=_tool, read_only=False
+    )
+    bash_tool = AgentTool(
+        name="bash",
+        description="bash",
+        input_model=_Args,
+        execute=_tool,
+        read_only=False,
+        repeat_guard="until_mutation",
+    )
+    search_tool = AgentTool(
+        name="search_web",
+        description="search",
+        input_model=_Args,
+        execute=_tool,
+        read_only=True,
+        repeat_guard="window",
+    )
+
+    class FailBashEffects(_Effects):
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: Any,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: SourceOrder,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            self.tool_outcome = "failed" if item.tool_name == "bash" else "succeeded"
+            return await super().execute_tool(
+                context, item, arguments, attempt_id, emit_ephemeral, in_source_order
+            )
+
+    turns = [
+        _assistant(
+            ToolCall("e-1", "edit", {"value": "v1"}),
+            ToolCall("b-1", "bash", {"value": "compile"}),
+            ToolCall("s-1", "search_web", {"value": "q"}),
+        ),
+        # 1) Verbatim batch replay TWICE (Turns 2 & 3): b-2 AND b-3 must BOTH stay refused (no odd-turn bypass).
+        _assistant(
+            ToolCall("e-2", "edit", {"value": "v1"}),
+            ToolCall("b-2", "bash", {"value": "compile"}),
+        ),
+        _assistant(
+            ToolCall("e-3", "edit", {"value": "v1"}),
+            ToolCall("b-3", "bash", {"value": "compile"}),
+        ),
+        # Turn 4: standalone bash after succeeded e-3 executes and fails again with no later mutation.
+        _assistant(ToolCall("b-4", "bash", {"value": "compile"})),
+        # 2) Reversed order right after failed b-4: bash runs BEFORE the new edit -> b-5 still refused.
+        _assistant(
+            ToolCall("b-5", "bash", {"value": "compile"}),
+            ToolCall("e-5", "edit", {"value": "v2"}),
+        ),
+        # 3) Window tool ignores local mutations -> s-2 still refused despite new edit e-6.
+        _assistant(
+            ToolCall("e-6", "edit", {"value": "v3"}),
+            ToolCall("s-2", "search_web", {"value": "q"}),
+        ),
+        # 4) Duplicate identical calls after a single same-turn edit: first executes (and fails), second is refused.
+        _assistant(
+            ToolCall("e-7", "edit", {"value": "v4"}),
+            ToolCall("b-6", "bash", {"value": "compile"}),
+            ToolCall("b-7", "bash", {"value": "compile"}),
+        ),
+        # 5) Invalid-argument / unknown preceding call never counts as a mutation -> b-8 still refused.
+        _assistant(
+            ToolCall("u-1", "unknown_tool", {"value": "x"}),
+            ToolCall("e-bad", "edit", {"wrong_field": "v5"}),
+            ToolCall("b-8", "bash", {"value": "compile"}),
+        ),
+        _assistant(text="done"),
+    ]
+    effects = FailBashEffects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, edit_tool, bash_tool, search_tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="same-turn-guard-edges",
+        content="edges",
+        plan=_plan(edit_tool, bash_tool, search_tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    entries = list((await store.load(session_id)).entries)
+    refused_ids = [
+        e.result.call_id
+        for e in entries
+        if isinstance(e, ToolResultMessageEntry) and e.result.outcome == "repeated_call"
+    ]
+    assert refused_ids == ["b-2", "b-3", "b-5", "s-2", "b-7", "b-8"]

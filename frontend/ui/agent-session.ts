@@ -151,6 +151,13 @@ export class DlAgentSession extends LightElement {
     this.#reobserve();
   }
 
+  /** Fast path for SSE-driven live deltas: refresh only the activity pane's `?since=` stream
+   *  without re-fetching the child's observation metadata on every tool event. */
+  refreshActivity(): void {
+    if (!this.source || !this.childSessionId) return;
+    this.querySelector<DlActivity>('dl-activity')?.refresh();
+  }
+
   protected override willUpdate(changed: PropertyValues<this>): void {
     // One answer per frame for every time this render draws, the tick's and the dock's redraws alike.
     this.#now = Date.now();
@@ -316,8 +323,8 @@ export class DlAgentSession extends LightElement {
               ${this.observation || this.#main() ? nothing : this.#pending()}
               ${this.observation ? this.#history(this.observation) : nothing}
             `}
-            ${this.#activity(child)}
           `)}
+          ${this.#activity(child)}
         </div>
       </section>
     `;

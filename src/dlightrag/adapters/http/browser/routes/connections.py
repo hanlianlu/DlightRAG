@@ -136,7 +136,7 @@ async def _abandon_refused_callback(request: Request, raw: str) -> None:
         await get_application(request).connections.abandon_authorization(
             owner_id=_owner(request), state=state
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - the refusal is answered either way
         logger.warning("Refused authorization callback could not finish its flow")
 
 

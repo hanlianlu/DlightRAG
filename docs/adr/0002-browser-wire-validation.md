@@ -23,7 +23,7 @@ server-side completion-notification table would duplicate lifecycle state the Ru
 
 - `valibot` is the only browser schema library. Each REST module under `frontend/api/` keeps its schemas with
   its client functions: one schema infers the TypeScript type, validates server JSON and translates `snake_case`
-  to `camelCase` once. Nothing under `stores/` or `ui/` reads wire fields or casts JSON with `as T`.
+  to camelCase once. Nothing under `stores/` or `ui/` reads wire fields or casts JSON with `as T`.
 - The SSE envelope parser and cursor/resume bookkeeping are hand-written; domain objects inside SSE frames
   still validate through their schema.
 - `api/wire.ts` turns `{detail, error_type, error_kind?}` refusals and parse failures into one `ApiError`

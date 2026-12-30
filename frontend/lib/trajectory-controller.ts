@@ -32,6 +32,8 @@ export interface ActivityReader {
   activity(agent: string | null, cursor: string | null, signal: AbortSignal, filter?: string): Promise<ActivityPage>;
   since?(agent: string | null, sequence: number, signal: AbortSignal, filter?: string): Promise<ActivityPage>;
   entryDetail?(agent: string | null, sequence: number, signal: AbortSignal): Promise<ActivityEntryDetail>;
+  peekActivity?(agent: string | null, filter?: string): ActivityPage | null;
+  peekEntryDetail?(agent: string | null, sequence: number): ActivityEntryDetail | null;
 }
 
 export type EntryDetailState = ActivityEntryDetail | 'loading' | 'failed';
@@ -81,6 +83,8 @@ const ANCHOR_JUMP_GAP = 40;
 const ANCHOR_LOOKAHEAD = 15;
 /** Generous ceiling on sequential fallback walks so malformed/infinite cursors cannot loop forever. */
 const MAX_FOCUS_PAGE_WALKS = 60;
+/** Minimum delta size that could indicate a server-capped `since` page (matches backend ACTIVITY_PAGE_DEFAULT_LIMIT = 30). */
+const SINCE_PAGE_FULL_THRESHOLD = 30;
 
 /** Format a token count compactly (`1.2M`, `4.2k`, `310`), or null if absent/invalid. */
 export function formatCompactTokens(value: unknown): string | null {
@@ -169,6 +173,54 @@ function sameStringArray(
   return true;
 }
 
+export interface DetailLookupOptions {
+  readonly callId?: string;
+  readonly usageOnly?: boolean;
+}
+
+function normalizeDetailOptions(options?: string | DetailLookupOptions): DetailLookupOptions {
+  return typeof options === 'string' ? {callId: options} : (options ?? {});
+}
+
+function inlineDetailOf(
+  messages: readonly ActivityMessage[],
+  sequence: number,
+  options?: string | DetailLookupOptions,
+): ActivityEntryDetail | null {
+  const {callId, usageOnly = false} = normalizeDetailOptions(options);
+  const message = messages.find((item) => item.sequence === sequence && item.role === 'assistant');
+  if (!message) return null;
+  const calls = message.toolCalls;
+  const hasInlineMetadata =
+    message.usage !== undefined
+    || message.stopReason !== undefined
+    || calls.some((call) => 'arguments' in call || call.argumentsOmitted === true);
+  if (!hasInlineMetadata) return null;
+  if (usageOnly) {
+    if (message.usage === undefined && message.stopReason === undefined) return null;
+  } else if (callId !== undefined) {
+    const matched = calls.find((call) => call.id === callId);
+    if (!matched || matched.argumentsOmitted || !('arguments' in matched)) return null;
+  } else if (calls.some((call) => call.argumentsOmitted || !('arguments' in call))) {
+    return null;
+  }
+  return {
+    sequence: message.sequence,
+    role: message.role,
+    content: message.content,
+    at: message.at,
+    reasoning: message.reasoning || null,
+    stopReason: message.stopReason ?? null,
+    toolCalls: calls.map((call) => ({
+      id: call.id || null,
+      name: call.name || null,
+      arguments: 'arguments' in call ? call.arguments : undefined,
+      argumentError: call.argumentError ?? null,
+    })),
+    usage: message.usage ?? null,
+  };
+}
+
 export class TrajectoryController implements ReactiveController {
   readonly #host: ReactiveControllerHost;
   readonly #options: TrajectoryControllerOptions;
@@ -180,6 +232,8 @@ export class TrajectoryController implements ReactiveController {
   running = false;
   loaded = false;
   failed = false;
+  /** True while a background server-filtered slice is loading without blanking the existing list. */
+  filterLoading = false;
   filter: ActivityFilter = 'all';
   fetchedFilter: ActivityFilter = 'all';
   serverCounts: ActivityCounts | null = null;
@@ -202,6 +256,12 @@ export class TrajectoryController implements ReactiveController {
   #focusWalks = 0;
   #focusTarget: number | null = null;
   #nextCursor: string | null = null;
+  /** Committed slice metadata used to cleanly roll back `preserveWhileLoading` on failure or double clicks. */
+  #committedFilter: ActivityFilter = 'all';
+  #committedFetchedFilter: ActivityFilter = 'all';
+  #committedNextCursor: string | null = null;
+  #committedHasNewer = false;
+  #committedHeadNewestSequence = 0;
   #details = new Map<string, EntryDetailState>();
   #detailAborts = new Map<string, AbortController>();
 
@@ -270,16 +330,27 @@ export class TrajectoryController implements ReactiveController {
     return `${this.agent ?? 'main'}:${sequence}`;
   }
 
-  detailOf(sequence: number): EntryDetailState | undefined {
-    return this.#details.get(this.#detailKey(sequence));
+  detailOf(sequence: number, options?: string | DetailLookupOptions): EntryDetailState | undefined {
+    const key = this.#detailKey(sequence);
+    const held = this.#details.get(key);
+    if (held !== undefined && held !== 'loading' && held !== 'failed') return held;
+    const cached = this.source?.peekEntryDetail?.(this.agent, sequence) ?? null;
+    if (cached !== null) return cached;
+    // Consult bounded inline metadata BEFORE returning 'loading'/'failed' so an in-flight
+    // fetch for an oversized sibling tool call never clobbers an already-inlined call.
+    const inline = inlineDetailOf(this.messages, sequence, options);
+    if (inline !== null) return inline;
+    return held;
   }
 
-  ensureDetail(sequence: number): void {
+  ensureDetail(sequence: number, options?: string | DetailLookupOptions): void {
     const source = this.source;
     if (!source?.entryDetail) return;
+    // Skip the HTTP round-trip whenever the cached entry or bounded inline page payload already
+    // holds this step's full detail.
+    const available = this.detailOf(sequence, options);
+    if (available !== undefined && available !== 'failed') return;
     const key = this.#detailKey(sequence);
-    const existing = this.#details.get(key);
-    if (existing !== undefined && existing !== 'failed') return;
     const controller = new AbortController();
     this.#detailAborts.get(key)?.abort();
     this.#detailAborts.set(key, controller);
@@ -325,19 +396,46 @@ export class TrajectoryController implements ReactiveController {
     this.running = false;
     this.loaded = false;
     this.failed = false;
+    this.filterLoading = false;
     this.hasNewer = false;
     this.filter = 'all';
     this.fetchedFilter = 'all';
+    this.#committedFilter = 'all';
+    this.#committedFetchedFilter = 'all';
+    this.#committedNextCursor = null;
+    this.#committedHasNewer = false;
+    this.#committedHeadNewestSequence = 0;
     this.serverCounts = null;
     if (!options.keepDetails) this.clearDetails();
     this.#host.requestUpdate();
   }
 
-  /** Load an agent's transcript from its newest page under the requested category filter. */
+  #rememberCommitted(): void {
+    this.#committedFilter = this.filter;
+    this.#committedFetchedFilter = this.fetchedFilter;
+    this.#committedNextCursor = this.#nextCursor;
+    this.#committedHasNewer = this.hasNewer;
+    this.#committedHeadNewestSequence = this.#headNewestSequence;
+  }
+
+  /** Load an agent's transcript from its newest page under the requested category filter.
+   *
+   *  When `source.peekActivity` already holds a snapshot (from an earlier open or agent visit),
+   *  hydrates synchronously on frame 0 with zero loading flash, then silently catches up via a
+   *  lightweight `?since=` delta whenever the agent is still running. When switching filters
+   *  with `preserveWhileLoading`, keeps the current steps visible while the global slice arrives
+   *  and rolls back all committed filter/cursor state cleanly if the fetch fails.
+   */
   async load(
     source: ActivityReader | null,
     agent: string | null,
-    options: {filter?: ActivityFilter; keepCounts?: boolean; keepDetails?: boolean; skipStart?: boolean} = {},
+    options: {
+      filter?: ActivityFilter;
+      keepCounts?: boolean;
+      keepDetails?: boolean;
+      skipStart?: boolean;
+      preserveWhileLoading?: boolean;
+    } = {},
   ): Promise<void> {
     const filter = options.filter ?? 'all';
     const agentChanged = this.source !== source || this.agent !== agent;
@@ -347,23 +445,85 @@ export class TrajectoryController implements ReactiveController {
     this.#anchorAbort = null;
     this.#anchorAttemptedFor = null;
     this.#headReloadAttemptedFor = null;
-    this.#headNewestSequence = 0;
     this.#focusWalks = 0;
     this.#focusTarget = null;
-    this.#nextCursor = null;
     this.#lastPoke = 0;
     this.source = source;
     this.agent = agent;
-    this.filter = filter;
-    this.fetchedFilter = filter;
     if (agentChanged || !options.keepCounts) this.serverCounts = null;
     if (agentChanged && !options.keepDetails) this.clearDetails();
+    this.failed = false;
+
+    const filterParam = filter === 'all' ? undefined : filter;
+    const snapshot = source && !options.skipStart
+      ? (source.peekActivity?.(agent, filterParam) ?? null)
+      : null;
+
+    if (snapshot !== null) {
+      this.filter = filter;
+      this.fetchedFilter = filter;
+      this.hasNewer = false;
+      this.#nextCursor = snapshot.nextCursor;
+      this.pager.reset(snapshot.nextCursor);
+      this.messages = snapshot.messages;
+      this.running = snapshot.running;
+      this.loaded = true;
+      this.filterLoading = false;
+      this.#headNewestSequence = this.#newestSequence();
+      if (snapshot.counts) this.serverCounts = snapshot.counts;
+      this.#rememberCommitted();
+      this.#lastPoke = performance.now();
+      this.#options.onLoaded?.({initial: true, previousCount: 0, currentCount: snapshot.messages.length});
+      this.#host.requestUpdate();
+      if (snapshot.running && source) {
+        // Stale-while-revalidate: immediately catch up via tiny `?since=` delta while keeping
+        // the hydrated steps visible with zero loading flash.
+        await this.#pollOnce(source, true);
+      } else {
+        this.#scheduleFollow();
+      }
+      return;
+    }
+
+    if (options.preserveWhileLoading && this.loaded && source && !options.skipStart) {
+      const rollback = {
+        filter: this.#committedFilter,
+        fetchedFilter: this.#committedFetchedFilter,
+        nextCursor: this.#committedNextCursor,
+        hasNewer: this.#committedHasNewer,
+        headNewestSequence: this.#committedHeadNewestSequence,
+      };
+      this.filter = filter;
+      this.fetchedFilter = filter;
+      this.hasNewer = false;
+      this.#nextCursor = null;
+      this.pager.reset(null);
+      this.filterLoading = true;
+      this.#host.requestUpdate();
+      await this.start({
+        onFailure: () => {
+          this.filter = rollback.filter;
+          this.fetchedFilter = rollback.fetchedFilter;
+          this.#nextCursor = rollback.nextCursor;
+          this.pager.reset(rollback.nextCursor);
+          this.hasNewer = rollback.hasNewer;
+          this.#headNewestSequence = rollback.headNewestSequence;
+        },
+      });
+      return;
+    }
+
+    this.filter = filter;
+    this.fetchedFilter = filter;
+    this.hasNewer = false;
+    this.#headNewestSequence = 0;
+    this.#nextCursor = null;
     this.pager.reset(null);
     this.messages = [];
     this.running = false;
     this.loaded = false;
-    this.failed = false;
-    this.hasNewer = false;
+    this.filterLoading = false;
+    this.#rememberCommitted();
     this.#host.requestUpdate();
     if (!source || options.skipStart) return;
     await this.start();
@@ -380,7 +540,7 @@ export class TrajectoryController implements ReactiveController {
   }
 
   /** Start reading the newest page of the currently configured `(source, agent, fetchedFilter)`. */
-  async start(): Promise<void> {
+  async start(options: {onFailure?: () => void} = {}): Promise<void> {
     if (!this.source) return;
     const generation = this.#generation;
     this.failed = false;
@@ -395,24 +555,31 @@ export class TrajectoryController implements ReactiveController {
       this.#headNewestSequence = this.#newestSequence();
       if (page.counts) this.serverCounts = page.counts;
       this.loaded = true;
+      this.filterLoading = false;
+      this.#rememberCommitted();
       this.#lastPoke = performance.now();
       this.#options.onLoaded?.({initial: true, previousCount, currentCount: page.messages.length});
     }, () => {
       if (this.#generation !== generation) return;
-      this.failed = true;
+      this.filterLoading = false;
+      options.onFailure?.();
+      if (!this.loaded) this.failed = true;
     });
     if (this.#generation === generation) {
+      this.filterLoading = false;
       this.#host.requestUpdate();
       this.#scheduleFollow();
     }
   }
 
   /** Switch category filter, filtering in memory only when the entire unfiltered agent transcript
-   *  is loaded (neither older nor newer slices missing); otherwise fetch a global server-filtered slice. */
+   *  is loaded (neither older nor newer slices missing); otherwise fetch a global server-filtered
+   *  slice while keeping existing matching steps visible (zero blank-pane flash). */
   selectFilter(next: ActivityFilter): void {
     if (this.filter === next) return;
-    this.filter = next;
     if (this.fetchedFilter === 'all' && !this.pager.hasOlder && !this.hasNewer && this.loaded) {
+      this.filter = next;
+      this.#rememberCommitted();
       this.#host.requestUpdate();
       return;
     }
@@ -420,6 +587,7 @@ export class TrajectoryController implements ReactiveController {
       filter: next,
       keepCounts: true,
       keepDetails: true,
+      preserveWhileLoading: true,
     });
   }
 
@@ -434,6 +602,7 @@ export class TrajectoryController implements ReactiveController {
       if (page.counts) this.serverCounts = page.counts;
       this.#nextCursor = page.nextCursor;
       this.messages = mergeActivityMessages(page.messages, this.messages);
+      this.#rememberCommitted();
     });
     if (this.#generation !== generation) return false;
     this.#host.requestUpdate();
@@ -525,6 +694,7 @@ export class TrajectoryController implements ReactiveController {
       this.running = page.running;
       this.hasNewer = false;
       this.#headNewestSequence = Math.max(this.#headNewestSequence, this.#newestSequence());
+      this.#rememberCommitted();
       this.#lastPoke = performance.now();
       this.#host.requestUpdate();
       this.#scheduleFollow();
@@ -577,6 +747,7 @@ export class TrajectoryController implements ReactiveController {
           this.pager.reset(page.nextCursor);
           this.hasNewer = true;
         }
+        this.#rememberCommitted();
         this.#host.requestUpdate();
         return;
       }
@@ -674,26 +845,59 @@ export class TrajectoryController implements ReactiveController {
       // an earlier sequence-anchored slice (`hasNewer === true`).
       if (!this.hasNewer && (forceTranscript || this.running || !this.loaded || held === 0)) {
         if (held > 0 && source.since) {
-          const delta = await source.since(this.agent, held, controller.signal, filterParam);
+          let cursorSeq = held;
+          let delta = await source.since(this.agent, cursorSeq, controller.signal, filterParam);
           if (this.#headAbort !== controller || this.#generation !== generation) return;
           if (delta.counts) this.serverCounts = delta.counts;
           if (delta.messages.length > 0) {
             this.messages = mergeActivityMessages(this.messages, delta.messages);
           }
+          // When the agent settled (`running === false`) while the panel was closed and emitted
+          // a full server-capped `since` page (>= 30 messages), drain up to 3 extra delta pages
+          // (or fall back to a fresh head read) so the tail is never silently truncated.
+          let drains = 0;
+          while (!delta.running && delta.messages.length >= SINCE_PAGE_FULL_THRESHOLD && drains < 3) {
+            const nextSeq = this.#newestSequence();
+            if (nextSeq <= cursorSeq) break;
+            cursorSeq = nextSeq;
+            drains += 1;
+            delta = await source.since(this.agent, cursorSeq, controller.signal, filterParam);
+            if (this.#headAbort !== controller || this.#generation !== generation) return;
+            if (delta.counts) this.serverCounts = delta.counts;
+            if (delta.messages.length > 0) {
+              this.messages = mergeActivityMessages(this.messages, delta.messages);
+            }
+          }
+          if (!delta.running && delta.messages.length >= SINCE_PAGE_FULL_THRESHOLD) {
+            const fresh = await source.activity(this.agent, null, controller.signal, filterParam);
+            if (this.#headAbort !== controller || this.#generation !== generation) return;
+            if (fresh.counts) this.serverCounts = fresh.counts;
+            const joined = joinActivity(this.messages, fresh.messages);
+            if (joined === null) {
+              this.#nextCursor = fresh.nextCursor;
+              this.pager.reset(fresh.nextCursor);
+            }
+            this.messages = joined ?? fresh.messages;
+            this.running = fresh.running;
+          } else {
+            this.running = delta.running;
+          }
           this.#headNewestSequence = Math.max(this.#headNewestSequence, this.#newestSequence());
-          this.running = delta.running;
+          this.#rememberCommitted();
         } else {
+          const wasEmpty = this.messages.length === 0;
           const page = await source.activity(this.agent, null, controller.signal, filterParam);
           if (this.#headAbort !== controller || this.#generation !== generation) return;
           if (page.counts) this.serverCounts = page.counts;
           const joined = joinActivity(this.messages, page.messages);
-          if (joined === null) {
+          if (wasEmpty || joined === null) {
             this.#nextCursor = page.nextCursor;
             this.pager.reset(page.nextCursor);
           }
           this.messages = joined ?? page.messages;
           this.#headNewestSequence = Math.max(this.#headNewestSequence, this.#newestSequence());
           this.running = page.running;
+          this.#rememberCommitted();
         }
         this.#options.onLoaded?.({
           initial: false,

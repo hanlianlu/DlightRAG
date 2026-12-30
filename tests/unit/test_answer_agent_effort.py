@@ -6,6 +6,7 @@ what a caller is offered and what the trace states are held here.
 """
 
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -15,10 +16,11 @@ from pydantic import ValidationError
 from dlightrag.adapters.http.rest.models import AnswerRequest
 from dlightrag.application.answer.client_contracts import (
     ANSWER_EFFORT_LEVELS,
+    AnswerEffort,
     AnswerRequestContract,
     normalize_answer_effort,
 )
-from dlightrag.application.answer.execution.input import AnswerRunRequest
+from dlightrag.application.answer.execution.input import AnswerRunRequest, PinnedModelProfile
 from dlightrag.application.policies.service import (
     AGENT_EFFORT_CEILING,
     RuntimePolicies,
@@ -413,6 +415,45 @@ def test_the_run_trace_states_the_ceiling_and_what_it_did():
     assert agent_effort_trace(None, "low", profile(off="none"), (), "high") == {
         "requested": None,
         "ceiling": "low",
+        "effective": None,
+        "ignored": "no_level",
+    }
+
+
+@pytest.mark.parametrize("reasoning", [None, "only_off"])
+@pytest.mark.parametrize("ceiling", ["low", "max"])
+def test_a_choice_a_model_cannot_express_never_reaches_its_turn(
+    reasoning: str | None, ceiling: AnswerEffort
+) -> None:
+    """A level handed to such a model fails the turn that sends it, so none is handed on, and the
+    trace says the choice was ignored."""
+    from dlightrag.application.answer.execution.assembly import _agent_reasoning_request
+    from dlightrag.application.answer.execution.finish import agent_effort_trace
+    from dlightrag.engine.ai.reasoning import (
+        ReasoningLevels,
+        ReasoningProfile,
+        resolve_reasoning,
+    )
+
+    levels = ReasoningLevels(
+        off="none", minimal=None, low=None, medium=None, high=None, xhigh=None, max=None
+    )
+    profile = ModelProfile(
+        context_window_tokens=100_000,
+        max_output_tokens=8_000,
+        reasoning=None if reasoning is None else ReasoningProfile("openai", levels),
+    )
+    pin = SimpleNamespace(profile=profile, agentic_reasoning=None)
+
+    level = _agent_reasoning_request(
+        cast("PinnedModelProfile", pin), chosen="high", ceiling=ceiling, owns_reasoning=False
+    )
+
+    assert level is None
+    assert resolve_reasoning(profile.reasoning, level) is None
+    assert agent_effort_trace("high", ceiling, profile) == {
+        "requested": "high",
+        "ceiling": ceiling,
         "effective": None,
         "ignored": "no_level",
     }

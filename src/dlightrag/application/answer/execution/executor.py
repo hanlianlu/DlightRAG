@@ -352,7 +352,7 @@ class AnswerExecutor:
         if attempt.driver is not None:
             try:
                 usage = await attempt.driver.partial_usage()
-            except Exception:  # noqa: BLE001 - best-effort accounting never masks the Run's outcome
+            except Exception:  # best-effort accounting never masks the Run's outcome
                 logger.debug(
                     "Could not collect partial usage for run %s", session.run_id, exc_info=True
                 )
@@ -845,14 +845,21 @@ class AnswerExecutor:
                         )
                     return Succeeded(stored)
             except BaseException as exc:
-                lease_lost = isinstance(exc, LeaseLostError)
+                lease_lost = isinstance(exc, LeaseLostError) or bool(
+                    getattr(session, "lease_lost", False)
+                )
                 cancel_children_on_exit = not lease_lost and not (
                     isinstance(exc, asyncio.CancelledError) and not session.cancel_requested
                 )
                 raise
         finally:
+            lease_lost = lease_lost or bool(getattr(session, "lease_lost", False))
             if attempt.driver is not None:
-                await attempt.driver.settle(cancel_children=cancel_children_on_exit)
+                await attempt.driver.settle(
+                    cancel_children=cancel_children_on_exit and not lease_lost,
+                    lease_lost=lease_lost,
+                )
+                lease_lost = lease_lost or bool(getattr(session, "lease_lost", False))
             await close_execution_resources(
                 run.registry,
                 agent_browser,

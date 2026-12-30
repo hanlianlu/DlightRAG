@@ -152,7 +152,7 @@ def _selecting(tail: str) -> str:
 
 def _returning(change: str) -> str:
     """A change that answers with the Connection as it is shown."""
-    return f"{change}\nRETURNING {_COLUMNS}"  # noqa: S608 - only the constant column list is appended
+    return f"{change}\nRETURNING {_COLUMNS}"  # only the constant column list is appended
 
 
 _SELECT_ALL = _selecting("ORDER BY created_at, connection_id")

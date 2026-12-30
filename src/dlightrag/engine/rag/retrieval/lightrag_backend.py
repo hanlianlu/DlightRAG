@@ -39,7 +39,7 @@ class LightRAGMixBackend:
       so LightRAG's ``get_keywords_from_query`` skips its own keyword LLM call);
     - ``mode="naive"`` for pure dense-vector chunk retrieval.
 
-    Returning both rankings separately on ``RetrievalResult.chunk_legs`` prevents
+    Returning both rankings separately on ``LightRAGRetrievalLegs`` prevents
     LightRAG's internal ``mix`` round-robin collapse and pre-truncation before
     ``UnifiedRetriever`` runs RRF across all independent legs.
     """

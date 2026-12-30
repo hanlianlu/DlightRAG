@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -43,6 +44,8 @@ from dlightrag.engine.runtime.records import (
     Failed,
     Succeeded,
 )
+
+logger = logging.getLogger(__name__)
 
 _RETRIEVAL_TIMEOUT_KIND = "retrieval_timeout"
 _RETRIEVAL_TIMEOUT_MESSAGE = "Retrieval timed out before it completed."
@@ -389,7 +392,7 @@ class RetrievalExecutor:
             return Failed(
                 error_kind=MODEL_CONNECTION_REVOKED, error_message=_CONNECTION_REVOKED_MESSAGE
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure settles the Run or defers it
             component = classify_transient_dependency(exc, component_hint="providers")
             if component is not None:
                 await session.check_cancelled()
@@ -405,6 +408,9 @@ class RetrievalExecutor:
                     checkpoint=checkpoint,
                     next_attempt_at=self._now() + datetime.timedelta(seconds=delay),
                 )
+            # The Run states only that it failed, so the kind is said here; never the message,
+            # which a store or provider fills and can carry a credential.
+            logger.warning("Retrieval Run %s failed (%s)", session.run_id, type(exc).__name__)
             return Failed(
                 error_kind=_RETRIEVAL_FAILURE_KIND,
                 error_message=_RETRIEVAL_FAILURE_MESSAGE,

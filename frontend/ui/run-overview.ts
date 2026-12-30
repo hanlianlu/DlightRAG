@@ -28,7 +28,6 @@ import {icon, rovingFocusKeydown} from '../design-system/index.ts';
 import {getLocale} from '../i18n/locale.ts';
 import {agentIdOf, MAIN_AGENT} from '../lib/agent-id.ts';
 import {agentName, childDisplayTitle} from '../lib/agent-name.ts';
-import {ClockController} from '../lib/clock.ts';
 import {elapsed, timeOfDay} from '../lib/date-format.ts';
 import {LightElement} from '../lib/lit-host.ts';
 import {
@@ -52,6 +51,8 @@ import styles from '../styles/run-overview.module.css';
 import {agentGlyph, agentStateText} from './agent-status.ts';
 import type {AgentSwitcherPaging} from './agent-switcher.ts';
 import {artifactDeliveryRecord} from './artifact-attestation.ts';
+import {subscribeSecondTick} from './live-elapsed.ts';
+import './live-elapsed.ts';
 import {markBadge, markLabel} from './run-mark.ts';
 import {tokenCountLabel} from './token-count.ts';
 
@@ -198,10 +199,12 @@ export class DlRunOverview extends LightElement {
   #now = Date.now();
   /** Track last seen Run ID to reset transient filters when switching Runs. */
   #lastRunId: string | null = null;
+  /** Shared 1 Hz lane-span subscription (updates inline bar geometry without re-rendering Lit). */
+  #unsubscribeLaneTick: (() => void) | null = null;
+  #latestRows: readonly RunLedgerRow[] = [];
 
   constructor() {
     super();
-    new ClockController(this, () => this.#moving());
     this.overview = null;
     this.loading = false;
     this.failed = false;
@@ -214,10 +217,69 @@ export class DlRunOverview extends LightElement {
     this.primaryNav = false;
   }
 
+  override connectedCallback(): void {
+    super.connectedCallback();
+    this.#syncLaneTick();
+  }
+
+  override disconnectedCallback(): void {
+    this.#stopLaneTick();
+    super.disconnectedCallback();
+  }
+
   #moving(): boolean {
     if (runIsRunning(this.run?.status ?? null)) return true;
     if (this.lead?.status === 'running') return true;
     return (this.entries ?? []).some((row) => row.status === 'running');
+  }
+
+  #syncLaneTick(): void {
+    const active = this.isConnected
+      && !this.failed
+      && this.overview !== null
+      && this.#tab === 'agents'
+      && this.#moving();
+    if (active) {
+      if (this.#unsubscribeLaneTick === null) {
+        this.#unsubscribeLaneTick = subscribeSecondTick(() => {
+          this.#tickLanes();
+        });
+      }
+    } else {
+      this.#stopLaneTick();
+    }
+  }
+
+  #stopLaneTick(): void {
+    this.#unsubscribeLaneTick?.();
+    this.#unsubscribeLaneTick = null;
+  }
+
+  #tickLanes(): void {
+    const overview = this.overview;
+    if (!overview || this.failed || this.#tab !== 'agents' || this.#latestRows.length === 0) return;
+    const now = Date.now();
+    const range = laneRange(overview, this.run, now);
+    if (range === null) return;
+    for (const row of this.#latestRows) {
+      if (row.start === null) continue;
+      const rowButton = this.querySelector<HTMLElement>(
+        `[data-agent-row][data-agent="${CSS.escape(row.agent)}"]`,
+      );
+      if (!rowButton) continue;
+      const span = rowButton.querySelector<HTMLElement>('[data-lane-span]');
+      if (!span) continue;
+      const end = row.running ? (row.end === null ? now : Math.max(row.end, now)) : row.end;
+      if (end === null) continue;
+      const geometry = laneGeometry({...row, end}, range);
+      span.style.insetInlineStart = `${geometry.left}%`;
+      span.style.width = `${geometry.width}%`;
+      const dots = rowButton.querySelectorAll<HTMLElement>('[data-lane-dot]');
+      geometry.dots.forEach((dot, idx) => {
+        const dotEl = dots[idx];
+        if (dotEl) dotEl.style.insetInlineStart = `${dot.left}%`;
+      });
+    }
   }
 
   protected override willUpdate(): void {
@@ -233,6 +295,7 @@ export class DlRunOverview extends LightElement {
   protected override updated(changed: PropertyValues<this>): void {
     super.updated(changed);
     if (changed.has('presentation')) this.#recordExpanded = false;
+    this.#syncLaneTick();
   }
 
   #setTab(tab: OverviewTab): void {
@@ -270,6 +333,7 @@ export class DlRunOverview extends LightElement {
       `;
     }
     const rows = ledgerRows(overview, this.entries ?? [], this.lead ?? null, this.run, this.#now);
+    this.#latestRows = rows;
     const range = laneRange(overview, this.run, this.#now);
     const delivery = deliveryStates(this.presentation);
     const attention = attentionSummary(overview);
@@ -669,7 +733,13 @@ export class DlRunOverview extends LightElement {
 
   #metrics(row: RunLedgerRow): TemplateResult {
     const metrics: TemplateResult[] = [];
-    if (row.durationMs !== null) {
+    if (row.running && row.start !== null) {
+      metrics.push(html`
+        <span class=${styles.metric} data-metric="duration" title=${msg('Duration', {id: 'runOverview.duration'})}>
+          <dl-live-elapsed mode="elapsed" .since=${row.start} .live=${true}></dl-live-elapsed>
+        </span>
+      `);
+    } else if (row.durationMs !== null) {
       metrics.push(html`
         <span class=${styles.metric} data-metric="duration" title=${msg('Duration', {id: 'runOverview.duration'})}>
           ${elapsed(row.durationMs, getLocale())}

@@ -57,8 +57,10 @@ import type {TraceInspectStepDetail} from './activity.ts';
 import './trajectory-dialog.ts';
 import type {DlTrajectoryDialog} from './trajectory-dialog.ts';
 
-/** A followed roster refetches at most this often while its run streams child activity. */
+/** A followed roster/overview refetches at most this often while its run streams activity. */
 const FOLLOW_REFRESH_INTERVAL_MS = 2000;
+/** Lightweight `?since=` activity delta coalescing window for SSE tool/progress events. */
+const ACTIVITY_FOLLOW_INTERVAL_MS = 350;
 /** From this width, in rem (736px), the dock shows the Run panel beside the agent page. */
 const WIDE_REM = 46;
 /** How often a followed Run's pages are read again with nothing to say they moved: the events are
@@ -217,7 +219,9 @@ export class DlInspectorTraces extends LightElement {
   #refreshing = false;
   #refreshQueued = false;
   #lastRefresh = Number.NEGATIVE_INFINITY;
+  #lastActivityRefresh = Number.NEGATIVE_INFINITY;
   #followTimer: ReturnType<typeof setTimeout> | null = null;
+  #activityFollowTimer: ReturnType<typeof setTimeout> | null = null;
   #reconcile: ReturnType<typeof setInterval> | null = null;
   /** The words the transcript search settled on: what the switcher and pages are narrowed to. */
   #query = '';
@@ -327,28 +331,55 @@ export class DlInspectorTraces extends LightElement {
     )) ?? false;
   }
 
-  /** Refresh for child activity of the followed run: at once, then at most once per interval. */
+  /** Refresh for activity of the followed run: coalesce fast `?since=` activity deltas on a short
+   *  350 ms window so the right trace pane keeps pace with the left chat stream, while keeping
+   *  whole-Run roster + overview refreshes throttled to 2,000 ms (without double-firing activity
+   *  at the 2,000 ms boundary). */
   #refreshIfFollowing(runId: string): void {
-    if (!this.#following(runId) || this.#followTimer !== null) return;
-    const wait = this.#lastRefresh + FOLLOW_REFRESH_INTERVAL_MS - performance.now();
-    if (wait <= 0) {
-      this.#followRefresh();
-      return;
+    if (!this.#following(runId)) return;
+    const now = performance.now();
+    if (this.#followTimer === null) {
+      const wait = this.#lastRefresh + FOLLOW_REFRESH_INTERVAL_MS - now;
+      if (wait <= 0) {
+        this.#followRefresh();
+        return;
+      }
+      // One trailing refresh carries every activity inside the interval.
+      this.#followTimer = setTimeout(() => {
+        this.#followTimer = null;
+        if (this.#following(runId)) this.#followRefresh();
+      }, wait);
     }
-    // One trailing refresh carries every activity inside the interval.
-    this.#followTimer = setTimeout(() => {
-      this.#followTimer = null;
-      if (this.#following(runId)) this.#followRefresh();
-    }, wait);
+    if (this.#activityFollowTimer === null && this.#showsMovingPage()) {
+      const activityWait = this.#lastActivityRefresh + ACTIVITY_FOLLOW_INTERVAL_MS - now;
+      if (activityWait <= 0) {
+        this.#lastActivityRefresh = now;
+        this.#agentPage()?.refreshActivity();
+      } else {
+        this.#activityFollowTimer = setTimeout(() => {
+          this.#activityFollowTimer = null;
+          if (this.#following(runId) && this.#showsMovingPage()) {
+            this.#lastActivityRefresh = performance.now();
+            this.#agentPage()?.refreshActivity();
+          }
+        }, activityWait);
+      }
+    }
   }
 
-  /** The tick a followed Run's activity is read on: the roster, the Run's overview, and the page on
-   *  show when it can still grow. A settled page is read when its own row changes, not on another
-   *  agent's activity — following would otherwise re-read it once per tick. */
+  /** The tick a followed Run's roster & overview are read on, plus the active page when it can
+   *  still grow (e.g. a running child's observation metadata or any missed delta). */
   #followRefresh(): void {
+    if (this.#activityFollowTimer !== null) {
+      clearTimeout(this.#activityFollowTimer);
+      this.#activityFollowTimer = null;
+    }
     this.#refreshQueued = true;
     void this.#flushRefresh();
-    if (this.#showsMovingPage()) this.#agentPage()?.refresh();
+    if (this.#showsMovingPage()) {
+      this.#lastActivityRefresh = performance.now();
+      this.#agentPage()?.refresh();
+    }
   }
 
   /** Whether the page on show can still grow: the Run's own page while the Run runs, or a child that
@@ -397,6 +428,7 @@ export class DlInspectorTraces extends LightElement {
       this.#pager.reset(null);
       this.#cancelFollow();
       this.#refreshQueued = false;
+      this.#lastActivityRefresh = Number.NEGATIVE_INFINITY;
       this.entries = null;
       this.failed = false;
       this.picked = null;
@@ -419,6 +451,15 @@ export class DlInspectorTraces extends LightElement {
       this.#byAgent = new Map();
       this.#focus = null;
       if (this.source) {
+        // Hydrate synchronously from KeptTraces snapshots when reopening a previously viewed Run
+        // so the panel renders immediately on frame 0 while `#refresh('open')` revalidates quietly.
+        const cachedOverview = this.source.peekOverview?.() ?? null;
+        const cachedPage = this.source.peekPage?.() ?? null;
+        if (cachedOverview !== null) this.#overview = cachedOverview;
+        if (cachedPage !== null) {
+          this.entries = listed(cachedPage.children);
+          this.run = cachedPage.run;
+        }
         this.picked = this.#rememberedAgent();
         this.#restoredPick = this.picked !== null;
         void this.#refresh('open');
@@ -450,6 +491,8 @@ export class DlInspectorTraces extends LightElement {
   #cancelFollow(): void {
     if (this.#followTimer !== null) clearTimeout(this.#followTimer);
     this.#followTimer = null;
+    if (this.#activityFollowTimer !== null) clearTimeout(this.#activityFollowTimer);
+    this.#activityFollowTimer = null;
   }
 
   async #flushRefresh(): Promise<void> {
@@ -473,6 +516,7 @@ export class DlInspectorTraces extends LightElement {
     if (!source) return;
     // Opening, a retry, and followed activity share one throttle window.
     this.#lastRefresh = performance.now();
+    this.#lastActivityRefresh = this.#lastRefresh;
     this.failed = false;
     this.#requestOverview(mode);
     await this.#pager.start((page) => {

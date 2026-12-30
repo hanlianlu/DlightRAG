@@ -165,7 +165,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_memory_records (
     CONSTRAINT dlightrag_memory_records_body_check
         CHECK (char_length(body) BETWEEN 1 AND 500)
 )
-"""  # noqa: S608 - interpolates only closed literal tuples
+"""  # interpolates only closed literal tuples
 
 _OPERATIONS_TABLE = f"""
 CREATE TABLE IF NOT EXISTS dlightrag_memory_operations (
@@ -187,7 +187,7 @@ CREATE TABLE IF NOT EXISTS dlightrag_memory_operations (
     CONSTRAINT dlightrag_memory_operations_outcome_check
         CHECK (outcome IN ('changed', 'unchanged', 'conflict'))
 )
-"""  # noqa: S608 - interpolates only closed literal tuples
+"""  # interpolates only closed literal tuples
 
 _RECORD_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_dlightrag_memory_records_recall "
@@ -1907,7 +1907,7 @@ def _insert_params(
         space,
         record.created_at,
         record.updated_at,
-        store._languages.language_of(record.body),  # noqa: SLF001
+        store._languages.language_of(record.body),
         _uuid(change_id, label="change_id"),
         record.quote,
         record.scope,
@@ -1939,11 +1939,11 @@ def _restore_batch_json(
     )
 
 
-def _embedding_column_sql(dim: int) -> str:  # noqa: S608 - dim is a validated int
+def _embedding_column_sql(dim: int) -> str:  # dim is a validated int
     return f"ALTER TABLE dlightrag_memory_records ADD COLUMN IF NOT EXISTS embedding halfvec({dim})"
 
 
-def _alter_embedding_column_sql(dim: int) -> str:  # noqa: S608 - dim is a validated int
+def _alter_embedding_column_sql(dim: int) -> str:  # dim is a validated int
     return (
         f"ALTER TABLE dlightrag_memory_records "
         f"ALTER COLUMN embedding TYPE halfvec({dim}) USING NULL"

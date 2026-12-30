@@ -1445,7 +1445,7 @@ async def test_a_step_file_that_is_not_the_size_it_was_when_sized_is_not_copied(
         transcript="## Turn 1\n",
         steps={1: (text_part("steps/turn-1.md", "first\n"),)},
     )
-    reading = world.fake._held(OWNER, found)  # noqa: SLF001
+    reading = world.fake._held(OWNER, found)
     assert reading is not None
     calls = {"count": 0}
     original = FakeReading.step_file

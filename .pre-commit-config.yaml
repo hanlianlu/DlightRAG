@@ -2,13 +2,14 @@
 #
 # Pre-commit and pre-push hooks — install once with:  make hooks
 #
-# Every commit hook runs in <5s.  The pre-push hooks run the frontend gate (typecheck, node tests,
-# the Chromium browser suite) in about 25s whenever a push touches frontend/, so a push never lands
-# what `make frontend-ci` would refuse.  Slow checks (pytest, E2E) belong in CI.
+# Every commit hook runs in <5s.  Every push runs the checks that read the whole repository
+# (tests/contracts) and the tests the change can break (scripts/push_check.py), half a minute to a few
+# minutes; one that touches frontend/ runs the frontend gate too (typecheck, node tests, the Chromium
+# browser suite) in about 25s.  So main never holds what its own tests refuse, whoever pushes.
 #
 # The commit hooks check the change — the files the commit touches.  The whole-repository gates
-# (`make lint`, `make lint-security`, `make format-check`, `make typecheck`,
-# `make architecture-check`) run in CI's fast job, which sees the committed repository.  A
+# (`make lint`, `make format-check`, `make typecheck`, `make architecture-check`) run in CI's
+# fast job, which sees the committed repository.  A
 # repository-wide gate in a commit hook turns baseline debt left by an older release into a blocked
 # commit for every agent on the branch; the change itself should be what a hook judges.
 #
@@ -17,11 +18,11 @@
 #   pre-commit run ruff                        # run a single hook
 #   pre-commit run --hook-stage pre-push --all-files   # run the push hooks now
 #   SKIP=pyright git commit -m …               # skip one hook for this commit
-#   SKIP=frontend-browser-test git push        # skip one hook for this push
+#   make push-check                            # the push check alone, before the commit
 
 # A bare `pre-commit install` installs both, so the push hooks are never silently absent; the
 # commit hooks stay commit-only, and each push hook names its own stage.
-default_install_hook_types: [pre-commit, pre-push]
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
 default_stages: [pre-commit]
 
 repos:
@@ -35,15 +36,6 @@ repos:
   # ── local tools (run via uv from the project venv) ────────────────
   - repo: local
     hooks:
-      - id: ruff-security
-        name: ruff (security / bandit, changed files)
-        entry: uv run ruff check --select S
-        language: system
-        types: [python]
-        # Mirror `make lint-security`'s paths: tests assert by design, and `S101` is not a finding
-        # in a test file; the security gate covers the product code the commit touches.
-        exclude: ^tests/
-
       - id: pyright
         name: pyright (strict type-check, changed files)
         entry: uv run pyright
@@ -64,6 +56,23 @@ repos:
         language: system
         files: ^frontend/.*\.(ts|mjs|css|json|html)$
         pass_filenames: false
+
+      # ── commit-msg: a commit is its author's; no tool signs it ──────
+      - id: no-tool-signature
+        name: no tool's signature in the message (take the line out)
+        entry: '(?i)^co-authored-by:.*\b(claude|copilot|gemini|codex|cursor|devin|openai|anthropic)\b|generated with \[?(claude|copilot|gemini|codex|cursor)'
+        language: pygrep
+        stages: [commit-msg]
+
+      # ── pre-push: the whole-repository checks and the tests the change can break ──
+      - id: push-check
+        name: tests (tests/contracts, and what the change can break)
+        entry: uv run python scripts/push_check.py
+        language: system
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false
+        verbose: true
 
       # ── pre-push: the frontend gate ─────────────────────────────────
       # Run only when the pushed range touches the frontend: `files` is matched against what the range

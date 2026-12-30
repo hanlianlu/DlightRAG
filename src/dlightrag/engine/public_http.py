@@ -106,6 +106,18 @@ class PublicHttpPrefix:
     status_code: int
 
 
+class PublicHttpStatusError(httpx.HTTPStatusError):
+    """An answer that is not a success: its status, and the address that gave it after redirects.
+
+    ``request.url`` is the pinned IP address the request went to; ``final_url`` is the site's own.
+    """
+
+    def __init__(self, error: httpx.HTTPStatusError, *, final_url: str) -> None:
+        super().__init__(str(error), request=error.request, response=error.response)
+        self.status_code = int(error.response.status_code)
+        self.final_url = final_url
+
+
 @dataclass(frozen=True, slots=True)
 class PublicHttpDownload:
     """Metadata for one complete bounded response streamed to disk."""
@@ -162,7 +174,7 @@ async def fetch_public_http(
 async def fetch_public_http_prefix(
     url: str,
     *,
-    max_bytes: int,
+    max_bytes: int | Callable[[str | None, bytes], int],
     timeout: float = 120.0,
     presentation: PublicHttpPresentation | None = None,
     agent_url: bool = False,
@@ -173,15 +185,24 @@ async def fetch_public_http_prefix(
     declarations already within the prefix. Complete-document consumers still
     use ``fetch_public_http`` and retain its oversize rejection. Both entries use
     the same redirect validation, public DNS pinning and anonymous transport.
+
+    A reader whose bound depends on what answered gives ``max_bytes`` as a function
+    of the declared media type and the first bytes of the body.
     """
-    limit = max(1, int(max_bytes))
+    if callable(max_bytes):
+        bound, chunk_size = max_bytes, 65_536
+    else:
+        fixed = int(max_bytes)
+        bound, chunk_size = (lambda _media_type, _head: fixed), min(max(1, fixed), 65_536)
 
     async def consume(response: Any) -> bytes:
         chunks: list[bytes] = []
-        remaining = limit
-        async for chunk in response.aiter_bytes(chunk_size=min(limit, 64 * 1024)):
+        remaining: int | None = None
+        async for chunk in response.aiter_bytes(chunk_size=chunk_size):
             if not chunk:
                 continue
+            if remaining is None:
+                remaining = max(1, int(bound(_media_type(response), chunk)))
             piece = chunk[:remaining]
             chunks.append(piece)
             remaining -= len(piece)
@@ -283,7 +304,12 @@ async def _follow_and_consume[T](
                     current_scheme=_url_scheme(target.url),
                 )
                 continue
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                raise PublicHttpStatusError(
+                    error, final_url=normalize_public_http_url_identity(target.url)
+                ) from error
             value = await consume(response)
             return value, target, response
     raise PublicHttpPolicyError("url fetch exceeded maximum redirects")
@@ -393,6 +419,7 @@ __all__ = [
     "PublicHttpPresentation",
     "PublicHttpPrefix",
     "PublicHttpPolicyError",
+    "PublicHttpStatusError",
     "avalidate_public_http_url",
     "download_public_http",
     "fetch_public_http",

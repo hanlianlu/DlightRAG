@@ -1015,7 +1015,7 @@ def test_fit_summary_slice_scales_linearly_in_o_s(monkeypatch: pytest.MonkeyPatc
         context_policy=ContextPolicy(),
         stream_model=stream_model,
     )
-    selected = coordinator._fit_summary_slice(  # noqa: SLF001
+    selected = coordinator._fit_summary_slice(
         entries,
         previous_summary=None,
     )
@@ -1078,7 +1078,7 @@ def test_fit_summary_slice_computes_superseded_questions_once() -> None:
         ),
         stream_model=stream_model,
     )
-    selected = coordinator._fit_summary_slice(  # noqa: SLF001
+    selected = coordinator._fit_summary_slice(
         [u1, u2, u3, a3],
         previous_summary=None,
     )

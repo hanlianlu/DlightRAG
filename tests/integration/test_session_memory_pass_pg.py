@@ -1900,7 +1900,7 @@ async def test_the_sweep_probes_indexes_only_for_the_sessions_that_are_behind(po
         ):
             await conn.execute(f"VACUUM (ANALYZE) {table}")
 
-        lines = await conn.fetch(f"EXPLAIN (ANALYZE, COSTS OFF) {_SWEEP}", 20)  # noqa: S608
+        lines = await conn.fetch(f"EXPLAIN (ANALYZE, COSTS OFF) {_SWEEP}", 20)
         found = await conn.fetch(_SWEEP, 20)
     plan = "\n".join(str(line["QUERY PLAN"]) for line in lines)
 
@@ -2605,7 +2605,7 @@ async def test_sweep_excludes_child_sessions_before_probing_routing(pool: Any) -
         ):
             await conn.execute(f"VACUUM (ANALYZE) {table}")
 
-        lines = await conn.fetch(f"EXPLAIN (ANALYZE, COSTS OFF) {_SWEEP}", 20)  # noqa: S608
+        lines = await conn.fetch(f"EXPLAIN (ANALYZE, COSTS OFF) {_SWEEP}", 20)
         found = await conn.fetch(_SWEEP, 20)
 
     plan = "\n".join(str(line["QUERY PLAN"]) for line in lines)

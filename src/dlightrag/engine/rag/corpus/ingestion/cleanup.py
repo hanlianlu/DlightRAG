@@ -61,7 +61,7 @@ async def collect_deletion_context(
             if isinstance(direct, Mapping):
                 ctx.doc_ids.add(normalized)
                 ctx.sources_used.append("metadata_index")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the report says the lookup failed
             metadata_lookup_failed = True
             logger.warning("Metadata document lookup failed for %s: %s", identifier, exc)
 
@@ -73,7 +73,7 @@ async def collect_deletion_context(
             ctx.doc_ids.update(await metadata_index.find_by_download_locator(normalized))
             if ctx.doc_ids:
                 ctx.sources_used.append("metadata_index")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the report says the lookup failed
             metadata_lookup_failed = True
             logger.warning("Metadata index lookup failed for %s: %s", identifier, exc)
 
@@ -86,7 +86,7 @@ async def collect_deletion_context(
                 file_paths=file_paths,
                 doc_ids=tuple(sorted(ctx.doc_ids)),
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the report says the lookup failed
             status_lookup_failed = True
             logger.warning("Document status lookup failed for %s: %s", identifier, exc)
             return
@@ -105,7 +105,7 @@ async def collect_deletion_context(
                 ctx.doc_ids.update(await metadata_index.find_by_filename(basename))
                 if ctx.doc_ids:
                     ctx.sources_used.append("metadata_index")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - the report says the lookup failed
                 metadata_lookup_failed = True
                 logger.warning("Metadata filename lookup failed for %s: %s", identifier, exc)
         if not metadata_lookup_failed and not status_lookup_failed:
@@ -140,7 +140,7 @@ async def cascade_delete(
         if metadata_index is not None:
             try:
                 previous_metadata = await metadata_index.get(doc_id)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - this document waits for repair
                 stats["errors"].append(f"Visibility lookup ({doc_id}) failed")
                 stats["outcomes"].append({"doc_id": doc_id, "status": "waiting_for_repair"})
                 logger.warning("cascade_delete visibility lookup failed for %s: %s", doc_id, exc)
@@ -154,15 +154,17 @@ async def cascade_delete(
                     doc_id,
                     {INGEST_FINALIZATION_COMPLETE_FIELD: False},
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - this document is reported failed
                 stats["errors"].append(f"Visibility barrier ({doc_id}) failed")
                 stats["outcomes"].append({"doc_id": doc_id, "status": "failed"})
                 logger.warning("cascade_delete visibility hide failed for %s: %s", doc_id, exc)
                 continue
 
+        # A cancellation passes: no further document is touched, this one stays hidden with its
+        # metadata row, and the Corpus Mutation Run taken up again waits for repair.
         try:
             deletion = await lightrag.adelete_by_doc_id(doc_id, delete_llm_cache=True)
-        except BaseException as exc:
+        except Exception as exc:  # noqa: BLE001 - ambiguous delete
             stats["errors"].append(f"Upstream deletion ({doc_id}) is ambiguous")
             stats["outcomes"].append({"doc_id": doc_id, "status": "waiting_for_repair"})
             logger.warning("cascade_delete upstream call failed for %s: %s", doc_id, exc)
@@ -174,7 +176,7 @@ async def cascade_delete(
             if metadata_index is not None and isinstance(previous_metadata, Mapping):
                 try:
                     await metadata_index.upsert(doc_id, previous_metadata)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - this document waits for repair
                     stats["errors"].append(f"Visibility restore ({doc_id}) failed")
                     stats["outcomes"].append({"doc_id": doc_id, "status": "waiting_for_repair"})
                     logger.warning("cascade_delete visibility restore failed: %s", exc)
@@ -189,7 +191,7 @@ async def cascade_delete(
         if metadata_index is not None:
             try:
                 await metadata_index.delete(doc_id)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - this document waits for repair
                 stats["errors"].append(f"Projection cleanup ({doc_id}) failed")
                 stats["outcomes"].append({"doc_id": doc_id, "status": "waiting_for_repair"})
                 logger.warning("cascade_delete projection cleanup failed for %s: %s", doc_id, exc)

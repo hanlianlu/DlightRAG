@@ -271,6 +271,7 @@ class AnswerObservation:
         limit: int = ACTIVITY_PAGE_DEFAULT_LIMIT,
         since: int | None = None,
         activity_filter: ActivityFilter = "all",
+        include_inline_details: bool = True,
         reader: ReaderView,
     ) -> ActivityPage | None:
         """One page of a Run's main Session or of a Child Session, or None if unknown.
@@ -341,6 +342,7 @@ class AnswerObservation:
             messages,
             tool_subjects=tool_subjects,
             reader=reader,
+            include_inline_details=include_inline_details,
         )
         return ActivityPage(
             messages=projected,

@@ -29,6 +29,9 @@ _PROBE_IMAGE_PNG_B64 = (
 _PROBE_IMAGE_DATA_URI = f"data:image/png;base64,{_PROBE_IMAGE_PNG_B64}"
 _VISION_PROBE_MAX_TOKENS = 512
 _REPROBE_COOLDOWN_SECONDS = 60.0
+#: A working model answers the probe in a few seconds. One that has not answered in this long leaves its capability unknown,
+#: to be asked again later: the start of the service probes its models in turn, and none of them may hold it.
+_PROBE_SECONDS = 20.0
 
 _UNSUPPORTED_MARKERS = (
     "does not support image",
@@ -74,12 +77,13 @@ async def probe_image_capability(
         {"type": "image_url", "image_url": {"url": _PROBE_IMAGE_DATA_URI}},
     ]
     try:
-        await provider.complete(
-            [{"role": "user", "content": content}],
-            model=model,
-            max_tokens=_VISION_PROBE_MAX_TOKENS,
-            model_kwargs=model_kwargs,
-        )
+        async with asyncio.timeout(_PROBE_SECONDS):
+            await provider.complete(
+                [{"role": "user", "content": content}],
+                model=model,
+                max_tokens=_VISION_PROBE_MAX_TOKENS,
+                model_kwargs=model_kwargs,
+            )
     except Exception as exc:  # noqa: BLE001 - classification is the probe's job
         return _classify_error(exc)
     return ImageProbeOutcome(status="supported")

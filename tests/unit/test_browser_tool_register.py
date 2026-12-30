@@ -272,9 +272,8 @@ async def test_a_site_that_takes_the_shortest_password_this_mechanism_makes_regi
     """A site whose field takes exactly the shortest password the composition leaves room for
     registers, on the configuration surface a default deployment builds.
 
-    ``test_the_password_floor_is_gone_and_no_deployment_can_state_one`` reads *names*: it can only
-    catch a floor that comes back under one of the names it lists, so a differently-named setting,
-    or a floor held inside the register path itself, would pass it unnoticed. This drives the path
+    A check of setting names cannot find a floor under a name it does not list, or one held
+    inside the register path itself. This drives the path
     with a length that any floor above the composition's own would refuse or round up, and reads
     the length where it lands — the field that was filled and the envelope that was stored — so a
     floor is caught however it is called and wherever it is configured. The settings are what

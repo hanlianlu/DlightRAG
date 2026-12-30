@@ -209,6 +209,26 @@ def resolve_reasoning(
     )
 
 
+def agent_request(
+    profile: ReasoningProfile | None,
+    chosen: ReasoningLevel | None,
+    configured: ReasoningLevel | None,
+    ceiling: ReasoningLevel,
+) -> ReasoningLevel | None:
+    """The level an agent asks its model for: the one chosen for its Run, else the one configured,
+    never above ``ceiling``.
+
+    A chosen level the model cannot express (no reasoning profile, or no level above ``off``) is no
+    choice: a choice never fails a Run, and sent to such a model it would fail the turn.
+    """
+    if chosen is not None:
+        try:
+            resolve_reasoning(profile, chosen)
+        except ReasoningConfigurationError:
+            chosen = None
+    return request_under_ceiling(profile, chosen or configured, ceiling)
+
+
 def request_under_ceiling(
     profile: ReasoningProfile | None,
     requested: ReasoningLevel | None,
@@ -379,6 +399,7 @@ __all__ = [
     "ReasoningLevels",
     "ReasoningProfile",
     "ResolvedReasoning",
+    "agent_request",
     "best_effort_reasoning_profile",
     "cheapest_supported_reasoning",
     "conflicting_reasoning_keys",

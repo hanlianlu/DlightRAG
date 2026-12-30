@@ -18,6 +18,9 @@ ANSWER_COMPACTION_FAILED = "answer_compaction_failed"
 #: The model ended a turn at its output limit before it wrote any answer or called any tool, and
 #: nothing in the conversation could be summarized to leave it more room.
 ANSWER_OUTPUT_TRUNCATED = "answer_output_truncated"
+#: The model provider deterministically rejected a request (for example HTTP 400, 401, 402, 403,
+#: or an unsupported reasoning control); the message carries the sanitized verdict and HTTP status.
+PROVIDER_REQUEST_REJECTED = "provider_request_rejected"
 INVALID_TOOL_CONFIGURATION = "invalid_tool_configuration"
 
 #: What a reader is told for each: static, so the Web localizes it as it stands.
@@ -78,6 +81,7 @@ __all__ = [
     "ANSWER_OUTPUT_TRUNCATED",
     "ANSWER_OUTPUT_TRUNCATED_MESSAGE",
     "INVALID_TOOL_CONFIGURATION",
+    "PROVIDER_REQUEST_REJECTED",
     "InvalidToolConfigurationError",
     "RunInputError",
     "RunInputOverflowError",

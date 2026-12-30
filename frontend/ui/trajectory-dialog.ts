@@ -222,7 +222,7 @@ export class DlTrajectoryDialog extends LightElement {
     if (!dialog) return;
     if (!dialog.open) {
       dialog.returnValue = '';
-      showOwnedModal(this, dialog);
+      showOwnedModal(this, dialog, {onScrimDismiss: true});
     }
     this.#searchRef.value?.focus();
     if (this.overview === null || this.#isRunActive()) {
@@ -334,11 +334,10 @@ export class DlTrajectoryDialog extends LightElement {
     this.detailTab = 'structured';
     if (options.switchPhoneLevel !== false) this.level = 'detail';
     this.#detailPaneRef.value?.scrollTo({top: 0});
-    if (
-      (entry.step.kind === 'tool' || entry.step.kind === 'thinking' || entry.step.kind === 'say')
-      && entry.sequence !== null
-    ) {
-      this.#trajectory.ensureDetail(entry.sequence);
+    if (entry.step.kind === 'tool' && entry.sequence !== null) {
+      this.#trajectory.ensureDetail(entry.sequence, {callId: entry.callId ?? undefined});
+    } else if ((entry.step.kind === 'thinking' || entry.step.kind === 'say') && entry.sequence !== null) {
+      this.#trajectory.ensureDetail(entry.sequence, {usageOnly: true});
     }
   }
 
@@ -355,10 +354,6 @@ export class DlTrajectoryDialog extends LightElement {
 
   #close = (): void => {
     this.#dialogRef.value?.close();
-  };
-
-  #scrimClick = (event: MouseEvent): void => {
-    if (event.target === this.#dialogRef.value) this.#close();
   };
 
   #cancelled = (event: Event): void => {
@@ -846,7 +841,9 @@ export class DlTrajectoryDialog extends LightElement {
     runningToolStarts: ReadonlyMap<string, number>,
   ): TemplateResult {
     const step = entry.step as Extract<ActivityStep, {kind: 'tool'}>;
-    const detailState = entry.sequence !== null ? this.#trajectory.detailOf(entry.sequence) : undefined;
+    const detailState = entry.sequence !== null
+      ? this.#trajectory.detailOf(entry.sequence, {callId: entry.callId ?? undefined})
+      : undefined;
     const loadedDetail = detailState !== undefined && detailState !== 'loading' && detailState !== 'failed'
       ? detailState
       : null;
@@ -1090,7 +1087,9 @@ export class DlTrajectoryDialog extends LightElement {
     const step = selected.step;
     const text = step.text;
     const reasoning = (step.kind === 'say' || step.kind === 'brief') ? step.reasoning : undefined;
-    const detailState = selected.sequence !== null ? this.#trajectory.detailOf(selected.sequence) : undefined;
+    const detailState = selected.sequence !== null
+      ? this.#trajectory.detailOf(selected.sequence, {usageOnly: true})
+      : undefined;
     const loadedDetail = detailState !== undefined && detailState !== 'loading' && detailState !== 'failed'
       ? detailState
       : null;
@@ -1159,7 +1158,6 @@ export class DlTrajectoryDialog extends LightElement {
         aria-labelledby="trajectory-title"
         data-expanded=${this.expanded ? 'true' : 'false'}
         ${ref(this.#dialogRef)}
-        @click=${this.#scrimClick}
         @cancel=${this.#cancelled}
         @close=${this.#closed}
         @keydown=${this.#dialogKeydown}

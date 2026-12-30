@@ -324,7 +324,7 @@ def test_a_run_that_loaded_a_declaring_skill_knows_the_file_and_one_that_did_not
     bundle.restore_session_source_access(ledger, (LoadSkillCall("4", "reports", "succeeded"),))
     assert ledger.source_access_paths() == (RECORD,)
     assert (
-        ledger.loaded_skills() == ()
+        ledger.preview() is None
     )  # the Run's own label and reads are the Run's, not the Session's
 
     discovered = SkillCatalog.discover(global_root=tmp_path)

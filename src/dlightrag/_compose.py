@@ -133,11 +133,11 @@ def _package_release() -> str:
     Read from installed metadata rather than the package root: importing
     ``dlightrag`` pulls the composition root and every transport with it.
     """
-    try:
-        from importlib.metadata import version
+    from importlib.metadata import PackageNotFoundError, version
 
+    try:
         return version("dlightrag")
-    except Exception:
+    except PackageNotFoundError:
         return "unknown"
 
 

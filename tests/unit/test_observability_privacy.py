@@ -312,7 +312,7 @@ def test_a_set_a_frozenset_and_a_tuple_are_exported_as_lists() -> None:
 
 def test_the_exporter_serializes_these_types_without_a_fallback_encoder() -> None:
     """`json.dumps` needs no ``default=str`` once the masker has returned only JSON types."""
-    attribute = otlp_module._json_attribute(  # noqa: SLF001 - the shaping step under test
+    attribute = otlp_module._json_attribute(  # the shaping step under test
         {
             "run_id": uuid4(),
             "at": datetime(2026, 11, 19, tzinfo=UTC),

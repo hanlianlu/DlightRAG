@@ -1609,7 +1609,7 @@ async def test_pg_dense_undo_keeps_the_restored_vector_in_its_own_space(
     assert remembered.memory_id is not None
     async with store._pool.acquire() as conn:  # type: ignore[union-attr]
         await conn.execute(
-            f"UPDATE dlightrag_memory_records SET {unreadable} WHERE memory_id = $1",  # noqa: S608
+            f"UPDATE dlightrag_memory_records SET {unreadable} WHERE memory_id = $1",
             uuid.UUID(remembered.memory_id),
         )
     source_fingerprint, source_vector = await _dense_state(store, remembered.memory_id)
@@ -1655,7 +1655,7 @@ async def test_pg_restating_a_record_heals_a_vector_the_dense_leg_cannot_read(
     )
     async with store._pool.acquire() as conn:  # type: ignore[union-attr]
         await conn.execute(
-            f"UPDATE dlightrag_memory_records SET {unreadable} WHERE memory_id = $1",  # noqa: S608
+            f"UPDATE dlightrag_memory_records SET {unreadable} WHERE memory_id = $1",
             uuid.UUID(remembered.memory_id),
         )
     assert await _dense_ids(store, "tea") == []

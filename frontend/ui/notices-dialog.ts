@@ -121,7 +121,13 @@ export class DlNoticesDialog extends LightElement {
     if (focusNoticeId) {
       void loadOpen.then(() => this.#focusNotice(focusNoticeId));
     }
-    await modalResult(this, dialog, () => { if (trigger?.isConnected) trigger.focus(); }, signal);
+    await modalResult(
+      this,
+      dialog,
+      () => { if (trigger?.isConnected) trigger.focus(); },
+      signal,
+      {onScrimDismiss: true},
+    );
     this.shown = false;
     this.focusedNoticeId = null;
     this.severityFilter = 'all';

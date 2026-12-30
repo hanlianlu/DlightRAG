@@ -87,7 +87,7 @@ from dlightrag.engine.web_sources.contracts import (
     WebExtractResult,
 )
 from tests.integration.run_runtime_pg_harness import run_envelope
-from tests.integration.test_attachment_replay_pg import (  # noqa: F401
+from tests.integration.test_attachment_replay_pg import (
     OWNER,
     drive,
     new_run,

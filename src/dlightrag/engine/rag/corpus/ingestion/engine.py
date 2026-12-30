@@ -540,7 +540,7 @@ class UnifiedIngestionEngine:
                             # Publish only after old locator metadata retirement
                             # and the final completion marker commit.
                             results_by_index[entry.index] = durable_result
-                        except BaseException as error:  # noqa: BLE001
+                        except BaseException as error:
                             entry_snapshots = {
                                 cleanup_doc_id: cleanup_snapshots[cleanup_doc_id]
                                 for cleanup_doc_id in cleanup_ids
@@ -920,7 +920,10 @@ class UnifiedIngestionEngine:
         except asyncio.CancelledError as exc:
             cancellation = defer_cancellation(cancellation, exc)
             deletion = None
-        except Exception:
+        except Exception:  # LightRAG's delete; the status read below decides
+            logger.warning(
+                "Deleting the failed replacement %s did not complete", entry.doc_id, exc_info=True
+            )
             deletion = None
         deletion_status = lightrag_status(deletion)
         candidate_gone = await self._stores.get_doc_status(entry.doc_id) is None

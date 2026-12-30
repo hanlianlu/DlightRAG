@@ -337,7 +337,7 @@ export class DlScheduleDialogs extends LightElement {
     if (!dialog) return;
     if (!dialog.open) {
       dialog.returnValue = '';
-      showOwnedModal(this, dialog);
+      showOwnedModal(this, dialog, {onScrimDismiss: true});
     }
     this.#focusEntry();
   }
@@ -456,10 +456,6 @@ export class DlScheduleDialogs extends LightElement {
     void this.#cancelForm();
   };
 
-  #scrimClick = (event: MouseEvent): void => {
-    if (event.target === this.#dialog()) this.#close();
-  };
-
   /** Route a toast from the workspace itself into its open dialog region, or fall back to the shell. */
   #notify(detail: ToastRequestDetail): void {
     const dialog = this.openDialog;
@@ -560,6 +556,9 @@ export class DlScheduleDialogs extends LightElement {
     if (answer !== 'delete' || signal.aborted) return;
     const outcome = await this.handles.schedules.remove(schedule.scheduleId);
     if (signal.aborted) return;
+    if (outcome.kind === 'ok' || outcome.kind === 'gone') {
+      this.handles.notices.onTargetDeleted('schedule', [schedule.scheduleId]);
+    }
     if (this.#told(outcome, schedule, msg(str`Could not delete ${schedule.name}.`, {id: 'schedules.deleteFailed'}))) {
       this.#notify({message: msg(str`Deleted ${schedule.name}.`, {id: 'schedules.deleted'})});
     }
@@ -600,12 +599,15 @@ export class DlScheduleDialogs extends LightElement {
       this.bulkBusy = false;
     }
     if (signal.aborted) return;
-    let cleared = 0;
+    const clearedIds: string[] = [];
     let failed = 0;
-    for (const outcome of outcomes) {
-      if (outcome.kind === 'ok' || outcome.kind === 'gone') cleared += 1;
+    for (let i = 0; i < outcomes.length; i += 1) {
+      const outcome = outcomes[i];
+      if (outcome.kind === 'ok' || outcome.kind === 'gone') clearedIds.push(ids[i]);
       else failed += 1;
     }
+    const cleared = clearedIds.length;
+    if (cleared > 0) this.handles.notices.onTargetDeleted('schedule', clearedIds);
     if (failed === 0 && cleared > 0) {
       this.#notify({
         message: cleared === 1
@@ -720,12 +722,14 @@ export class DlScheduleDialogs extends LightElement {
       this.bulkBusy = false;
     }
     if (signal.aborted) return;
-    let deleted = 0;
+    const deletedIds: string[] = [];
     const failedIds: string[] = [];
     for (const {id, outcome} of results) {
-      if (outcome.kind === 'ok' || outcome.kind === 'gone') deleted += 1;
+      if (outcome.kind === 'ok' || outcome.kind === 'gone') deletedIds.push(id);
       else failedIds.push(id);
     }
+    const deleted = deletedIds.length;
+    if (deleted > 0) this.handles.notices.onTargetDeleted('schedule', deletedIds);
     if (failedIds.length === 0) this.#list()?.exitSelectMode();
     else this.#list()?.retainSelection(new Set(failedIds));
 
@@ -841,7 +845,7 @@ export class DlScheduleDialogs extends LightElement {
     return html`
       <dialog id="schedules-dialog" class="schedules-dialog" aria-labelledby="schedules-title"
         ${ref(this.#dialogRef)}
-        @click=${this.#scrimClick} @cancel=${this.#cancelled} @close=${this.#closed}
+        @cancel=${this.#cancelled} @close=${this.#closed}
         @dl-toast-request=${this.#toastRequested} @dl-schedule-form-done=${this.#formDone}>
         ${this.mounted ? html`
           <div class=${styles.frame} data-level=${this.level}>

@@ -12,8 +12,16 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urljoin, urlparse, urlsplit, urlunsplit
+from weakref import WeakKeyDictionary
 
-_PUBLIC_NETWORK_ADMISSION = asyncio.Semaphore(32)
+import httpx
+
+#: The public-network work under way, by the event loop it runs on: a semaphore belongs to one loop, and a worker thread
+#: that asks a page has a loop of its own.
+_PUBLIC_NETWORK_ADMISSION: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+_PUBLIC_NETWORK_LIMIT = 32
 
 
 class PublicHttpPolicyError(ValueError):
@@ -75,8 +83,11 @@ def validate_public_http_url(
 
 @asynccontextmanager
 async def public_network_admission() -> AsyncIterator[None]:
-    """Bound process-wide public-network work across direct and hosted paths."""
-    async with _PUBLIC_NETWORK_ADMISSION:
+    """Bound a loop's public-network work across direct and hosted paths."""
+    admitted = _PUBLIC_NETWORK_ADMISSION.setdefault(
+        asyncio.get_running_loop(), asyncio.Semaphore(_PUBLIC_NETWORK_LIMIT)
+    )
+    async with admitted:
         yield
 
 
@@ -170,6 +181,12 @@ async def _resolve_public_target(
     parsed = urlsplit(raw_url)
     host = _normalize_host(parsed.hostname or "")
     port = parsed.port or (80 if parsed.scheme.lower() == "http" else 443)
+    if not host.isascii():
+        # The client's spelling: the system resolver reads some names differently, and a header takes no other.
+        try:
+            host = _normalize_host(httpx.URL(raw_url).raw_host.decode("ascii"))
+        except httpx.InvalidURL as error:
+            raise PublicHttpPolicyError("url fetch requires a hostname") from error
     if pending is None:
         addresses = (
             (str(ipaddress.ip_address(host)),)
@@ -184,8 +201,8 @@ async def _resolve_public_target(
     else:
         addresses = await asyncio.to_thread(
             _resolve_and_validate,
-            pending[0],
-            pending[1],
+            host,
+            port,
             allow_private=False,
         )
     if not addresses:

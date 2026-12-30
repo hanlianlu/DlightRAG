@@ -127,7 +127,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(HTTPException)
     async def http_exception(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: HTTPException,
     ) -> JSONResponse:
         """Wrap HTTP errors, routing's own included, keeping browser command envelopes."""
@@ -145,7 +145,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: RequestValidationError,
     ) -> JSONResponse:
         """Name each invalid field and why; a submitted value is never echoed back."""
@@ -171,7 +171,7 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ActiveRunLimitError)
     @app.exception_handler(DailyTokenLimitError)
     async def active_run_limit(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: ActiveRunLimitError | DailyTokenLimitError,
     ) -> JSONResponse:
         """The caller's own limit of Answers in progress or daily tokens -> 429, under its kind.
@@ -183,7 +183,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ScheduleTriggerLimitError)
     async def schedule_trigger_limit(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: ScheduleTriggerLimitError,
     ) -> JSONResponse:
         """A Schedule triggered from outside more often than it allows -> 429, with when to try again."""
@@ -196,14 +196,14 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ApplicationConflictError)
     async def conflict(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: ApplicationConflictError,
     ) -> JSONResponse:
         return error_response(409, str(exc))
 
     @app.exception_handler(ModelBindingsRevisionConflict)
     async def bindings_revision_conflict(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: ModelBindingsRevisionConflict,
     ) -> JSONResponse:
         """The head moved since the writer read it: a conflict a client tells from any other 409."""
@@ -211,7 +211,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ModelBindingsRevisionInUseError)
     async def bindings_revision_in_use(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: ModelBindingsRevisionInUseError,
     ) -> JSONResponse:
         """A revision is published or pinned by an in-flight Run and cannot be deleted."""
@@ -219,14 +219,14 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ApplicationNotFoundError)
     async def not_found(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: ApplicationNotFoundError,
     ) -> JSONResponse:
         return error_response(404, str(exc))
 
     @app.exception_handler(ModelBindingsRejected)
     async def bindings_rejected(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: ModelBindingsRejected,
     ) -> JSONResponse:
         """A publication refused at one step: each place that failed is named beside the 422."""
@@ -238,14 +238,14 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ApplicationInputError)
     async def invalid_input(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: ApplicationInputError,
     ) -> JSONResponse:
         return error_response(422, str(exc))
 
     @app.exception_handler(WorkspaceWriteFencedError)
     async def write_fenced(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: WorkspaceWriteFencedError,
     ) -> JSONResponse:
         """A promotion fence clears; Retry-After rounds up so an early retry still meets it."""
@@ -254,7 +254,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(AccessDeniedError)
     async def access_denied(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: AccessDeniedError,
     ) -> JSONResponse:
         """An access-control denial; an OS permission failure stays an internal error."""
@@ -262,7 +262,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RunInputError)
     async def answer_input(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: RunInputError,
     ) -> JSONResponse:
         """Answer input rejection -> 422 with a stable error kind."""
@@ -270,7 +270,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(InvalidToolConfigurationError)
     async def invalid_tool_configuration(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: InvalidToolConfigurationError,
     ) -> JSONResponse:
         """Server tool-composition failure -> 500; the colliding names stay in the log."""
@@ -284,21 +284,21 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(MemoryWriteRejectedError)
     async def memory_write_rejected(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: MemoryWriteRejectedError,
     ) -> JSONResponse:
         return error_response(409, exc.public_message)
 
     @app.exception_handler(MetadataValidationError)
     async def metadata_validation(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: MetadataValidationError,
     ) -> JSONResponse:
         """Metadata is validated below the request model, so it needs its own mapping."""
         return error_response(400, str(exc))
 
     async def schema_incompatible(
-        request: Request,  # noqa: ARG001
+        request: Request,
         exc: Exception,
     ) -> JSONResponse:
         """An incompatible schema is an operator fault; callers see no schema detail."""

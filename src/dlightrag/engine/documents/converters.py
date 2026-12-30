@@ -356,7 +356,7 @@ def _convert_anydoc(
                     visuals = tuple(_extract_xlsx_visuals(content))
                 except MemoryError:
                     raise
-                except Exception as exc:  # noqa: BLE001 - never adopt text without required assets
+                except Exception as exc:  # never adopt text without required assets
                     budget.check(converter=engine)
                     raise DocumentConversionError(
                         "XLSX source image extraction failed", converter=engine
@@ -522,7 +522,7 @@ def _convert_markitdown(
         )
     except MemoryError:
         raise
-    except Exception as exc:  # noqa: BLE001 - surface any converter failure uniformly
+    except Exception as exc:  # surface any converter failure uniformly
         raise DocumentConversionError("resource conversion failed") from exc
 
     text, embedded = _extract_embedded_visuals(result.markdown)

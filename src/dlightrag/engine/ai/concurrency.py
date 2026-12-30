@@ -100,7 +100,7 @@ async def bounded_map[T, R](
                 results[idx] = await worker(item)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - each item's failure is its result
                 logger.warning("%s #%d failed: %s", task_name, idx, exc)
                 results[idx] = exc
 

@@ -78,7 +78,7 @@ _FORGET_RESOLVER = "UPDATE dlightrag_notices SET resolved_by = NULL WHERE resolv
 #: An export withholds them and says so, because handing a working credential to
 #: whoever holds the package is worse than a stated omission. Matching by name is
 #: deliberately lopsided: a false positive costs the subject a counter
-#: (`connection_grants.secret_version` is a number, and stays out), while a false
+#: (a grant's `secret_version` is a number, and stays out), while a false
 #: negative hands out a working token. `endpoint_headers` is named because a
 #: Connection states the headers every request to its endpoint carries.
 _WITHHELD_COLUMN_HINTS: tuple[str, ...] = (
@@ -1206,7 +1206,7 @@ def main() -> None:
                     _run_sweep_ledger(swept, executor=args.executor, config=config)
                 )
                 print(f"  {len(receipt_ids)} sweep receipt(s) written to the ledger.")
-            except Exception as failure:
+            except Exception as failure:  # noqa: BLE001 - one more problem to print
                 problems.append(
                     f"the sweep ledger could not be written ({type(failure).__name__}: {failure})"
                 )

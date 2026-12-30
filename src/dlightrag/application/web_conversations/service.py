@@ -9,7 +9,7 @@ import logging
 import mimetypes
 import re
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
@@ -57,7 +57,7 @@ from dlightrag.application.notices.core_types import (
     CONVERSATION_TURN_REFUSED,
     ConversationTurnParams,
 )
-from dlightrag.application.notices.model import Audience, NoticeDraft, Target
+from dlightrag.application.notices.model import Audience, NoticeDraft, Target, TargetKind
 from dlightrag.application.runs import (
     IdempotencyKeyConflict,
     RunAdmissionLimitExceededError,
@@ -147,9 +147,16 @@ UNRECORDED_SENDER_WARNING = (
 
 
 class NoticeRaiser(Protocol):
-    """Where a refusal is told to the owner: the Notices service."""
+    """Where a refusal is told to the owner, and gone targets are cleared: the Notices service."""
 
     async def raise_notice(self, draft: NoticeDraft) -> None: ...
+
+    async def resolve_target(
+        self,
+        audience: Audience,
+        kind: TargetKind,
+        refs: Collection[str] | None = None,
+    ) -> None: ...
 
 
 #: What stops a turn from starting because a limit is full, so that it waits for a place instead of failing: the
@@ -516,6 +523,12 @@ class WebConversationService:
             logger.exception("Failed to prune empty Web conversations")
             return 0
         await self._reclaim_deleted_session_heads(deletion)
+        if deletion.pruned:
+            by_owner: dict[str, list[str]] = {}
+            for owner_id, cid in deletion.pruned:
+                by_owner.setdefault(owner_id, []).append(cid)
+            for owner_id, cids in by_owner.items():
+                await self._resolve_deleted_conversation_notices(owner_id, tuple(cids))
         return deletion.conversations
 
     async def _prune_empty_loop(self) -> None:
@@ -780,19 +793,55 @@ class WebConversationService:
         principal_id = owner_id_from_user(user)
         deletion = await self._store.delete_conversation(principal_id, conversation_id)
         self._schedule_reclaim_deleted_session_heads(deletion)
+        if deletion.conversations > 0:
+            await self._resolve_deleted_conversation_notices(principal_id, (conversation_id,))
         return deletion.conversations > 0
 
     async def delete_many(self, user: UserContext | None, conversation_ids: Sequence[str]) -> int:
         principal_id = owner_id_from_user(user)
         deletion = await self._store.delete_conversations(principal_id, conversation_ids)
         self._schedule_reclaim_deleted_session_heads(deletion)
+        if deletion.conversations > 0:
+            await self._resolve_deleted_conversation_notices(principal_id, tuple(conversation_ids))
         return deletion.conversations
 
     async def delete_all(self, user: UserContext | None) -> int:
         principal_id = owner_id_from_user(user)
         deletion = await self._store.delete_all_conversations(principal_id)
         self._schedule_reclaim_deleted_session_heads(deletion)
+        if deletion.conversations > 0:
+            await self._resolve_deleted_conversation_notices(principal_id, None)
         return deletion.conversations
+
+    async def _resolve_deleted_conversation_notices(
+        self,
+        principal_id: str,
+        conversation_ids: Sequence[str] | None,
+    ) -> None:
+        if self._notices is None:
+            return
+        canonical_refs: tuple[str, ...] | None
+        if conversation_ids is None:
+            canonical_refs = None
+        else:
+            canonical_refs = tuple(
+                str(parsed) if (parsed := parse_run_id(cid)) is not None else cid
+                for cid in conversation_ids
+            )
+            if not canonical_refs:
+                return
+        try:
+            await self._notices.resolve_target(
+                Audience.owned_by(principal_id),
+                TargetKind.CONVERSATION,
+                canonical_refs,
+            )
+        except Exception:
+            logger.warning(
+                "Could not resolve Notices for deleted conversations of owner %s",
+                principal_id,
+                exc_info=True,
+            )
 
     def _schedule_reclaim_deleted_session_heads(self, deletion: ConversationDeletion) -> None:
         """Reclaim removed Session workspace trees asynchronously after PG commits.

@@ -18,7 +18,6 @@ from dlightrag.application.answer.execution.driver import (
     RunContext,
     validate_pinned_agent_run_plan,
 )
-from dlightrag.engine.agent.run.children.persistence import InMemoryChildStore
 from dlightrag.engine.agent.run.children.runner import run_child_session
 from dlightrag.engine.agent.run.children.subagents import (
     AskParentInput,
@@ -86,6 +85,7 @@ from dlightrag.engine.agent.tools.contracts import AgentTool, ToolResult
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.evidence.ledger import EvidenceLedger
+from tests.support.child_store import InMemoryChildStore
 from tests.support.evidence import add_rows
 from tests.support.modules import subagent_tools_of
 from tests.support.tool_helpers import tool_runtime
@@ -1114,15 +1114,15 @@ async def test_release_slot_while_waiting_reacquires_on_ordinary_exceptions_only
 
     # 1) Ordinary exception (caught by _run_effect -> failed ToolResult): slot MUST be re-acquired!
     await sem.acquire()
-    host._held_slots.add("child-ord")  # noqa: SLF001
+    host._held_slots.add("child-ord")
     with pytest.raises(ValueError, match="ordinary"):
         async with host.release_slot_while_waiting("child-ord"):
-            assert "child-ord" not in host._held_slots  # noqa: SLF001
-            assert sem._value == 1  # noqa: SLF001
+            assert "child-ord" not in host._held_slots
+            assert sem._value == 1
             raise ValueError("ordinary")
-    assert "child-ord" in host._held_slots  # noqa: SLF001
-    assert sem._value == 0  # noqa: SLF001
-    host._held_slots.discard("child-ord")  # noqa: SLF001
+    assert "child-ord" in host._held_slots
+    assert sem._value == 0
+    host._held_slots.discard("child-ord")
     sem.release()
 
     # 2) Every aborting exception skips re-acquire and leaves _held_slots clear without blocking.
@@ -1136,12 +1136,12 @@ async def test_release_slot_while_waiting_reacquires_on_ordinary_exceptions_only
     )
     for exc in aborting:
         await sem.acquire()
-        host._held_slots.add("child-abort")  # noqa: SLF001
+        host._held_slots.add("child-abort")
         with pytest.raises(type(exc)):
             async with host.release_slot_while_waiting("child-abort"):
                 # Another waiter takes the released slot; abort MUST NOT deadlock waiting for it!
                 await sem.acquire()
                 raise exc
-        assert "child-abort" not in host._held_slots  # noqa: SLF001
-        assert sem._value == 0  # noqa: SLF001
+        assert "child-abort" not in host._held_slots
+        assert sem._value == 0
         sem.release()

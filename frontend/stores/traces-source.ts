@@ -58,6 +58,14 @@ export interface TracesSource {
   since?(agent: string | null, sequence: number, signal: AbortSignal, filter?: string): Promise<ActivityPage>;
   /** On-demand ReaderView-masked detail for one transcript entry (tool arguments + turn usage). */
   entryDetail?(agent: string | null, sequence: number, signal: AbortSignal): Promise<ActivityEntryDetail>;
+  /** Synchronous snapshot of the latest Run overview read (for instant stale-while-revalidate reopen). */
+  peekOverview?(): RunOverview | null;
+  /** Synchronous snapshot of the first child-roster page read (for instant stale-while-revalidate reopen). */
+  peekPage?(): AgentChildRosterPage | null;
+  /** Synchronous snapshot of the latest head activity page for `(agent, filter)`, including live runs. */
+  peekActivity?(agent: string | null, filter?: string): ActivityPage | null;
+  /** Synchronous lookup for a previously fetched transcript entry detail. */
+  peekEntryDetail?(agent: string | null, sequence: number): ActivityEntryDetail | null;
 }
 
 /** What only the chat can say about the Run it shows. */

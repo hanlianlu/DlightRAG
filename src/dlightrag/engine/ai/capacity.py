@@ -104,10 +104,9 @@ class ContextPolicy:
     result may claim. It is not a share of the window on top of the reserve, because a batch of
     results larger than the reserve is a turn no compaction can shed.
 
-    There is deliberately no estimator-safety margin. The removed
-    ``safety_reserve_tokens`` was 1024 tokens against a character-heuristic
-    estimator that undercounts recorded session content by a median of 8% and
-    up to 46%, so it could never absorb the error it was named for. The boundary
+    There is deliberately no estimator-safety margin: the character-heuristic
+    estimator undercounts recorded session content by a median of 8% and up to
+    46%, which a fixed margin of about a thousand tokens never absorbs. The boundary
     is covered instead by the provider's own rejection followed by compaction
     and a retry of the same turn; a rejection whose wording escapes the overflow
     matcher stays an explicit, diagnosable failure. Anchoring input measurement on

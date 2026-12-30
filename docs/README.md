@@ -13,7 +13,7 @@ Where to read, by what you are doing. The product's front page is the
 | Integrating over REST, MCP, or the in-process Python API | [Interfaces](interfaces.md) → [Retrieval and Answer](retrieval-answer.md) → [Run runtime](run-runtime.md) |
 | Understanding the design | [Architecture](architecture.md) → [Domain language](domain-language.md) → [Decision records](adr/README.md) |
 | Evaluating the built-in Skills, the Session Memory Pass and tool loading | [Skills routing eval](skills-routing-eval.md) · [Memory pass eval](memory-pass-eval.md) · [Tool choice eval](tool-choice-eval.md) |
-| Contributing | [README Development](../README.md#development) → [Decision records](adr/README.md) |
+| Contributing | [AGENTS.md](../AGENTS.md) → [README Development](../README.md#development) → [Decision records](adr/README.md) |
 
 ## Ownership
 

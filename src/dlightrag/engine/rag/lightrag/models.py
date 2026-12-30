@@ -54,10 +54,10 @@ def adapt_completion_for_lightrag(completion: Callable[..., Any]) -> Callable[..
         prompt: str,
         *,
         system_prompt: str | None = None,
-        hashing_kv: Any = None,  # noqa: ARG001
+        hashing_kv: Any = None,
         history_messages: list[dict[str, Any]] | None = None,
-        keyword_extraction: bool = False,  # noqa: ARG001
-        enable_cot: bool = False,  # noqa: ARG001
+        keyword_extraction: bool = False,
+        enable_cot: bool = False,
         **kwargs: Any,
     ) -> Any:
         messages: list[dict[str, Any]] = []

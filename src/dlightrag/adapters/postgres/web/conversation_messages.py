@@ -226,7 +226,7 @@ JOIN web_conversation_messages AS m
 WHERE t.principal_id = $1 AND t.answer_run_id = $2::uuid
   AND m.sequence < t.turn_number
   AND m.sequence > {_READ_BEFORE}
-"""  # noqa: S608 - interpolates only trusted SQL fragments
+"""  # interpolates only trusted SQL fragments
 
 _RECEIVED_BY_RUN = f"""
 SELECT m.message_id::text AS message_id, m.sequence,
@@ -235,9 +235,9 @@ SELECT m.message_id::text AS message_id, m.sequence,
 {_WINDOW_OF_RUN}
 ORDER BY m.sequence
 LIMIT $3
-"""  # noqa: S608 - interpolates only trusted SQL fragments
+"""  # interpolates only trusted SQL fragments
 
-_COUNT_RECEIVED_BY_RUN = f"SELECT count(*) {_WINDOW_OF_RUN}"  # noqa: S608
+_COUNT_RECEIVED_BY_RUN = f"SELECT count(*) {_WINDOW_OF_RUN}"
 
 _NOTE_READ = """
 UPDATE web_conversation_turns

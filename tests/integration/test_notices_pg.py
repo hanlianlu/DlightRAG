@@ -133,7 +133,7 @@ def _note(subject: str = "a", severity: Severity = Severity.INFO):
 async def _rows(pool: Any, where: str = "TRUE") -> list[Any]:
     async with pool.acquire() as conn:
         return await conn.fetch(
-            f"SELECT * FROM dlightrag_notices WHERE {where} ORDER BY opened_seq"  # noqa: S608
+            f"SELECT * FROM dlightrag_notices WHERE {where} ORDER BY opened_seq"
         )
 
 
@@ -751,3 +751,140 @@ async def test_a_push_endpoint_leaves_its_former_owner_when_another_registers_it
         await push_store.find_subscription_id(owner_id="dave", endpoint_hash="browser-2")
         == daves_other
     )
+
+
+async def test_pg_resolve_target_closes_open_conversation_notices_and_clears_dead_targets(
+    pool: Any, store: PGNoticeStore
+) -> None:
+    from dlightrag.application.notices.core_types import (
+        GOAL_BLOCKED,
+        GOAL_COMPLETED,
+        GoalBlockedParams,
+        GoalCompletedParams,
+    )
+    from dlightrag.application.notices.model import TargetKind
+
+    service = _service(store)
+    cid_deleted = str(uuid.uuid7())
+    cid_other = str(uuid.uuid7())
+
+    await service.raise_notice(
+        GOAL_BLOCKED.draft(
+            DAVE,
+            "g-deleted",
+            GoalBlockedParams(rounds=1, max_rounds=20),
+            target=Target.conversation(cid_deleted),
+        )
+    )
+    await service.raise_notice(
+        GOAL_COMPLETED.draft(
+            DAVE,
+            "g-deleted-old",
+            GoalCompletedParams(rounds=3, max_rounds=20),
+            target=Target.conversation(cid_deleted),
+        )
+    )
+    await service.resolve_notice(DAVE, GOAL_COMPLETED.key("g-deleted-old"))
+    await service.raise_notice(
+        GOAL_BLOCKED.draft(
+            DAVE,
+            "g-keep",
+            GoalBlockedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_other),
+        )
+    )
+    await service.raise_notice(_paused("s-keep"))
+    await service.raise_notice(_note("deployment-note"))
+    await service.raise_notice(
+        GOAL_BLOCKED.draft(
+            ERIN,
+            "g-erin",
+            GoalBlockedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_deleted),
+        )
+    )
+
+    assert await store.resolve_target(DAVE, TargetKind.CONVERSATION, ()) == 0
+    assert await store.resolve_target(DAVE, TargetKind.CONVERSATION, (cid_deleted,)) == 1
+
+    rows = {(row["owner_id"], row["key"]): row for row in await _rows(pool)}
+    assert rows[("dave", GOAL_BLOCKED.key("g-deleted"))]["resolved_at"] is not None
+    assert rows[("dave", GOAL_BLOCKED.key("g-deleted"))]["target"] is None
+    assert rows[("dave", GOAL_COMPLETED.key("g-deleted-old"))]["target"] is None
+    assert rows[("dave", GOAL_BLOCKED.key("g-keep"))]["resolved_at"] is None
+    assert rows[("dave", SCHEDULE_PAUSED.key("s-keep"))]["resolved_at"] is None
+    assert rows[(None, OPERATOR_NOTE.key("deployment-note"))]["resolved_at"] is None
+    assert rows[("erin", GOAL_BLOCKED.key("g-erin"))]["resolved_at"] is None
+
+    assert await store.resolve_target(DAVE, TargetKind.CONVERSATION) == 1
+    rows = {(row["owner_id"], row["key"]): row for row in await _rows(pool)}
+    assert rows[("dave", GOAL_BLOCKED.key("g-keep"))]["resolved_at"] is not None
+    assert rows[("dave", GOAL_BLOCKED.key("g-keep"))]["target"] is None
+    assert rows[("dave", SCHEDULE_PAUSED.key("s-keep"))]["resolved_at"] is None
+    assert rows[(None, OPERATOR_NOTE.key("deployment-note"))]["resolved_at"] is None
+    assert rows[("erin", GOAL_BLOCKED.key("g-erin"))]["resolved_at"] is None
+
+
+async def test_pg_mark_target_read_marks_receipts_and_resolves_ends_when_read(
+    pool: Any, store: PGNoticeStore
+) -> None:
+    from dlightrag.application.notices.core_types import (
+        GOAL_BLOCKED,
+        GOAL_COMPLETED,
+        GoalBlockedParams,
+        GoalCompletedParams,
+    )
+    from dlightrag.application.notices.model import TargetKind, Unread
+
+    service = _service(store)
+    reader = Reader("dave", deployment=False)
+    cid = str(uuid.uuid7())
+    cid_other = str(uuid.uuid7())
+
+    await service.raise_notice(
+        GOAL_COMPLETED.draft(
+            DAVE,
+            "g-done-pg",
+            GoalCompletedParams(rounds=2, max_rounds=10),
+            target=Target.conversation(cid),
+        )
+    )
+    await service.raise_notice(
+        GOAL_BLOCKED.draft(
+            DAVE,
+            "g-blocked-pg",
+            GoalBlockedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid),
+        )
+    )
+    await service.raise_notice(
+        GOAL_COMPLETED.draft(
+            DAVE,
+            "g-other-pg",
+            GoalCompletedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_other),
+        )
+    )
+    await service.raise_notice(
+        GOAL_COMPLETED.draft(
+            ERIN,
+            "g-erin-pg",
+            GoalCompletedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid),
+        )
+    )
+
+    unread = await service.mark_target_read(reader, kind=TargetKind.CONVERSATION, ref=cid.upper())
+    assert unread == Unread(action=1, alert=0, info=0)
+
+    rows = {(row["owner_id"], row["key"]): row for row in await _rows(pool)}
+    assert rows[("dave", GOAL_COMPLETED.key("g-done-pg"))]["resolved_at"] is not None
+    assert rows[("dave", GOAL_COMPLETED.key("g-done-pg"))]["resolved_by"] == "dave"
+    assert rows[("dave", GOAL_BLOCKED.key("g-blocked-pg"))]["resolved_at"] is None
+    assert rows[("dave", GOAL_COMPLETED.key("g-other-pg"))]["resolved_at"] is None
+    assert rows[("erin", GOAL_COMPLETED.key("g-erin-pg"))]["resolved_at"] is None
+
+    open_views = await service.list(reader, resolved=False, locale="en")
+    by_key = {v.notice.key: v for v in open_views}
+    assert by_key[GOAL_BLOCKED.key("g-blocked-pg")].read is True
+    assert by_key[GOAL_COMPLETED.key("g-other-pg")].read is False

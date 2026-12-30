@@ -61,7 +61,7 @@ class OpaqueCursorEnvelope:
 
     A cursor is opaque in fact, not only in name: its fields (catalog keys a
     caller may not be allowed to see) are encrypted with AES-256-GCM, so a
-    holder learns nothing but whether two cursors are the same. The nonce is
+    holder learns a cursor's length and whether two are the same, and nothing else. The nonce is
     derived from the payload, which keeps each cursor's token stable.
 
     Concrete cursor modules retain responsibility for typed field conversion;

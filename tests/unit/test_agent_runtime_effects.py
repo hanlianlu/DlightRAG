@@ -69,6 +69,7 @@ from dlightrag.engine.agent.session.runtime import (
     AgentOperationCancelled,
     AgentSessionEvent,
     AgentSessionRuntime,
+    SessionLeaseLostError,
     ToolEffectResult,
 )
 from dlightrag.engine.agent.skills import LoadSkillInput
@@ -95,7 +96,7 @@ from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
-from dlightrag.engine.runtime.coordinator import RunCancellationObserved
+from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
 from tests.support.evidence import add_rows
 from tests.support.in_memory_session_repository import RecordingAgentSessionRepository
@@ -234,6 +235,24 @@ async def test_settlement_keeps_what_a_reader_is_shown_beside_the_whole_result()
 
     assert settled.result.reader_text == "[...]"
     assert settled.result.text_content == "| Gate 3 | ROIC |"
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected"),
+    [
+        (RunCancellationObserved(), AgentOperationCancelled),
+        (LeaseLostError(), SessionLeaseLostError),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_tool_that_meets_the_runs_stop_ends_the_operation_as_the_stop(
+    raised: Exception, expected: type[Exception]
+) -> None:
+    async def execute(_input: BaseModel, _runtime: Any) -> ToolResult:
+        raise raised
+
+    with pytest.raises(expected):
+        await _settle_bounded_tool(answer_model_profile(), "", execute=execute)
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,10 @@ import {html, nothing, type TemplateResult} from 'lit';
 import {icon} from '../design-system/index.ts';
 import styles from '../styles/activity.module.css';
 
+/** Bodies longer than this stay unmounted while their `<details>` fold is closed when `lazy` is set,
+ *  avoiding hundreds of kilobytes of off-screen `<pre>` text nodes while keeping short outputs intact. */
+const LAZY_FOLD_CHARS = 512;
+
 interface FoldView {
   /** The words on the line a reader presses. */
   label: TemplateResult | string;
@@ -36,10 +40,16 @@ interface FoldView {
   callId?: string;
   /** What kind of step this is, so the Run timeline can find the row it came from. */
   stepKind?: string;
+  /** Stable fold key carried on the list item so programmatic focus opens the matching lazy fold synchronously. */
+  stepKey?: string;
   /** Optional header badge shown above the summary inside the step list item (e.g. Turn marker). */
   prefix?: TemplateResult | typeof nothing;
   /** Optional rich detail rendered immediately after the output box inside `<details>`. */
   after?: TemplateResult | typeof nothing;
+  /** Defer mounting long string bodies (> 512 chars) and `after` details until the fold opens. */
+  lazy?: boolean;
+  /** Current open state tracked by the parent when `lazy` is enabled. */
+  open?: boolean;
   /** Fired when the user opens or closes this fold (used for lazy step detail fetching). */
   onToggle?: (open: boolean) => void;
 }
@@ -56,8 +66,11 @@ export function foldView({
   resultSequence,
   callId,
   stepKind,
+  stepKey,
   prefix = nothing,
   after = nothing,
+  lazy = false,
+  open = false,
   onToggle,
 }: FoldView): TemplateResult {
   const handleToggle = onToggle
@@ -65,6 +78,9 @@ export function foldView({
         onToggle((event.currentTarget as HTMLDetailsElement).open);
       }
     : undefined;
+  const deferBody = lazy && !open && typeof body === 'string' && body.length > LAZY_FOLD_CHARS;
+  const shownBody = deferBody ? '' : body;
+  const shownAfter = lazy && !open ? nothing : after;
   const inside = html`
       ${prefix}
       <details @toggle=${handleToggle ?? nothing}>
@@ -73,9 +89,9 @@ export function foldView({
           ${icon('disclosure', {size: 'xs', className: styles.chevron})}
         </summary>
         ${wordless || prose
-          ? html`<div class="${styles.full} ${prose ? styles.prose : ''}" tabindex="0">${body}</div>`
-          : html`<pre class=${styles.full} tabindex="0">${body}</pre>`}
-        ${after}
+          ? html`<div class="${styles.full} ${prose ? styles.prose : ''}" tabindex="0">${shownBody}</div>`
+          : html`<pre class=${styles.full} tabindex="0">${shownBody}</pre>`}
+        ${shownAfter}
       </details>
   `;
   // A list item outside a list is a violation, so the one the callers that lead a list ask for is
@@ -83,6 +99,7 @@ export function foldView({
   return as === 'li'
     ? html`<li class="${styles.step} ${tone} ${className}" data-sequence=${sequence ?? nothing}
             data-result-sequence=${resultSequence ?? nothing}
-            data-call-id=${callId ?? nothing} data-step-kind=${stepKind ?? nothing}>${inside}</li>`
+            data-call-id=${callId ?? nothing} data-step-kind=${stepKind ?? nothing}
+            data-step-key=${stepKey ?? nothing}>${inside}</li>`
     : inside;
 }

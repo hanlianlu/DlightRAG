@@ -7,6 +7,7 @@ from starlette.exceptions import HTTPException
 from starlette.responses import Response
 from starlette.staticfiles import StaticFiles
 
+from dlightrag.adapters.http.browser.etag import etag_matches
 from dlightrag.adapters.http.browser.pygments_css import pygments_css
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -22,8 +23,8 @@ class WebStaticFiles(StaticFiles):
             raise HTTPException(status_code=404)
         if path == "pygments.css":
             body, etag = pygments_css()
-            headers = {"ETag": etag, "Cache-Control": "no-cache"}
-            if etag in Headers(scope=scope).get("if-none-match", ""):
+            headers = {"ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"}
+            if etag_matches(Headers(scope=scope).getlist("if-none-match"), etag):
                 return Response(status_code=304, headers=headers)
             return Response(body, media_type="text/css", headers=headers)
         response = await super().get_response(path, scope)

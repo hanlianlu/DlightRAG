@@ -3,13 +3,13 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _version
 from typing import TYPE_CHECKING, Any
 
 try:
-    from importlib.metadata import version as _version
-
     __version__ = _version("dlightrag")
-except Exception:
+except PackageNotFoundError:
     __version__ = "0.0.0"
 
 if TYPE_CHECKING:

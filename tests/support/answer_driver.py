@@ -6,7 +6,7 @@ real ``AnswerExecutor`` over a real ``AnswerModelRuntime`` (real ``ToolModel`` a
 ``CompletionModel`` over a ``RecordingProvider``), the real resource resolver, and the in-memory
 Agent Session and workspace stores. The three seams the executor reaches outside its package are
 doubles that record: retrieval (``engine.rag`` answers a fixed ``RetrievalResult`` and notes each
-call) and the run store. What a Run hands back is what it sent a provider and what it stored, so a
+call) and the run store. The Run executes under a real ``RunSession``. What a Run hands back is what it sent a provider and what it stored, so a
 refactor under the executor is checked against bytes, not against its own structure.
 
 The driver relies on what ``AnswerExecutor.execute`` itself uses (a ``RunSession``, the Session
@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from dlightrag_memory import MemoryProvenance, MemoryRecord
@@ -86,17 +86,19 @@ from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.evidence.model import EVIDENCE_SCHEMA_REVISION
 from dlightrag.engine.rag.retrieval.models import MetadataFilter, RetrievalOptions
 from dlightrag.engine.rag.retrieval.results import RetrievalResult
-from dlightrag.engine.runtime.coordinator import LeaseLostError, RunSession
+from dlightrag.engine.runtime.coordinator import LeaseLostError
 from dlightrag.engine.runtime.errors import RunExecutionError
-from dlightrag.engine.runtime.records import Succeeded
+from dlightrag.engine.runtime.records import RunEvent, Succeeded
 from dlightrag.engine.web_sources.rotation import KeyedWebSourceAdapter
 from dlightrag.engine.web_sources.service import WebSourceService
-from tests.support.answer_children import InMemoryChildStore
+from tests.support.answer_children import InMemoryChildSessions
 from tests.support.host_sandbox import HostSandboxProvider
 from tests.support.in_memory_session_repository import RecordingAgentSessionRepository
 from tests.support.model_connections import StaticBindings, StaticBindingsSource, StaticPosition
 from tests.support.model_provider import ProviderRequest, RecordingProvider
 from tests.support.modules import registry_of, replacing
+from tests.support.run_session import emitted, run_session
+from tests.support.run_store import MemoryRunStore
 from tests.support.tool_shapes import ToolShape
 from tests.support.workspace_store import InMemoryWorkspaceStore
 
@@ -320,18 +322,18 @@ class _Capabilities:
         )
 
 
-class RunStore(InMemoryChildStore):
-    """The Answer run store as the executor reads it: one routing row, Children, no uploads, and
-    each Run's Tool events and attachment rows, which outlive the attempt that wrote them."""
+class RunStore(InMemoryChildSessions, MemoryRunStore):
+    """The Answer run store as the executor reads it: the Runs' rows and events, one routing row,
+    Children, no uploads, and attachment rows, which outlive the attempt that wrote them."""
 
     def __init__(self) -> None:
         self.fencing_epoch = 1
-        super().__init__(lambda: self.fencing_epoch)
+        InMemoryChildSessions.__init__(self, lambda: self.fencing_epoch)
+        MemoryRunStore.__init__(self)
         #: The Skills the Session's earlier Runs loaded, which a scoped memory waits for.
         self.loaded_skills: tuple[str, ...] = ()
         #: The durable Skill events of the Session's earlier Runs, one tuple per Run, oldest first.
         self.session_skill_runs: tuple[Any, ...] = ()
-        self.events: dict[str, list[SimpleNamespace]] = {}
         #: ``(run_id, relative_path)`` to its row, written by ``AnswerRepository`` as it settles.
         self.attachments: dict[tuple[str, str], Any] = {}
 
@@ -353,11 +355,6 @@ class RunStore(InMemoryChildStore):
 
     async def list_fetched_resources(self, **_kwargs: Any) -> tuple[()]:
         return ()
-
-    async def read_event_page(
-        self, *, run_id: str, after_sequence: int = 0, **_kwargs: Any
-    ) -> list[Any]:
-        return self.events.get(run_id, [])[after_sequence:]
 
     async def branch_loaded_skills(self, **_kwargs: Any) -> tuple[str, ...]:
         return self.loaded_skills
@@ -629,6 +626,8 @@ class AnswerWorld:
         """Fence the claim in force, as a lease transfer does: its next write is refused."""
         self.store.fencing_epoch += 1
         self.repository.transfer_lease(self.store.fencing_epoch)
+        for row in self.store.runs.values():
+            row["fencing_epoch"] = self.store.fencing_epoch
 
     async def run(
         self,
@@ -660,38 +659,13 @@ class AnswerWorld:
         self.repository.run_id = run_id
         workspace_store = self._workspaces.setdefault(run_id, InMemoryWorkspaceStore())
         workspace_store.session_notes = self._notes
-        events: list[str] = []
-        tool_events: dict[str, list[dict[str, Any]]] = {}
-
-        async def enter_phase(phase: str) -> None:
-            events.append(f"phase:{phase}")
-
-        async def emit_token(text: str) -> None:
-            events.append(f"token:{text}")
-
-        async def reset_output() -> None:
-            events.append("reset_output")
-
-        async def emit_tool_event(kind: str, payload: Mapping[str, Any]) -> None:
-            # What a client is told of a tool, without the wall time the call took and the id of
-            # the attempt; grouped by call, since two agents' calls interleave as they please.
-            shown = {k: v for k, v in payload.items() if k not in {"duration_ms", "attempt_id"}}
-            tool_events.setdefault(str(payload.get("call_id")), []).append({kind: shown})
-            kept = self.store.events.setdefault(run_id, [])
-            kept.append(
-                SimpleNamespace(sequence=len(kept) + 1, event_type=kind, payload=dict(payload))
-            )
-
-        async def nothing(*_args: Any, **_kwargs: Any) -> None:
-            return None
-
-        session = MagicMock(
+        session = run_session(
+            self.store,
             owner_id=OWNER_ID,
             run_id=run_id,
             worker_id=f"worker-{epoch}",
             fencing_epoch=epoch,
             started_at=began,
-            durable_progress_version=0,
             prepared_input=await self.prepared_input(
                 query,
                 run_id=run_id,
@@ -702,24 +676,17 @@ class AnswerWorld:
                 timezone=timezone,
             ),
             workspace_epoch=workspace_store.workspace_epoch if recovered else None,
-            checkpoint=None,
-            cancel_requested=False,
-            enter_phase=enter_phase,
-            emit_token=emit_token,
-            emit_tool_event=emit_tool_event,
-            reset_output=reset_output,
-            check_cancelled=nothing,
-            flush_tokens=nothing,
+            session_repository=self.repository,
+            workspace_store=workspace_store,
         )
-        session.execution.session_repository = self.repository
-        session.execution.workspace_store = workspace_store
-        session.execution.fencing_epoch = epoch
+        earlier_events = len(emitted(self.store, run_id))
 
         first_request = len(self.provider.requests)
         first_retrieval = len(self.retrieval.calls)
         result: dict[str, Any] | None = None
         try:
-            outcome = await self.executor.execute(cast(RunSession, session))
+            outcome = await self.executor.execute(session)
+            await session.flush_tokens()
             assert isinstance(outcome, Succeeded), outcome
             result = _json(outcome.result)
             ended = "completed"
@@ -740,6 +707,9 @@ class AnswerWorld:
             if not fails:
                 raise
             ended = "lease_lost"
+        finally:
+            await session.aclose()
+        attempt_events = emitted(self.store, run_id)[earlier_events:]
         lanes: dict[str, list[ProviderRequest]] = {}
         for request in self.provider.requests[first_request:]:
             lanes.setdefault(self.script.route(request), []).append(request)
@@ -747,8 +717,8 @@ class AnswerWorld:
             query=query,
             requests=lanes,
             retrieval_calls=self.retrieval.calls[first_retrieval:],
-            client_events=events,
-            tool_events=tool_events,
+            client_events=_told_events(attempt_events),
+            tool_events=_tool_events(attempt_events),
             outcome=ended,
             result=result,
             session=await self.session_state() if observe_session else None,
@@ -767,6 +737,42 @@ class AnswerWorld:
         leaked = [p for p in {str(self.tmp_path), str(self.tmp_path.resolve())} if p in text]
         assert not leaked, f"a path of this test leaked into the record: {leaked}"
         return document
+
+
+#: The events that are the Run's own, so every other one is a Tool's.
+_RUN_EVENTS = frozenset({"progress", "token", "reasoning", "reset", "done", "error"})
+
+
+def _told_events(events: Sequence[RunEvent]) -> list[str]:
+    """What a client is told of the answer: its phases, resets and text. Adjacent batches of one
+    channel are joined, since where the session cut a batch depends on the clock."""
+    told: list[str] = []
+    channel: str | None = None
+    for event in events:
+        if event.event_type in ("token", "reasoning"):
+            text = str(event.payload["text"])
+            if channel == event.event_type:
+                told[-1] += text
+            else:
+                told.append(f"{event.event_type}:{text}")
+        elif event.event_type == "progress":
+            told.append(f"phase:{event.payload['phase']}")
+        elif event.event_type == "reset":
+            told.append("reset_output")
+        channel = event.event_type
+    return told
+
+
+def _tool_events(events: Sequence[RunEvent]) -> dict[str, list[dict[str, Any]]]:
+    """What a client is told of a tool, without the wall time the call took and the id of the
+    attempt; grouped by call, since two agents' calls interleave as they please."""
+    told: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        if event.event_type in _RUN_EVENTS:
+            continue
+        shown = {k: v for k, v in event.payload.items() if k not in {"duration_ms", "attempt_id"}}
+        told.setdefault(str(event.payload.get("call_id")), []).append({event.event_type: shown})
+    return told
 
 
 def golden_document(case: str, description: str, **body: Any) -> dict[str, Any]:

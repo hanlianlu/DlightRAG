@@ -141,7 +141,7 @@ def hides_secret_value(key: object, value: object) -> bool:
         return not names_a_token_count(key)
     try:
         return bool(value)
-    except Exception:  # a truth value that cannot be read still hides
+    except Exception:  # noqa: BLE001 - a foreign __bool__; an unreadable truth value still hides
         return True
 
 
@@ -188,7 +188,7 @@ def digest(value: object) -> str:
     """
     try:
         encoded = value if isinstance(value, bytes) else str(value).encode("utf-8", "surrogatepass")
-    except Exception:
+    except Exception:  # noqa: BLE001 - a foreign __str__; the type name stands in
         encoded = type(value).__name__.encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:DIGEST_CHARS]
 
@@ -207,7 +207,7 @@ def private_placeholder(value: object, *, label: str | None = None) -> str:
         return f"[{name}: {len(raw)} bytes, sha256:{digest(raw)}]"
     try:
         text = str(value)
-    except Exception:
+    except Exception:  # noqa: BLE001 - a foreign __str__; the placeholder says so
         return f"[{name}: unprintable value of type {type(value).__name__}]"
     return f"[{name}: {len(text)} chars, sha256:{digest(text)}]"
 
@@ -224,18 +224,24 @@ def private_path_placeholder(value: object) -> str:
     """
     try:
         text = str(value)
-    except Exception:
+    except Exception:  # noqa: BLE001 - a foreign __str__; the placeholder says so
         return f"[private path: unprintable value of type {type(value).__name__}]"
-    basename = text.replace("\\", "/").rstrip("/").rpartition("/")[2]
+    basename = _encodable(text.replace("\\", "/").rstrip("/").rpartition("/")[2])
     label = f"private path: {basename}" if basename else "private path"
     return f"[{label}: {len(text)} chars, sha256:{digest(text)}]"
+
+
+def _encodable(text: str) -> str:
+    """``text`` as the wire can carry it: a lone surrogate, which UTF-8 has no form for and which
+    would fail the whole batch it rides in, is written as its escape."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def bounded_text(value: object, *, max_length: int = MAX_TEXT) -> str:
     """Bound one exported string while preserving its original line structure."""
     try:
-        text = str(value)
-    except Exception:
+        text = _encodable(str(value))
+    except Exception:  # noqa: BLE001 - a foreign __str__; the placeholder says so
         return f"[unprintable value of type {type(value).__name__}]"
     if len(text) <= max_length:
         return text
@@ -314,12 +320,12 @@ def _masked_value(key: object, value: object) -> Any:
 
 
 def _readable_key(key: object) -> object:
-    """Return a key the classifier can read; an unreadable one is replaced."""
+    """Return a key the classifier can read and the wire can carry; an unreadable one is replaced."""
     try:
-        str(key)
-    except Exception:
+        text = str(key)
+    except Exception:  # noqa: BLE001 - a foreign __str__; the key is named unprintable
         return "[unprintable key]"
-    return key
+    return _encodable(text) if isinstance(key, str) else key
 
 
 __all__ = [

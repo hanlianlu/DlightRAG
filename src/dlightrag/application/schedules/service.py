@@ -11,6 +11,7 @@ was readable when the Schedule was written is not trusted.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -40,6 +41,7 @@ from dlightrag.application.schedules.notices import (
     resolve_check_notices,
     resolve_fire_failed,
     resolve_paused,
+    resolve_schedule_target,
     resolve_unconfirmed,
 )
 from dlightrag.application.schedules.store import DueFire, ScheduleStore, TriggerRate
@@ -292,8 +294,9 @@ class ScheduleService:
             confirmed_at=confirmed_at,
         )
         if resumed is not None:
-            await resolve_paused(self._notices, owner_id, schedule_id)
-            await resolve_unconfirmed(self._notices, owner_id, schedule_id)
+            canonical_id = _canonical_schedule_id(schedule_id)
+            await resolve_paused(self._notices, owner_id, canonical_id)
+            await resolve_unconfirmed(self._notices, owner_id, canonical_id)
         return resumed or await self._store.get(owner_id, schedule_id)
 
     async def delete(self, user: UserContext, schedule_id: str) -> bool:
@@ -301,10 +304,12 @@ class ScheduleService:
         owner_id = owner_id_from_user(user)
         deleted = await self._store.delete(owner_id, schedule_id)
         if deleted:
-            await resolve_paused(self._notices, owner_id, schedule_id)
-            await resolve_fire_failed(self._notices, owner_id, schedule_id)
-            await resolve_unconfirmed(self._notices, owner_id, schedule_id)
-            await resolve_check_notices(self._notices, owner_id, schedule_id)
+            canonical_id = _canonical_schedule_id(schedule_id)
+            await resolve_paused(self._notices, owner_id, canonical_id)
+            await resolve_fire_failed(self._notices, owner_id, canonical_id)
+            await resolve_unconfirmed(self._notices, owner_id, canonical_id)
+            await resolve_check_notices(self._notices, owner_id, canonical_id)
+            await resolve_schedule_target(self._notices, owner_id, canonical_id)
         return deleted
 
     async def reconcile_notices(self) -> None:
@@ -416,6 +421,13 @@ def _external_text(text: str | None) -> str | None:
     if len(text) > EXTERNAL_TEXT_MAX_CHARS:
         raise ScheduleInputError(f"the text is at most {EXTERNAL_TEXT_MAX_CHARS} characters")
     return text
+
+
+def _canonical_schedule_id(schedule_id: str) -> str:
+    try:
+        return str(uuid.UUID(schedule_id))
+    except ValueError:
+        return schedule_id
 
 
 __all__ = ["FIRES_PAGE_DEFAULT", "FIRES_PAGE_MAX", "FiresPage", "ScheduleService"]

@@ -149,15 +149,15 @@ async def test_exclusive_gate_polls_try_lock(monkeypatch: pytest.MonkeyPatch) ->
     assert not any("dlightrag_workspace_meta" in query for query, _ in conn.calls)
 
 
-def _acquire(conn: Any) -> Any:  # noqa: ANN001, ANN401
+def _acquire(conn: Any) -> Any:
     async def acquire() -> Any:
         return conn
 
     return acquire
 
 
-def _run_with(conn: Any) -> Any:  # noqa: ANN001, ANN401
-    async def run(operation: Any) -> Any:  # noqa: ANN401
+def _run_with(conn: Any) -> Any:
+    async def run(operation: Any) -> Any:
         return await operation(conn)
 
     return run
@@ -188,7 +188,7 @@ async def test_gate_semaphore_bounds_concurrent_gated_writes(
         async def close(self) -> None:
             self.closed = True
 
-    def _acquire(conn: Any) -> Any:  # noqa: ANN001, ANN401
+    def _acquire(conn: Any) -> Any:
         async def acquire() -> Any:
             return conn
 

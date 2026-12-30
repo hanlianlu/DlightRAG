@@ -49,7 +49,7 @@ def _parse_retry_after(value: str | None) -> float | None:
             target = target.replace(tzinfo=UTC)
         delta = (target - datetime.now(UTC)).total_seconds()
         return max(1.0, delta)
-    except Exception:
+    except ValueError:
         return None
 
 

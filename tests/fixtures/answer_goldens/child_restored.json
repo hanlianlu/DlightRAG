@@ -4845,6 +4845,7 @@
         "phase:preparing",
         "phase:working",
         "phase:generating",
+        "reset_output",
         "token:The harbor logged 412 vessel calls in the first quarter [1-1]."
       ],
       "outcome": "completed",

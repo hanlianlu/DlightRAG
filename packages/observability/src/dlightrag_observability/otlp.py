@@ -95,8 +95,7 @@ GEN_AI_REQUEST_MODEL: Final[str] = "gen_ai.request.model"
 GEN_AI_RESPONSE_MODEL: Final[str] = "gen_ai.response.model"
 GEN_AI_USAGE_INPUT: Final[str] = "gen_ai.usage.input_tokens"
 GEN_AI_USAGE_OUTPUT: Final[str] = "gen_ai.usage.output_tokens"
-#: The cache-read counter. The name is the registry's; ``input_cached_tokens`` was
-#: never one, in any revision.
+#: The cache-read counter, under the registry's name.
 GEN_AI_USAGE_CACHE_READ: Final[str] = "gen_ai.usage.cache_read.input_tokens"
 #: The cache-write counter: "the number of input tokens written to a provider-managed
 #: cache", which the registry says SHOULD be included in the input counter, as the read
@@ -139,9 +138,8 @@ DLIGHTRAG_COMPLETION_START: Final[str] = "dlightrag.completion_start_time"
 DLIGHTRAG_ERROR_KIND: Final[str] = "dlightrag.error.kind"
 
 #: A level a caller named that is neither ``ERROR`` (the span's status) nor the
-#: "no opinion" levels. The app's level authority lives behind :func:`span_status`,
-#: so this key is the module's own; it is not part of the published surface and a
-#: query should read the span's status instead.
+#: "no opinion" levels. The key is the module's own; it is not part of the published
+#: surface and a query should read the span's status instead.
 _LEVEL_ATTRIBUTE: Final[str] = "dlightrag.observation.level"
 
 #: The status description a caller named, and the fallback an alert reads when a
@@ -443,7 +441,7 @@ class _Observation:
                 span.set_attribute(attribute, _json_attribute(value))
         completion_start = kwargs.pop("completion_start_time", None)
         if completion_start is not None:
-            span.set_attribute(DLIGHTRAG_COMPLETION_START, str(completion_start))
+            span.set_attribute(DLIGHTRAG_COMPLETION_START, _bounded_text(completion_start))
         if kwargs:
             logger.debug("Ignoring unknown observation update keys: %s", sorted(kwargs))
 
@@ -631,8 +629,8 @@ def _log_attributes(record: logging.LogRecord) -> dict[str, Any]:
     # function is qualified the way the runtime names it.
     file_path = _masked_code_path(record.pathname)
     if file_path is not None:
-        attributes[_CODE_FILE_PATH] = file_path
-    attributes[_CODE_FUNCTION_NAME] = _qualified_function_name(record)
+        attributes[_CODE_FILE_PATH] = _bounded_text(file_path)
+    attributes[_CODE_FUNCTION_NAME] = _bounded_text(_qualified_function_name(record))
     attributes[_CODE_LINE_NUMBER] = record.lineno
     return attributes
 
@@ -709,7 +707,7 @@ class _LogHandler(logging.Handler):
                 body=mask_payload(record.getMessage()),
                 attributes=_log_attributes(record),
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - a log of it would recurse or unmask
             return
 
 
@@ -963,7 +961,7 @@ class OtlpTelemetry:
         if provider:
             attributes[GEN_AI_PROVIDER] = _bounded_text(_rendered_provider(provider))
         if model:
-            attributes[GEN_AI_REQUEST_MODEL] = str(model)
+            attributes[GEN_AI_REQUEST_MODEL] = _bounded_text(model)
         if tool:
             attributes[GEN_AI_TOOL_NAME] = _bounded_text(tool)
         if model_parameters:
@@ -974,10 +972,10 @@ class OtlpTelemetry:
             attributes[DLIGHTRAG_METADATA] = _json_attribute(metadata)
         session = _session.get()
         if session:
-            attributes[SESSION_ID] = str(session)
+            attributes[SESSION_ID] = _bounded_text(session)
         user = _user.get()
         if user:
-            attributes[USER_ID] = str(user)
+            attributes[USER_ID] = _bounded_text(user)
         return attributes
 
 

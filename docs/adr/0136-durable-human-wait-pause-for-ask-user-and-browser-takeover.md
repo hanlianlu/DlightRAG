@@ -38,7 +38,7 @@ Resuming a paused Operation flows through one authenticated, idempotent control 
 - **Worker slot release vs. browser lease**:
   - `ask_user` releases the in-process worker slot immediately (same yield pattern as deferred Runs in [ADR 0007](0007-unified-durable-runs-and-execution-lanes.md) §1), allowing long human think time (default TTL up to 24 hours) with zero worker or DB-pool consumption.
   - `browser_takeover` keeps the leased headed browser member alive under bounded takeover activity heartbeats (default idle TTL 15 minutes) so the session cannot disappear mid-login; once the owner hands back, normal execution resumes on that live page.
-- **Person-started Parent Runs only**: `ask_user` is admitted **only** when `door.person_started` is true and `not shape.child` ([ADR 0019](0019-turn-accurate-forking-and-the-carry-point.md)). Unattended Schedule Fires and Child Sessions never receive `ask_user` (Children continue using `child_guidance` toward their Parent), preventing deadlocked background runs.
+- **Person-started Parent Runs only**: `ask_user` is admitted **only** when `door.person_started` is true and `not shape.child` ([ADR 0019](0019-turn-accurate-forking-and-the-carry-point.md)). Unattended Schedule Fires and Child Sessions never receive `ask_user` (Children continue using `ask_parent` toward their Parent), preventing deadlocked background runs.
 - **Owner Notice**: entering `WaitingForHuman` emits a single owner Notice (and Web Push when enabled) so an owner who switched tabs is notified immediately, and resolves the Notice when the wait settles.
 
 ### 4. Non-Goals

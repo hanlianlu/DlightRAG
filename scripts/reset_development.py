@@ -880,7 +880,7 @@ def confirm_database_name(
     database: str,
     *,
     yes: bool,
-    input_fn=input,  # noqa: A002 - injected prompt source for tests
+    input_fn=input,  # injected prompt source for tests
 ) -> bool:
     """Confirm a destructive reset by typing the exact database name.
 

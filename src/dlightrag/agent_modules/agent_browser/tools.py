@@ -1229,7 +1229,7 @@ class _Call:
             )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - refused below, form cleared
             logger.warning("An Agent Account could not be recorded (%s)", type(exc).__name__)
         if recorded is None:
             # The form must not be left holding a password nothing stored.
@@ -1283,7 +1283,7 @@ class _Call:
             # address alone, is how an account whose password cannot be opened recovers.
             try:
                 await accounts.mark_used(account)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - the form is already filled
                 # The form is filled, and the day Settings shows is not worth failing it for.
                 logger.warning(
                     "An Agent Account's last use could not be recorded (%s)", type(exc).__name__

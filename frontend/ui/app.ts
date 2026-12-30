@@ -242,6 +242,8 @@ export class DlApp extends LightElement {
     this.#stopFollowingRunActivity = null;
     this.#activityStore?.stop();
     this.#activityStore = null;
+    this.#seenConversationId = null;
+    this.handles.notices.setActiveConversation(null);
     this.#boot.cancel();
     this.#nativeModalOwners.clear();
     this.nativeModalOpen = false;
@@ -285,12 +287,18 @@ export class DlApp extends LightElement {
     this.#activityStore.start();
   }
 
-  /** Opening a conversation is reading its settled answers: take their unread marker away. */
+  /** Opening a conversation is reading its settled answers and notices: take their unread markers away. */
   #syncSeenConversation(): void {
-    const active = this.signedOut ? null : this.handles.conversations.activeConversationId;
-    if (active === this.#seenConversationId) return;
-    this.#seenConversationId = active;
-    if (active !== null) this.handles.runActivity.markConversationSeen(active);
+    const conversations = this.handles.conversations;
+    const active = this.signedOut ? null : conversations.activeConversationId;
+    if (active !== this.#seenConversationId) {
+      this.#seenConversationId = active;
+      if (active !== null) this.handles.runActivity.markConversationSeen(active);
+    }
+    // Only mark conversation Notices read once the conversation actually rendered, so a failed or
+    // unavailable load never resolves `ends_when_read` Notices the reader never saw.
+    const viewed = !this.signedOut && conversations.viewState === 'ready' ? active : null;
+    this.handles.notices.setActiveConversation(viewed);
   }
 
   async #load(): Promise<void> {

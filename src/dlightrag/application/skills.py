@@ -300,7 +300,7 @@ async def reader_view(
         await access.check(subject, AccessAction.PROTECTED_SKILL_TEXT_READ)
     except AccessDeniedError:
         is_admin = False
-    except Exception:  # noqa: BLE001 - an access store that is down must not unmask a reader
+    except Exception:  # an access store that is down must not unmask a reader
         logger.warning(
             "The %s access check failed; the reader is shown the placeholders",
             AccessAction.PROTECTED_SKILL_TEXT_READ,

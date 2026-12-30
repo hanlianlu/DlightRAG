@@ -572,8 +572,8 @@ async def test_human_response_endpoint_resumes_is_idempotent_and_enforces_fencin
     monkeypatch.setattr("tests.support.answer_service.ANSWER_OWNER", anon_owner)
     expires = datetime.datetime(2026, 12, 28, 4, 0, tzinfo=datetime.UTC)
     store = FakeRunStore()
-    store._run = replace(  # noqa: SLF001
-        store._run,  # noqa: SLF001
+    store._run = replace(
+        store._run,
         submitted_by=anon_owner,
         access_scope=RunAccessScope(kind="owner", scope_id=anon_owner),
         status="queued",
@@ -601,7 +601,7 @@ async def test_human_response_endpoint_resumes_is_idempotent_and_enforces_fencin
         return_value=linked_turn(
             run=replace(
                 answer_run(status="queued"),
-                run_id=store._run.run_id,  # noqa: SLF001
+                run_id=store._run.run_id,
                 phase="waiting_for_human",
                 human_wait=HumanWaitView(
                     wait_id="wait-abc",
@@ -614,7 +614,7 @@ async def test_human_response_endpoint_resumes_is_idempotent_and_enforces_fencin
     )
     app = create_app()
     app.state.application = application
-    run_id = store._run.run_id  # noqa: SLF001
+    run_id = store._run.run_id
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         # 422 when reply omits both selected_option and text
@@ -843,7 +843,7 @@ async def test_steer_wakes_parent_subagent_wait_and_owner_child_cancel_cancels_l
         query_worker_concurrency=1,
         corpus_mutation_worker_concurrency=1,
     )
-    run_record = replace(store._run, started_at=NOW)  # noqa: SLF001
+    run_record = replace(store._run, started_at=NOW)
     claimed = ClaimedRun(
         run=run_record,
         execution=RunExecutionContext(
@@ -857,13 +857,13 @@ async def test_steer_wakes_parent_subagent_wait_and_owner_child_cancel_cancels_l
     session = RunSession(
         store=AsyncMock(),
         claimed=claimed,
-        broker=coordinator._broker,  # noqa: SLF001
+        broker=coordinator._broker,
         writes=DurableWrites(),
     )
     host = SubagentHost()
     session.register_wake_callback(host.notify_parent)
     session.register_child_cancel_callback(host.cancel_local_task)
-    coordinator._sessions[store._run.run_id] = session  # noqa: SLF001
+    coordinator._sessions[store._run.run_id] = session
 
     # Start a long-running child task registered in SubagentHost._tasks
     child_cancelled = asyncio.Event()
@@ -886,7 +886,7 @@ async def test_steer_wakes_parent_subagent_wait_and_owner_child_cancel_cancels_l
     control = AnswerControl(store=store, coordinator=coordinator)
     receipt = await control.steer(
         owner_id=ANSWER_OWNER,
-        run_id=store._run.run_id,  # noqa: SLF001
+        run_id=store._run.run_id,
         instruction="Change focus right now",
     )
     assert receipt is not None
@@ -899,7 +899,7 @@ async def test_steer_wakes_parent_subagent_wait_and_owner_child_cancel_cancels_l
     )
     cancel_receipt = await control.child(
         owner_id=ANSWER_OWNER,
-        run_id=store._run.run_id,  # noqa: SLF001
+        run_id=store._run.run_id,
         child_session_id="child-1",
         action="cancel",
         idempotency_key="cancel-key-1",
@@ -926,8 +926,8 @@ async def test_human_response_hand_back_releases_active_in_process_live_browser_
     anon_owner = owner_id_from_user(None)
     monkeypatch.setattr("tests.support.answer_service.ANSWER_OWNER", anon_owner)
     store = FakeRunStore()
-    store._run = replace(  # noqa: SLF001
-        store._run,  # noqa: SLF001
+    store._run = replace(
+        store._run,
         submitted_by=anon_owner,
         access_scope=RunAccessScope(kind="owner", scope_id=anon_owner),
         status="running",
@@ -941,7 +941,7 @@ async def test_human_response_hand_back_releases_active_in_process_live_browser_
     application.answers.control = control
     application.web_conversations.turn_for_run = AsyncMock(
         return_value=linked_turn(
-            run=replace(answer_run(status="running"), run_id=store._run.run_id)  # noqa: SLF001
+            run=replace(answer_run(status="running"), run_id=store._run.run_id)
         )
     )
     live_session = FakeSession()
@@ -951,7 +951,7 @@ async def test_human_response_hand_back_releases_active_in_process_live_browser_
 
     app = create_app()
     app.state.application = application
-    run_id = store._run.run_id  # noqa: SLF001
+    run_id = store._run.run_id
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         res = await client.post(
@@ -1156,10 +1156,10 @@ async def test_driver_notice_pre_emit_correction_cancel_and_clock_skew_expiry(
         event_sink=sink,
         clock=lambda: now_ref[0],
     )
-    driver._runtime = runtime  # noqa: SLF001
+    driver._runtime = runtime
     driver._prepared = cast(
         Any, SimpleNamespace(context=SimpleNamespace(run_context_block=lambda: ""))
-    )  # noqa: SLF001
+    )
 
     # 2) Clock-skew grace wait: expires_at is only 0.05s in the future -> driver sleeps locally
     # and settles expiry instead of returning HumanWaitPause!
@@ -1170,17 +1170,17 @@ async def test_driver_notice_pre_emit_correction_cancel_and_clock_skew_expiry(
     monkeypatch.setattr("dlightrag.agent_modules.human_wait.tools.DEFAULT_ASK_USER_TTL_SECONDS", 1)
     # Build a 1-second ask_user tool so expires_at - now == 1s <= 5s grace window.
     short_ask = ask_user_tool()
-    effects._tools[short_ask.name] = short_ask  # noqa: SLF001
+    effects._tools[short_ask.name] = short_ask
 
     controls = cast(Any, SimpleNamespace(poll=AsyncMock(return_value=())))
-    paused = await driver._take_operations_to_their_end(controls)  # noqa: SLF001
+    paused = await driver._take_operations_to_their_end(controls)
     assert paused is None
     assert order.index("notice_started:ask_user") < order.index("sse:human_wait")
     assert "notice_resolved" in order
 
     # 3) Publication correction: if model calls ask_user during driver.correct(), the operation
     # is cancelled & closed cleanly (no unpaired tool_calls left behind!) before raising.
-    effects._turns.append(  # noqa: SLF001
+    effects._turns.append(
         AssistantTurn(
             text="",
             tool_calls=(
@@ -1193,7 +1193,7 @@ async def test_driver_notice_pre_emit_correction_cancel_and_clock_skew_expiry(
     monkeypatch.setattr(
         "dlightrag.agent_modules.human_wait.tools.DEFAULT_ASK_USER_TTL_SECONDS", 86_400
     )
-    effects._tools[ASK_USER_TOOL] = ask_user_tool()  # noqa: SLF001
+    effects._tools[ASK_USER_TOOL] = ask_user_tool()
 
     with pytest.raises(RunExecutionError, match="cannot suspend for human input"):
         await driver.correct("Fix publication formatting")

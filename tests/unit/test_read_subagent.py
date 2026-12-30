@@ -4,7 +4,6 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from dlightrag.engine.agent.run.children.persistence import InMemoryChildStore
 from dlightrag.engine.agent.run.children.subagents import (
     ChildOutcome,
     ChildStatus,
@@ -13,6 +12,7 @@ from dlightrag.engine.agent.run.children.subagents import (
 )
 from dlightrag.engine.agent.session.ids import SessionId
 from dlightrag.engine.agent.tools.contracts import ToolResult
+from tests.support.child_store import InMemoryChildStore
 from tests.support.modules import subagent_tools_of
 from tests.support.tool_helpers import tool_runtime
 

@@ -898,6 +898,10 @@ class RunRuntimeEffects:
         ) as tool_trace:
             try:
                 result = await tool.execute(validated, runtime)
+            except RunCancellationObserved as exc:
+                raise AgentOperationCancelled(exc) from exc
+            except LeaseLostError as exc:
+                raise SessionLeaseLostError(self._session_id.value) from exc
             except ConnectionRevokedError as exc:
                 # A Connection the tool needed was revoked: the Run fails with that kind, as on the
                 # provider path, and no other model answers in its place.

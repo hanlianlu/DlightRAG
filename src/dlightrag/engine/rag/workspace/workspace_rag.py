@@ -294,7 +294,7 @@ class WorkspaceRag:
         except BaseException:
             try:
                 await instance.aclose()
-            except BaseException:  # noqa: BLE001 - preserve the initialization failure
+            except BaseException:  # preserve the initialization failure
                 logger.warning("Failed to close partially initialized WorkspaceRag", exc_info=True)
             raise
         return instance
@@ -636,7 +636,7 @@ class WorkspaceRag:
                 await self._lightrag.finalize_storages()
             except asyncio.CancelledError as exc:
                 cancellation = defer_cancellation(cancellation, exc)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning("Failed to finalize LightRAG storages", exc_info=True)
         if cancellation is not None:
             raise cancellation
@@ -912,7 +912,12 @@ class WorkspaceRag:
                     raise
                 except TypeError, ValueError:
                     return _RemoteDownloadFailure(f"{safe_source_id}: source_uri is invalid")
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001 - a caller's key mapper
+                    logger.warning(
+                        "Resolving the source_uri of %s failed (%s)",
+                        safe_source_id,
+                        type(exc).__name__,
+                    )
                     return _RemoteDownloadFailure(f"{safe_source_id}: source_uri resolution failed")
 
                 try:
@@ -993,7 +998,7 @@ class WorkspaceRag:
                     )
                 except SourceDownloadContractError as exc:
                     return _RemoteDownloadFailure(str(exc))
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001 - the caller's source; this document fails
                     # The remote server is the caller's source, not a dependency of
                     # this deployment: a fetch that fails, even for a moment, is this
                     # document's failure, and the caller submits it again.
@@ -1682,8 +1687,11 @@ class WorkspaceRag:
 
         try:
             fetched = await idx.get_many(list(doc_meta))
-        except Exception:
-            fetched = {}  # enrichment is best-effort
+        except Exception as exc:  # noqa: BLE001 - a search result stands without its metadata
+            logger.warning(
+                "Chunk metadata lookup failed (%s); the results go without it", type(exc).__name__
+            )
+            fetched = {}
 
         for doc_id, meta in fetched.items():
             fetched_meta = {

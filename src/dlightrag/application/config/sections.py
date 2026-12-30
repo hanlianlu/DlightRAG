@@ -1020,8 +1020,8 @@ class DeploymentSettings(FrozenSettings):
     working_dir: str = "./dlightrag_storage"
     #: Whether this process takes up active goals when it starts. Goals continue automatically,
     #: so a restart resumes them from the durable row; only the process that serves the Web/API
-    #: surface runs the startup scan, and the MCP service sets this false in Compose so two
-    #: processes do not scan the same goals at once (ADR 0007).
+    #: surface runs the startup scan: Compose sets this false on every other service built from
+    #: the `app` anchor, so two processes do not scan the same goals at once (ADR 0007).
     goal_recovery: bool = True
     #: Whether this process looks for due Schedules and starts their Runs (ADR 0007). A fire
     #: becomes a Web conversation turn, so only a process that hosts Web conversations runs it

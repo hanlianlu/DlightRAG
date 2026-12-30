@@ -69,7 +69,6 @@ def test_commit_hooks_check_the_change_while_ci_checks_the_repository() -> None:
     fast = "\n".join(step.get("run", "") for step in workflow["jobs"]["fast"]["steps"])
     for gate in (
         "make lint",
-        "make lint-security",
         "make format-check",
         "make typecheck",
         "make architecture-check",
@@ -81,12 +80,21 @@ def test_commit_hooks_check_the_change_while_ci_checks_the_repository() -> None:
         for repo in yaml.safe_load(_PRE_COMMIT.read_text(encoding="utf-8"))["repos"]
         for hook in repo.get("hooks", [])
     }
-    for hook_id in ("pyright", "ruff-security"):
-        hook = hooks[hook_id]
-        assert hook.get("types") == ["python"], hook_id
-        # `pass_filenames: false` runs the tool over the repository; the default passes the
-        # commit's files, which is what the hook must judge.
-        assert hook.get("pass_filenames") is not False, hook_id
+    hook = hooks["pyright"]
+    assert hook.get("types") == ["python"]
+    # `pass_filenames: false` runs the tool over the repository; the default passes the
+    # commit's files, which is what the hook must judge.
+    assert hook.get("pass_filenames") is not False
+
+
+def test_every_push_runs_the_checks_that_read_the_whole_repository() -> None:
+    """CI may be off or late; the push is where main is held to its own tests, whoever pushes."""
+    config = yaml.safe_load(_PRE_COMMIT.read_text(encoding="utf-8"))
+    hook = next(h for repo in config["repos"] for h in repo["hooks"] if h["id"] == "push-check")
+
+    assert "pre-push" in config["default_install_hook_types"]
+    assert hook["stages"] == ["pre-push"] and hook["always_run"] is True
+    assert "files" not in hook and hook["entry"].endswith("scripts/push_check.py")
 
 
 def test_the_chart_tests_run_where_resvg_and_the_font_are_installed() -> None:

@@ -1,12 +1,73 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """What a reader may read of a Run's transcript: the masking and projection of stored messages."""
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from dlightrag.application.answer.views.child_roster import stamp
 from dlightrag.engine.agent.skill_protection import ReaderView, mask_reader_strings
+
+#: Tool call arguments up to this serialized character count are inlined directly on the
+#: activity transcript page (still passed through ``ReaderView`` masking) so expanding a step
+#: needs zero extra HTTP round-trips for ~97% of tool calls. Oversized bodies (such as whole-file
+#: ``write`` calls) stay omitted on the page and fetch on demand via ``/transcript/{sequence}``.
+INLINE_TOOL_ARGUMENTS_MAX_CHARS = 4096
+#: Cumulative cap across one whole activity page so a burst of parallel tool calls cannot bloat
+#: a single response or thrash the skill-protection masker; calls past the cap set
+#: ``arguments_omitted: True`` and fall back to ``/transcript/{sequence}``.
+INLINE_PAGE_ARGUMENTS_MAX_CHARS = 65_536
+_INLINE_ARGUMENT_ERROR_MAX_CHARS = 1024
+_MAX_INLINE_WALK_DEPTH = 32
+_MISSING = object()
+
+
+def _inline_argument_chars(value: Any, budget: int, *, _depth: int = 0) -> int | None:
+    """Estimate serialized argument length with early exit as soon as ``budget`` is exceeded.
+
+    Avoids full ``json.dumps`` allocation on multi-megabyte ``write`` bodies while bounding both
+    per-call and cumulative per-page inline argument budgets. Returns ``None`` when the value
+    exceeds ``budget`` or recursion depth.
+    """
+    if budget < 0 or _depth > _MAX_INLINE_WALK_DEPTH:
+        return None
+    if value is None or isinstance(value, bool):
+        cost = 5
+        return cost if cost <= budget else None
+    if isinstance(value, (int, float)):
+        cost = len(str(value))
+        return cost if cost <= budget else None
+    if isinstance(value, str):
+        cost = len(value) + 2
+        return cost if cost <= budget else None
+    if isinstance(value, Mapping):
+        total = 2
+        if total > budget:
+            return None
+        for key, item in value.items():
+            key_cost = (len(key) if isinstance(key, str) else len(str(key))) + 4
+            total += key_cost
+            if total > budget:
+                return None
+            item_cost = _inline_argument_chars(item, budget - total, _depth=_depth + 1)
+            if item_cost is None:
+                return None
+            total += item_cost
+        return total
+    if isinstance(value, (list, tuple)):
+        total = 2
+        if total > budget:
+            return None
+        for item in value:
+            item_cost = _inline_argument_chars(item, budget - total - 1, _depth=_depth + 1)
+            if item_cost is None:
+                return None
+            total += item_cost + 1
+            if total > budget:
+                return None
+        return total
+    return None
 
 
 def split_terms(text: str, *, loose: bool = False) -> tuple[str, ...]:
@@ -29,13 +90,24 @@ def split_terms(text: str, *, loose: bool = False) -> tuple[str, ...]:
 
 
 def _masked_argument_value(value: Any, reader: ReaderView) -> Any:
-    """One stored Tool argument with every string inside it passed through the reader gate.
+    """One stored Tool argument with every string and key passed through the reader gate.
 
     An argument is the text the model itself wrote to a Tool — a ``write`` body, a heredoc, a
     document it asks a Tool to publish — so a protected document's words travel through
-    arguments exactly as they travel through results. A JSON string is masked whole; a decoded
-    object keeps its shape and only its string leaves change.
+    arguments exactly as they travel through results. JSON-encoded string arguments (such as
+    OpenAI-style ``function.arguments``) are decoded before masking so escape sequences like
+    ``\\n``, ``\\"``, or ``\\uXXXX`` cannot split a protected passage past the masker.
     """
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and stripped[0] in '{"[':
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                return reader(value)
+            masked_parsed = mask_reader_strings(parsed, reader)
+            return json.dumps(masked_parsed, ensure_ascii=False)
+        return reader(value)
     return mask_reader_strings(value, reader)
 
 
@@ -45,6 +117,11 @@ def _masked_tool_call(call: Mapping[str, Any], reader: ReaderView) -> dict[str, 
     for key in ("arguments", "argument_error"):
         if key in projected:
             projected[key] = _masked_argument_value(projected[key], reader)
+    fn = projected.get("function")
+    if isinstance(fn, Mapping) and "arguments" in fn:
+        masked_fn = dict(fn)
+        masked_fn["arguments"] = _masked_argument_value(masked_fn["arguments"], reader)
+        projected["function"] = masked_fn
     return projected
 
 
@@ -133,6 +210,8 @@ def public_transcript_message(
     tool_subjects: Mapping[str, str] | None = None,
     reader: ReaderView,
     include_reasoning: bool = False,
+    include_inline_details: bool = False,
+    inline_budget_remaining: list[int] | None = None,
 ) -> dict[str, Any]:
     """Keep useful conversation/tool lineage; the model's reasoning only when asked for.
 
@@ -143,12 +222,17 @@ def public_transcript_message(
     child observation, the transcript tail, search, the step-search excerpt — states no reasoning.
     When it is asked for, the text is gated through the reader's masker (reasoning can quote a
     protected document the Run read) and bounded by ``PUBLIC_REASONING_MAX_CHARS``.
+
+    ``include_inline_details`` is likewise for the Inspector activity page alone: bounded tool
+    arguments (``<= INLINE_TOOL_ARGUMENTS_MAX_CHARS``, still masked through ``reader``) and turn
+    usage travel with the page so expanding typical steps requires no extra network round-trip;
+    oversized arguments set ``arguments_omitted: True`` and load lazily via ``/transcript/{seq}``.
     """
     message = masked_store_message(
         message,
         reader=reader,
-        # This projection states a call's id, name and bounded subject; what the call was asked
-        # to do never leaves it, so gating the stored arguments would mask text no reader receives.
+        # Large arguments are never emitted on the list surface; bounded inline arguments are
+        # individually gated below only when `include_inline_details` is requested.
         mask_tool_arguments=False,
     )
     role = str(message.get("role") or "")
@@ -170,14 +254,10 @@ def public_transcript_message(
             if not isinstance(call, Mapping):
                 continue
             call_id = call.get("id")
+            fn = call.get("function") if isinstance(call.get("function"), Mapping) else None
             entry: dict[str, Any] = {
                 "id": call_id,
-                "name": call.get("name")
-                or (
-                    call.get("function", {}).get("name")
-                    if isinstance(call.get("function"), Mapping)
-                    else None
-                ),
+                "name": call.get("name") or (fn.get("name") if fn is not None else None),
             }
             # The bounded label the Tool derived from one of its inputs (a command, query or path),
             # from the same event log; it is the Tool's own subject, never its raw argument or
@@ -185,12 +265,40 @@ def public_transcript_message(
             subject = tool_subjects.get(str(call_id)) if tool_subjects and call_id else None
             if subject:
                 entry["subject"] = subject
+            if include_inline_details:
+                raw_args = (
+                    call["arguments"]
+                    if "arguments" in call
+                    else (fn["arguments"] if fn is not None and "arguments" in fn else _MISSING)
+                )
+                if raw_args is not _MISSING:
+                    remaining = (
+                        inline_budget_remaining[0]
+                        if inline_budget_remaining is not None
+                        else INLINE_TOOL_ARGUMENTS_MAX_CHARS
+                    )
+                    call_budget = min(INLINE_TOOL_ARGUMENTS_MAX_CHARS, remaining)
+                    used = _inline_argument_chars(raw_args, call_budget)
+                    if used is not None:
+                        if inline_budget_remaining is not None:
+                            inline_budget_remaining[0] = max(0, remaining - used)
+                        entry["arguments"] = _masked_argument_value(raw_args, reader)
+                    else:
+                        entry["arguments_omitted"] = True
+                if call.get("argument_error") is not None:
+                    masked_err = _masked_argument_value(str(call["argument_error"]), reader)
+                    entry["argument_error"] = str(masked_err)[:_INLINE_ARGUMENT_ERROR_MAX_CHARS]
             tool_calls.append(entry)
         projected["tool_calls"] = tool_calls
         if include_reasoning:
             reasoning = str(message.get("reasoning") or "")
             if reasoning.strip():
                 projected["reasoning"] = reader(reasoning)[:PUBLIC_REASONING_MAX_CHARS]
+        if include_inline_details:
+            if isinstance(message.get("stop_reason"), str):
+                projected["stop_reason"] = message["stop_reason"]
+            if isinstance(message.get("usage"), Mapping):
+                projected["usage"] = dict(message["usage"])
     if role == "tool":
         projected["tool_call_id"] = str(message.get("tool_call_id") or "")
         projected["name"] = str(message.get("name") or "")
@@ -291,18 +399,22 @@ def project_activity_messages(
     *,
     tool_subjects: Mapping[str, str],
     reader: ReaderView,
+    include_inline_details: bool = True,
 ) -> tuple[dict[str, Any], ...]:
     """One agent transcript page projected for the reader, oldest first.
 
-    The activity page is the one transcript surface that states reasoning; it runs off the event
-    loop for the same reason the Run read's projection does.
+    The activity page is the one transcript surface that states reasoning and bounded inline tool
+    details; it runs off the event loop for the same reason the Run read's projection does.
     """
+    budget = [INLINE_PAGE_ARGUMENTS_MAX_CHARS]
     return tuple(
         public_transcript_message(
             message,
             tool_subjects=tool_subjects,
             reader=reader,
             include_reasoning=True,
+            include_inline_details=include_inline_details,
+            inline_budget_remaining=budget if include_inline_details else None,
         )
         for message in messages
     )

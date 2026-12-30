@@ -745,7 +745,7 @@ ORDER BY is_main, session_id, sequence DESC
 """
 
 _SELECT_AGENT_TRANSCRIPT_LANE = (
-    _LANE_TRANSCRIPT_SCOPE  # noqa: S608 - only the module's own trusted SQL is concatenated
+    _LANE_TRANSCRIPT_SCOPE  # only the module's own trusted SQL is concatenated
     + _AGENT_TRANSCRIPT_TAIL
 )
 """One Run's messages read across the whole lane a Session has lived, oldest pages first.
@@ -755,7 +755,7 @@ ancestry from the lane head; a read that means one Run uses the run-scoped form 
 never pays for the conversation before it."""
 
 _SELECT_AGENT_TRANSCRIPT_RUN = (
-    _RUN_TRANSCRIPT_SCOPE  # noqa: S608 - only the module's own trusted SQL is concatenated
+    _RUN_TRANSCRIPT_SCOPE  # only the module's own trusted SQL is concatenated
     + _AGENT_TRANSCRIPT_TAIL
 )
 """One Run's messages, read straight from the entries it wrote (the ``run_id`` index)."""

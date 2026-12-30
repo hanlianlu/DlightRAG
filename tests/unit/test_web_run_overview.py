@@ -327,6 +327,34 @@ async def test_overview_answers_304_for_the_version_the_client_holds(
     assert cached.headers["etag"] == first.headers["etag"]
     assert cached.headers["cache-control"] == "private, no-cache"
 
+    # Reverse proxies (e.g. Cloudflare) downgrade strong ETags to weak W/"..." when compressing;
+    # RFC 9110 §13.1.2 requires weak comparison for If-None-Match on GET so 304 still hits.
+    weak_cached = await client.get(
+        f"/web/api/answer/{RUN_ID}/overview",
+        headers={"If-None-Match": f"W/{first.headers['etag']}"},
+    )
+    assert weak_cached.status_code == 304
+    list_cached = await client.get(
+        f"/web/api/answer/{RUN_ID}/overview",
+        headers={"If-None-Match": f'"other-etag", W/{first.headers["etag"]}'},
+    )
+    assert list_cached.status_code == 304
+
+    # Strict RFC 9110 §8.8.3 / §13.1.2 checks: malformed syntax, lowercase w/, and misplaced '*'
+    # must never falsely match 304.
+    from dlightrag.adapters.http.browser.etag import etag_matches
+
+    cur = first.headers["etag"]
+    assert etag_matches("*", cur) is True
+    assert etag_matches(f"W/{cur}", cur) is True
+    assert etag_matches(['"old"', f"W/{cur}"], cur) is True
+    assert etag_matches(f'"foo\\", {cur}', cur) is True
+    assert etag_matches(f", , {cur}, ", cur) is True
+    assert etag_matches(f"w/{cur}", cur) is False
+    assert etag_matches('"other", *', cur) is False
+    assert etag_matches(f"garbage{cur}garbage", cur) is False
+    assert etag_matches("W/*", cur) is False
+
     # A Run whose index moved is a different overview, so the held validator is not answered.
     application.answers.observation.overview.return_value = _overview(version="version-2")
     moved = await client.get(

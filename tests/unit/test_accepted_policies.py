@@ -176,7 +176,7 @@ async def test_a_policy_that_cannot_be_read_still_refuses_a_run_a_person_submits
 
     service, _store, policies = accepting()
     await policies.write(SANDBOX_EGRESS, {"default": "open", "rules": []}, "admin")
-    policies._store.rows[SANDBOX_EGRESS] = SimpleNamespace(  # type: ignore[attr-defined,assignment]  # noqa: SLF001
+    policies._store.rows[SANDBOX_EGRESS] = SimpleNamespace(  # type: ignore[attr-defined,assignment]
         value={"default": "sideways"}, updated_at=None, updated_by="x"
     )
 

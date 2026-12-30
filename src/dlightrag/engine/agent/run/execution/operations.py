@@ -24,9 +24,13 @@ from dlightrag.engine.agent.run.errors import (
     ANSWER_INPUT_OVERFLOW,
     ANSWER_OUTPUT_TRUNCATED,
     ANSWER_OUTPUT_TRUNCATED_MESSAGE,
+    PROVIDER_REQUEST_REJECTED,
 )
 from dlightrag.engine.agent.session.ids import LaneId, OperationId, SessionId
 from dlightrag.engine.agent.session.operation import OperationFailed
+from dlightrag.engine.agent.session.provider_failures import (
+    public_provider_rejection_message,
+)
 from dlightrag.engine.agent.session.registers import (
     LaneState,
     OperationMetaRegister,
@@ -71,12 +75,15 @@ def incomplete_operation_error(operation: Any, *, message: str) -> RunExecutionE
     again. A conversation that no longer fits the model says so in one of three kinds, by
     where that was found: before the request was sent (the Host's own words), by the provider
     with nothing earlier left to summarize, or because every attempt to summarize failed (the
-    operator's reasons are logged, the reader is told the same words every time). Generic messages
-    stay as they were for every other terminal state.
+    operator's reasons are logged, the reader is told the same words every time). A
+    deterministic model-provider rejection surfaces its sanitized verdict and HTTP status
+    (for example HTTP 402 or a rejected reasoning control) without leaking internal exception
+    text. Generic messages stay as they were for every other terminal state.
     """
     state = operation.state
     if not isinstance(state, OperationFailed):
         return RunExecutionError("run_execution_failed", message)
+    operation_id = state.operation_id.value if state.operation_id is not None else "<unknown>"
     if state.kind == "payload_unrepresentable":
         return RunExecutionError(
             "payload_unrepresentable",
@@ -88,18 +95,24 @@ def incomplete_operation_error(operation: Any, *, message: str) -> RunExecutionE
     if state.kind == "context_overflow":
         return RunExecutionError(ANSWER_INPUT_OVERFLOW, state.detail)
     if state.kind == "provider_context_overflow":
-        logger.warning("Operation %s: %s", state.operation_id.value, safe_log_text(state.detail))
+        logger.warning("Operation %s: %s", operation_id, safe_log_text(state.detail))
         return RunExecutionError(ANSWER_CONTEXT_OVERFLOW, ANSWER_CONTEXT_OVERFLOW_MESSAGE)
     if state.kind == "output_truncated":
-        logger.warning("Operation %s: %s", state.operation_id.value, safe_log_text(state.detail))
+        logger.warning("Operation %s: %s", operation_id, safe_log_text(state.detail))
         return RunExecutionError(ANSWER_OUTPUT_TRUNCATED, ANSWER_OUTPUT_TRUNCATED_MESSAGE)
     if state.kind == "compaction_failed":
         logger.warning(
             "Operation %s could not compact: %s",
-            state.operation_id.value,
+            operation_id,
             safe_log_text(state.detail, max_length=700),
         )
         return RunExecutionError(ANSWER_COMPACTION_FAILED, ANSWER_COMPACTION_FAILED_MESSAGE)
+    if state.kind == "provider_unavailable":
+        public_detail = public_provider_rejection_message(state.detail)
+        if public_detail is not None:
+            logger.warning("Operation %s: %s", operation_id, safe_log_text(state.detail))
+            return RunExecutionError(PROVIDER_REQUEST_REJECTED, public_detail)
+        logger.warning("Operation %s failed: %s", operation_id, safe_log_text(state.detail))
     return RunExecutionError("run_execution_failed", message)
 
 

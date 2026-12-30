@@ -1808,7 +1808,7 @@ async def audit_run_agentspaces(
             roots += 1
             try:
                 record = await store.get_run_global(run_id=path.name)
-            except Exception:
+            except Exception:  # noqa: BLE001 - counted as unreadable and the audit goes on
                 logger.warning("Failed to read run %s during Agent Workspace audit", path.name)
                 unreadable += 1
                 continue

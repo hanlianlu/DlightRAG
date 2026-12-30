@@ -112,7 +112,7 @@ def build(store: PGRunStore, config: DlightragConfig, tmp_path: Path, access: An
     )
     application.answers = build_answers(
         store=store,
-        blob_store=PGRunBlobStore(pool=store._operation_pool),  # noqa: SLF001
+        blob_store=PGRunBlobStore(pool=store._operation_pool),
         coordinator=cast(Any, scheduler),
         retrieval=application.retrieval,
         capabilities=cast(Any, _Capabilities()),
@@ -271,7 +271,7 @@ async def test_a_web_conversation_is_begun_independent_and_stays_so_with_its_for
         (forked.conversation.conversation_id, True),
         (ordinary.conversation.conversation_id, False),
     ):
-        page = await web._store.history_page(  # noqa: SLF001
+        page = await web._store.history_page(
             OWNER, conversation_id, page=ConversationHistoryPageRequest(limit=10)
         )
         assert page is not None and page.conversation.independent is expected
@@ -313,14 +313,14 @@ async def test_a_goal_round_that_begins_a_conversation_is_independent_as_the_goa
     prompt = '<goal_round>\nObjective: "x"\nRound: 1/3\nContinue.</goal_round>'
     runs: dict[bool, str] = {}
     for independent in (True, False):
-        row = await web._store.create_conversation(OWNER)  # noqa: SLF001
+        row = await web._store.create_conversation(OWNER)
         conversation = str(row["conversation_id"])
         assert await web.accept_goal_round_now(
             owner_id=OWNER, conversation_id=conversation, prompt=prompt,
             workspaces=("default",), goal_id=f"goal-{independent}", goal_revision=1,
             goal_round=1, independent=independent, started_by=StartedBy(USER),
         )  # fmt: skip
-        page = await web._store.history_page(  # noqa: SLF001
+        page = await web._store.history_page(
             OWNER, conversation, page=ConversationHistoryPageRequest(limit=10)
         )
         assert page is not None and page.conversation.independent is independent
@@ -389,7 +389,7 @@ async def test_the_turn_a_schedules_fire_starts_is_accepted_independent_as_the_s
         workspaces=("default",), title="alone", independent=True,
     )  # fmt: skip
     assert await finished_as(store, again.run_id) is True
-    page = await web._store.history_page(  # noqa: SLF001
+    page = await web._store.history_page(
         OWNER, started["alone"][1], page=ConversationHistoryPageRequest(limit=10)
     )
     assert page is not None and page.conversation.independent is True
@@ -415,7 +415,7 @@ async def test_a_goal_round_of_a_conversation_that_has_turns_is_accepted_as_the_
             owner_id=OWNER, conversation_id=conversation, prompt=prompt, workspaces=("default",),
             goal_id="goal-1", goal_revision=1, goal_round=2,
         )  # fmt: skip
-        page = await web._store.history_page(  # noqa: SLF001
+        page = await web._store.history_page(
             OWNER, conversation, page=ConversationHistoryPageRequest(limit=10)
         )
         assert page is not None
@@ -505,11 +505,9 @@ async def test_a_web_turn_keeps_its_zone_and_what_nobody_submits_after_it_is_ask
         owner_id=OWNER, conversation_id=conversation, prompt=prompt, workspaces=("default",),
         goal_id="goal-1", goal_revision=1, goal_round=2,
     )  # fmt: skip
-    seed = await web._store.submission_seed(  # noqa: SLF001
-        OWNER, conversation, attachment_limit=0
-    )
+    seed = await web._store.submission_seed(OWNER, conversation, attachment_limit=0)
     assert seed is not None and seed.timezone == "Asia/Shanghai"
-    page = await web._store.history_page(  # noqa: SLF001
+    page = await web._store.history_page(
         OWNER, conversation, page=ConversationHistoryPageRequest(limit=10)
     )
     assert page is not None
@@ -586,7 +584,7 @@ async def test_a_goal_command_that_is_a_new_conversations_first_act_starts_its_r
         goal_rounds=driver,
     )
     driver.bind_round_turns(web)
-    row = await web._store.create_conversation(OWNER)  # noqa: SLF001
+    row = await web._store.create_conversation(OWNER)
     conversation = str(row["conversation_id"])
 
     command = await web.command(
@@ -595,7 +593,7 @@ async def test_a_goal_command_that_is_a_new_conversations_first_act_starts_its_r
     )  # fmt: skip
 
     assert command is not None and command.tone == "success", command
-    page = await web._store.history_page(  # noqa: SLF001
+    page = await web._store.history_page(
         OWNER, conversation, page=ConversationHistoryPageRequest(limit=10)
     )
     assert page is not None and len(page.turns) == 1
@@ -633,7 +631,7 @@ async def test_a_goal_command_that_is_a_new_conversations_first_act_starts_its_r
         owner_id=OWNER, conversation_id=conversation, prompt="<goal_round>2</goal_round>",
         workspaces=("default",), goal_id="goal-x", goal_revision=1, goal_round=2,
     )  # fmt: skip
-    page = await web._store.history_page(  # noqa: SLF001
+    page = await web._store.history_page(
         OWNER, conversation, page=ConversationHistoryPageRequest(limit=10)
     )
     assert page is not None

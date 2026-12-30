@@ -8,6 +8,7 @@ import pytest
 from dlightrag.engine.agent.session.provider_failures import (
     REASONING_CONTROL_REJECTED_MESSAGE,
     provider_failure,
+    public_provider_rejection_message,
     reasoning_control_rejection_message,
 )
 from dlightrag.engine.agent.session.runtime import (
@@ -83,3 +84,37 @@ def test_the_failure_detail_names_the_control_and_the_remedy() -> None:
         "Model provider rejected the request (HTTP 400)"
     )
     assert reasoning_control_rejection_message(thinking_history) is None
+
+
+def test_public_provider_rejection_message_passes_only_sanitized_verdicts() -> None:
+    assert (
+        public_provider_rejection_message("Model provider rejected the request (HTTP 402)")
+        == "Model provider rejected the request (HTTP 402)"
+    )
+    assert (
+        public_provider_rejection_message("Model provider rejected the request")
+        == "Model provider rejected the request"
+    )
+    reasoning = f"{REASONING_CONTROL_REJECTED_MESSAGE} (HTTP 400)"
+    assert public_provider_rejection_message(reasoning) == reasoning
+    assert (
+        public_provider_rejection_message(REASONING_CONTROL_REJECTED_MESSAGE)
+        == REASONING_CONTROL_REJECTED_MESSAGE
+    )
+
+    assert public_provider_rejection_message("Model provider request failed: KeyError") is None
+    assert (
+        public_provider_rejection_message("Model provider is temporarily unavailable (HTTP 503)")
+        is None
+    )
+    assert (
+        public_provider_rejection_message("Model provider rejected the request: secret body")
+        is None
+    )
+    assert (
+        public_provider_rejection_message("Model provider rejected the request (HTTP 402)\nextra")
+        is None
+    )
+    assert (
+        public_provider_rejection_message("Model provider rejected the request (HTTP 999)") is None
+    )

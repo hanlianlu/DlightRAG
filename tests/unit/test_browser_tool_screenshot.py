@@ -9,7 +9,6 @@ reads to the bytes the reader is served.
 from __future__ import annotations
 
 from io import BytesIO
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -26,7 +25,6 @@ from dlightrag.engine.agent.run.resource_settlement import attached_resource_upd
 from dlightrag.engine.agent.run.resources.registry import ResourceRegistry
 from dlightrag.engine.agent.tools.contracts import ResourceAttachmentBytes, ToolResult
 from dlightrag.engine.evidence.citations.media import held_evidence_images, placed_image_ids
-from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.records import RunFetchedResource
 from tests.support.agent_browser import (
     FakeLease,
@@ -44,6 +42,7 @@ from tests.support.answer_service import (
 from tests.support.dns import public_dns
 from tests.support.reader_gate import reader_of
 from tests.support.resources import call, png, preparer
+from tests.support.run_session import run_session
 
 RUN_ID = "0199a0a0-0000-7000-8000-0000000000aa"
 HOLDER = BrowserHolder(ANSWER_OWNER, RUN_ID, "worker-1", 1)
@@ -92,7 +91,7 @@ def _settled(attached: ResourceAttachmentBytes) -> RunFetchedResource:
 
 async def _images_shown(store: FakeRunStore, owner_id: str, answer: str) -> list[dict[str, Any]]:
     """The images this Answer of ``owner_id``'s Run shows, as the Web addresses them."""
-    session = cast(RunSession, SimpleNamespace(owner_id=owner_id, run_id=RUN_ID))
+    session = run_session(owner_id=owner_id, run_id=RUN_ID)
     placed = placed_image_ids(answer)
     held = await hold_placed_images(cast(Any, store), session, placed, lineage=None)
     stored = store_answer_result(
@@ -121,7 +120,7 @@ async def test_the_reference_shows_the_screenshot_to_the_runs_owner_and_to_nobod
 
     row = _settled(attached)
     store = FakeRunStore(run=run_record(run_id=RUN_ID), blobs={row.digest: attached.content})
-    store._resources = (row,)  # noqa: SLF001 - the store double's own catalog
+    store._resources = (row,)  # the store double's own catalog
     read_resource = build_answer_service(store=store).artifacts.read_resource
     answer = f"Page 2 of the list:\n\n{reference}"
 

@@ -39,6 +39,7 @@ from dlightrag.application.notices.model import (
     Reader,
     Severity,
     Target,
+    TargetKind,
     Unread,
 )
 from dlightrag.application.notices.store import Refusal, Standing, Write
@@ -235,6 +236,41 @@ WHERE n.audience = $1 AND n.owner_id IS NOT DISTINCT FROM $2::text AND n.key = $
 RETURNING 1
 """
 
+_OPEN_FOR_TARGET = """
+SELECT n.key FROM dlightrag_notices n
+WHERE n.audience = $1 AND n.owner_id IS NOT DISTINCT FROM $2::text
+  AND n.resolved_at IS NULL
+  AND n.target->>'kind' = $3
+  AND ($4::text[] IS NULL OR n.target->>'ref' = ANY($4::text[]))
+ORDER BY n.key
+"""
+
+_RESOLVE_FOR_TARGET = """
+UPDATE dlightrag_notices n
+SET resolved_at = clock_timestamp(),
+    target = NULL
+WHERE n.audience = $1 AND n.owner_id IS NOT DISTINCT FROM $2::text AND n.key = $3
+  AND n.resolved_at IS NULL
+  AND n.target->>'kind' = $4
+  AND ($5::text[] IS NULL OR n.target->>'ref' = ANY($5::text[]))
+RETURNING 1
+"""
+
+_CLEAR_RESOLVED_TARGET = """
+UPDATE dlightrag_notices n
+SET target = NULL
+WHERE n.notice_id IN (
+    SELECT notice_id
+    FROM dlightrag_notices
+    WHERE audience = $1 AND owner_id IS NOT DISTINCT FROM $2::text
+      AND resolved_at IS NOT NULL
+      AND target->>'kind' = $3
+      AND ($4::text[] IS NULL OR target->>'ref' = ANY($4::text[]))
+    ORDER BY notice_id
+    FOR NO KEY UPDATE SKIP LOCKED
+)
+"""
+
 # What a reconciliation may close: the type's open Notices last raised before its fence.
 _OPEN_BEFORE = """
 SELECT n.audience, n.owner_id, n.key FROM dlightrag_notices n
@@ -290,6 +326,35 @@ FROM dlightrag_notices n
 WHERE {_VISIBLE} AND n.type = ANY($3::text[]) AND n.resolved_at IS NULL AND n.opened_seq <= $4
 ON CONFLICT (notice_id, reader_owner_id) DO UPDATE SET read_at = EXCLUDED.read_at
 """  # noqa: S608 - only constants are spliced in
+
+_LOCK_TARGET_FOR_READ = f"""
+SELECT n.notice_id, n.type, NOT {_READ} AS is_unread
+FROM dlightrag_notices n
+LEFT JOIN dlightrag_notice_reads r
+  ON r.notice_id = n.notice_id AND r.reader_owner_id = $1
+WHERE {_VISIBLE}
+  AND n.type = ANY($3::text[])
+  AND n.resolved_at IS NULL
+  AND n.target->>'kind' = $4
+  AND n.target->>'ref' = $5
+ORDER BY n.notice_id
+FOR NO KEY UPDATE OF n
+"""  # noqa: S608 - only constants are spliced in
+
+_INSERT_TARGET_READS = """
+INSERT INTO dlightrag_notice_reads (notice_id, reader_owner_id, read_at)
+SELECT notice_id, $1, clock_timestamp()
+FROM unnest($2::uuid[]) AS u(notice_id)
+ON CONFLICT (notice_id, reader_owner_id) DO UPDATE SET read_at = EXCLUDED.read_at
+"""
+
+_RESOLVE_BY_IDS = """
+UPDATE dlightrag_notices
+SET resolved_at = clock_timestamp(),
+    resolved_by = $1
+WHERE notice_id = ANY($2::uuid[])
+  AND resolved_at IS NULL
+"""
 
 # An audience that is under its cap again no longer overflows.
 _CLEAR_OVERFLOW = """
@@ -433,6 +498,53 @@ class PGNoticeStore(PostgresOperationRunner):
 
         return await self._run(operation)
 
+    async def resolve_target(
+        self,
+        audience: Audience,
+        kind: TargetKind,
+        refs: Collection[str] | None = None,
+    ) -> int:
+        if refs is not None and not refs:
+            return 0
+        ref_list = None if refs is None else sorted(set(refs))
+        kind_text = str(kind)
+
+        async def operation(conn: Any) -> int:
+            resolved = 0
+            keys = [
+                str(row["key"])
+                for row in await conn.fetch(
+                    _OPEN_FOR_TARGET,
+                    str(audience.kind),
+                    audience.owner_id,
+                    kind_text,
+                    ref_list,
+                )
+            ]
+            for key in keys:
+                async with conn.transaction():
+                    await conn.execute(_LOCK, _lock_name(audience, key))
+                    resolved += bool(
+                        await conn.fetchval(
+                            _RESOLVE_FOR_TARGET,
+                            str(audience.kind),
+                            audience.owner_id,
+                            key,
+                            kind_text,
+                            ref_list,
+                        )
+                    )
+            await conn.execute(
+                _CLEAR_RESOLVED_TARGET,
+                str(audience.kind),
+                audience.owner_id,
+                kind_text,
+                ref_list,
+            )
+            return resolved
+
+        return await self._run(operation)
+
     async def resolve_absent(
         self,
         notice_type: str,
@@ -529,6 +641,39 @@ class PGNoticeStore(PostgresOperationRunner):
             )
 
         await self._run(operation)
+
+    async def mark_target_read(
+        self,
+        reader: Reader,
+        *,
+        types: Collection[str],
+        ending_types: Collection[str],
+        kind: TargetKind,
+        ref: str,
+    ) -> int:
+        kind_text = str(kind)
+        type_list = list(types)
+        ending_set = set(ending_types)
+
+        async def operation(conn: Any) -> int:
+            async with conn.transaction():
+                rows = await conn.fetch(
+                    _LOCK_TARGET_FOR_READ,
+                    reader.owner_id,
+                    reader.deployment,
+                    type_list,
+                    kind_text,
+                    ref,
+                )
+                unread_ids = [row["notice_id"] for row in rows if row["is_unread"]]
+                ending_ids = [row["notice_id"] for row in rows if row["type"] in ending_set]
+                if unread_ids:
+                    await conn.execute(_INSERT_TARGET_READS, reader.owner_id, unread_ids)
+                if ending_ids:
+                    await conn.execute(_RESOLVE_BY_IDS, reader.owner_id, ending_ids)
+                return len(unread_ids)
+
+        return await self._run(operation)
 
     async def sweep(self, *, types: Collection[str], retention: timedelta, cap: int) -> int:
         async def operation(conn: Any) -> int:

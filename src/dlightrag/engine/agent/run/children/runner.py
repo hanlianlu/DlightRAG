@@ -45,6 +45,9 @@ from dlightrag.engine.agent.session.operation import (
     WrapUpCause,
 )
 from dlightrag.engine.agent.session.plan import AgentRunPlan
+from dlightrag.engine.agent.session.provider_failures import (
+    public_provider_rejection_message,
+)
 from dlightrag.engine.agent.session.repository import (
     AgentSessionRepository,
 )
@@ -506,11 +509,17 @@ async def run_child_session(
         )
     cut_short = _cut_short(operation.state)
     if cut_short is None:
-        summary = (
-            _child_summary(prepared, status)
-            if status == "succeeded"
-            else f"Child session {status}."
-        )
+        if status == "succeeded":
+            summary = _child_summary(prepared, status)
+        elif (
+            isinstance(operation.state, OperationFailed)
+            and operation.state.kind == "provider_unavailable"
+            and (provider_rejection := public_provider_rejection_message(operation.state.detail))
+            is not None
+        ):
+            summary = f"Child session failed: {provider_rejection}"
+        else:
+            summary = f"Child session {status}."
     else:
         stopped = (
             f"at its {request.max_turns or CHILD_SAFETY_MAX_TURNS}-turn ceiling"

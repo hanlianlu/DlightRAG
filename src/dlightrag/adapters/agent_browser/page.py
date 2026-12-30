@@ -1001,7 +1001,7 @@ class PlaywrightAgentPage:
             echoed = await field.input_value(timeout=self._action_ms)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - the driver's error quotes the value; keep none of it
             failed = True
         if failed:
             return "disconnected" if browser_lost(self._browser) else "not_actionable"
@@ -1034,7 +1034,8 @@ class PlaywrightAgentPage:
                         return True
                     if self._passwords.found_in(text):
                         return True
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - fail closed: an unread page counts as showing one
+            logger.warning("A page could not be read for held passwords (%s)", type(exc).__name__)
             return True
         return False
 

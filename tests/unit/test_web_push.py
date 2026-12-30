@@ -85,7 +85,7 @@ class _RoleAccessControl:
         subject: AccessSubject,
         action: str,
         *,
-        workspace: str | None = None,  # noqa: ARG002
+        workspace: str | None = None,
     ) -> None:
         if action == AccessAction.DEPLOYMENT_NOTICES_READ:
             if self._admin_role is None:
@@ -95,27 +95,27 @@ class _RoleAccessControl:
 
     async def filter_workspaces(
         self,
-        subject: AccessSubject,  # noqa: ARG002
-        action: str,  # noqa: ARG002
+        subject: AccessSubject,
+        action: str,
         workspaces: Sequence[str],
     ) -> list[str]:
         return list(workspaces)
 
     async def filter_run_submitters(
         self,
-        subject: AccessSubject,  # noqa: ARG002
+        subject: AccessSubject,
         *,
-        workspace: str,  # noqa: ARG002
+        workspace: str,
         submitters: AbstractSet[str],
     ) -> set[str]:
         return set(submitters)
 
     async def require_query(
         self,
-        subject: AccessSubject,  # noqa: ARG002
+        subject: AccessSubject,
         /,
         *,
-        workspaces: Sequence[str],  # noqa: ARG002
+        workspaces: Sequence[str],
     ) -> None:
         return None
 
@@ -124,19 +124,19 @@ class _RoleAccessControl:
 
     async def standing(
         self,
-        subject: AccessSubject,  # noqa: ARG002
+        subject: AccessSubject,
         /,
         *,
-        confirmed_at: datetime | None = None,  # noqa: ARG002
+        confirmed_at: datetime | None = None,
     ) -> dict[str, object]:
         return {}
 
     async def readable(
         self,
-        standing: Mapping[str, object],  # noqa: ARG002
+        standing: Mapping[str, object],
         /,
         *,
-        owner_id: str,  # noqa: ARG002
+        owner_id: str,
         workspaces: Sequence[str],
     ) -> list[str]:
         return list(workspaces)
@@ -707,7 +707,7 @@ class _FakeSubStore:
             del self.subs[sid]
         return len(stale)
 
-    async def claim_due(self, *, limit: int, lease_seconds: int) -> ClaimedSubscriptions:  # noqa: ARG002
+    async def claim_due(self, *, limit: int, lease_seconds: int) -> ClaimedSubscriptions:
         max_seq = max((n.opened_seq for n in self.notices), default=0)
         due = tuple(
             s
@@ -793,10 +793,10 @@ class _RecordingTransport:
         self,
         *,
         endpoint: str,
-        p256dh: str,  # noqa: ARG002
-        auth: str,  # noqa: ARG002
-        vapid_private_pem: str,  # noqa: ARG002
-        sub_origin: str,  # noqa: ARG002
+        p256dh: str,
+        auth: str,
+        vapid_private_pem: str,
+        sub_origin: str,
         message: PushMessage,
     ) -> PushSendResult:
         self.sent.append((endpoint, message))

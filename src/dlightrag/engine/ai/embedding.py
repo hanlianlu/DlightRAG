@@ -396,10 +396,7 @@ class MultimodalEmbedder:
                 raise ValueError(
                     f"Expected embedding dim {self.dim}, got {actual} at index {index}"
                 )
-            if not all(
-                type(value) in {int, float} and math.isfinite(value)  # noqa: E721
-                for value in vector
-            ):
+            if not all(type(value) in {int, float} and math.isfinite(value) for value in vector):
                 raise ValueError(f"Embedding vector at index {index} contains invalid values")
             norm = math.hypot(*(float(value) for value in vector))
             if not math.isfinite(norm) or norm == 0.0:

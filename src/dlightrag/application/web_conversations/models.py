@@ -643,6 +643,8 @@ class ConversationDeletion:
 
     conversations: int
     sessions: tuple[DeletedSession, ...] = ()
+    #: ``(principal_id, conversation_id)`` pairs removed by multi-owner retention pruning.
+    pruned: tuple[tuple[str, str], ...] = ()
 
 
 class ConversationSubmissionConflict(ApplicationConflictError):

@@ -603,12 +603,12 @@ HAVING $4::timestamptz IS NULL
     OR (min(waiting.since), waiting.conversation_id::text) > ($4::timestamptz, $5::text)
 ORDER BY since, waiting.conversation_id
 LIMIT $3
-"""  # noqa: S608 - interpolates only trusted SQL fragments
+"""  # interpolates only trusted SQL fragments
 
 _OWNERS_WITH_WAITING_TURNS = f"""
 SELECT DISTINCT waiting.principal_id
 {_WAITING_TURNS_FROM}
-"""  # noqa: S608 - interpolates only trusted SQL fragments
+"""  # interpolates only trusted SQL fragments
 
 # What the access rules refused of what waits in a conversation (``$3`` the newest Run then, ``$4`` the rules),
 # and whether that is news: it is where nothing was known before, or what was known was about another Run.
@@ -983,7 +983,7 @@ t.conversation_id::text AS turn_conversation_id,
 t.created_at AS turn_created_at,
 {_TURN_ANSWER_COLUMN},
 {_QUIET_COLUMN}
-"""  # noqa: S608 - interpolates only the trusted column constants
+"""  # interpolates only the trusted column constants
 
 #: The user's own steering of one run, oldest first: the parent's inbox entries, not
 #: a Child's targeted control nor a message the parent wrote itself.
@@ -3251,9 +3251,14 @@ class PGWebConversationStore(PostgresOperationRunner):
                 }
                 deleted = await conn.fetchrow(_DELETE_CONVERSATIONS, principals, conversation_ids)
                 removed = await self._settle_sessions(conn, session_mappings)
+                pruned = tuple(
+                    (principal, str(conversation_id))
+                    for principal, conversation_id in zip(principals, conversation_ids, strict=True)
+                )
                 return ConversationDeletion(
                     conversations=int(deleted["count"]) if deleted is not None else 0,
                     sessions=_ordered_sessions(removed),
+                    pruned=pruned,
                 )
 
         return await self._run_write(_operation)

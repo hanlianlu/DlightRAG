@@ -196,7 +196,7 @@ class ConnectionChecker:
         try:
             async with asyncio.timeout(self._timeout):
                 await self._call(use, base_url, secret)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the failure's class is the check's result
             failure = error_class(exc)
         return LastCheck(
             at=self._clock(),

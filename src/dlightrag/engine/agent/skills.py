@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, TypeGuard, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 from ruamel.yaml import YAML
@@ -45,7 +45,7 @@ from dlightrag.engine.agent.environment.access import AccessScheduler, Agentspac
 from dlightrag.engine.agent.environment.errors import AgentspaceQuotaExceeded, PathRejected
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
 from dlightrag.engine.agent.path_component import is_path_component
-from dlightrag.engine.agent.sealed_artifact import SealedArtifact
+from dlightrag.engine.agent.sealed_artifact import Reader, SealedArtifact
 from dlightrag.engine.agent.sealed_artifact import contracts as sealed_artifact_contracts
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.skill_protection import MASK_PLACEHOLDER
@@ -138,7 +138,7 @@ _LOAD_SKILL_PROCEDURE = (
 #: walk meets from becoming an unbounded read. They are the only place the shape of a kit is
 #: decided: discovery, ``read_kit`` and publication all go through :func:`_kit_file_paths`.
 #:
-#: ``_MAX_KIT_DEPTH`` counts path components below the kit directory, so ``engine/sub/mod.py`` is
+#: ``_MAX_KIT_DEPTH`` counts path components below the kit directory, so a module two folders down is
 #: three. ``_MAX_KIT_DIRECTORIES`` is the walk's own bound: a directory exists to hold files, and
 #: this is what stops a tree of empty ones, which the file count never sees, from being walked
 #: without end.
@@ -179,15 +179,16 @@ class SealedArtifactDeclaration:
     ``unsealed_label`` is the Skill's own words for an answer delivered without a gate-attested
     artifact; the harness prefixes it and never states what sealed means itself. Declaring this
     without an ``attestation`` is refused, because a seal no verifier produced is not a seal.
-    ``readers`` are the Skill-relative markdown briefs of the readings a page with such an artifact
-    gets, side by side, before it is delivered, and the first of them again once it is mended (ADR 0138): none for a Skill that asks for
-    none.
+    ``readers`` are the readings a page with such an artifact gets, side by side, before it is
+    delivered, and the first of them again once it is mended (ADR 0138): none for a Skill that asks
+    for none. Each names a markdown brief and, where that reader is given what a script of the Skill
+    prints of the artifact instead of the page's words, the script.
     """
 
     name: str
     gate: str
     unsealed_label: str
-    readers: tuple[str, ...] = ()
+    readers: tuple[Reader[str], ...] = ()
 
 
 def _protected_body(relative: str, content: bytes) -> bytes:
@@ -2464,20 +2465,40 @@ def _sealed_artifact(declared: object) -> SealedArtifactDeclaration | None:
             "opens with"
         )
     readers = declared.get("readers", [])
-    if not isinstance(readers, list) or any(
-        not isinstance(reader, str)
-        or _validate_relative_path(reader) is not None
-        or PurePosixPath(reader).suffix != ".md"
-        for reader in readers
-    ):
+    if not isinstance(readers, list):
         raise SkillFrontmatterError(
-            f"'sealed_artifact.readers' {readers!r} must list Skill-relative markdown files"
+            f"'sealed_artifact.readers' {readers!r} must be a list; {_READER_SHAPES}"
         )
     return SealedArtifactDeclaration(
         name=name,
         gate=PurePosixPath(gate).as_posix(),
         unsealed_label=label.strip(),
-        readers=tuple(dict.fromkeys(PurePosixPath(reader).as_posix() for reader in readers)),
+        readers=tuple(dict.fromkeys(_reader(entry) for entry in readers)),
+    )
+
+
+_READER_SHAPES = (
+    "an entry is a Skill-relative markdown brief such as 'hosts/reader.md', or a mapping "
+    "{brief: <Skill-relative .md file>, reads: <Skill-relative .py script>}"
+)
+
+
+def _reader(entry: object) -> Reader[str]:
+    """One entry of ``sealed_artifact.readers``; presence is checked with the gate's."""
+    if _is_skill_path(entry, ".md"):
+        return Reader(PurePosixPath(entry).as_posix())
+    if isinstance(entry, Mapping) and set(entry) == {"brief", "reads"}:
+        brief, reads = entry["brief"], entry["reads"]
+        if _is_skill_path(brief, ".md") and _is_skill_path(reads, ".py"):
+            return Reader(PurePosixPath(brief).as_posix(), PurePosixPath(reads).as_posix())
+    raise SkillFrontmatterError(f"'sealed_artifact.readers' holds {entry!r}; {_READER_SHAPES}")
+
+
+def _is_skill_path(declared: object, suffix: str) -> TypeGuard[str]:
+    return (
+        isinstance(declared, str)
+        and _validate_relative_path(declared) is None
+        and PurePosixPath(declared).suffix == suffix
     )
 
 
@@ -2881,10 +2902,12 @@ def _undeliverable_declaration(
         if not _skill_file_present(root, sealed.gate):
             return f"its sealed_artifact gate names {sealed.gate!r}, which the Skill does not carry"
         for reader in sealed.readers:
-            if not _skill_file_present(root, reader):
-                return (
-                    f"its sealed_artifact readers name {reader!r}, which the Skill does not carry"
-                )
+            for named in (reader.brief, reader.reads):
+                if named is not None and not _skill_file_present(root, named):
+                    return (
+                        f"its sealed_artifact readers name {named!r}, "
+                        "which the Skill does not carry"
+                    )
     for entry in frontmatter.required_reads:
         for path in entry.paths:
             if not _skill_file_present(root, path):

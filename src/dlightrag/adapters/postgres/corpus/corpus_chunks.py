@@ -45,8 +45,7 @@ class PGCorpusChunkStore:
 
         async def execute(connection: Any) -> None:
             await connection.execute(
-                f"CREATE INDEX IF NOT EXISTS {index_name} "  # noqa: S608
-                f"ON {table_name}(workspace, full_doc_id)"
+                f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name}(workspace, full_doc_id)"
             )
 
         await db._run_with_retry(

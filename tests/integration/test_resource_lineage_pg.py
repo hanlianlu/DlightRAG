@@ -6,8 +6,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from functools import partial
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -38,10 +37,11 @@ from dlightrag.engine.agent.tools.contracts import (
 )
 from dlightrag.engine.agent.tools.files import read_resource_tool, view_tool
 from dlightrag.engine.documents.converters import ExtractedVisual
-from dlightrag.engine.runtime.coordinator import LeaseLostError, RunSession
+from dlightrag.engine.runtime.coordinator import LeaseLostError
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime, run_envelope
 from tests.support.pg import delete_runs
 from tests.support.resources import printed_handle
+from tests.support.run_session import run_session
 from tests.support.tool_helpers import tool_runtime
 
 OWNER = "lineage-owner"
@@ -618,7 +618,7 @@ async def test_an_image_an_earlier_turn_took_is_shown_by_every_later_answer_that
             )
 
         async def shows(claim: _Claim, session: str, owner_id: str = OWNER) -> bool:
-            run = cast(RunSession, SimpleNamespace(owner_id=owner_id, run_id=claim.run_id))
+            run = run_session(owner_id=owner_id, run_id=claim.run_id)
             lineage = _loader(store, db, session, claim, owner_id=owner_id)
             return await hold_placed_images(store, run, {shot}, lineage=lineage) == {shot}
 

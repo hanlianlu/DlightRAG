@@ -99,7 +99,7 @@ async def goal_in(
     world: SimpleNamespace, conversation: str, run_id: str, *, owner: str = OWNER
 ) -> str:
     """An active goal in the conversation's Session, which the Run that settled there left: its Session id."""
-    seed = await world.web._store.submission_seed(owner, conversation, attachment_limit=0)  # noqa: SLF001
+    seed = await world.web._store.submission_seed(owner, conversation, attachment_limit=0)
     assert seed is not None
     async with (
         world.pool.acquire() as conn
@@ -295,7 +295,7 @@ async def test_a_goal_made_with_no_selection_does_not_read_a_workspace_the_rules
     conversation, person_run = await finance_turn(
         first.web, world.store, workspaces=("finance", "legal")
     )
-    session_id = await first.web._goal_session(FINANCE_OWNER, conversation)  # noqa: SLF001
+    session_id = await first.web._goal_session(FINANCE_OWNER, conversation)
     assert session_id is not None
     later = serve_with_goals(world, access=READS_FINANCE_ONLY)
 
@@ -400,11 +400,11 @@ async def test_a_first_round_the_limit_held_back_in_a_fresh_conversation_starts_
         max_rounds=3, workspaces=["default"],
     )  # fmt: skip
     assert goal is not None and goal.phase == str(GoalPhase.ACTIVE) and goal.rounds_started == 1
-    pending = await process.web._store.pending_goal_round(OWNER, fresh.conversation_id)  # noqa: SLF001
+    pending = await process.web._store.pending_goal_round(OWNER, fresh.conversation_id)
     assert pending is not None and pending.policies == TIGHT, "held with what the person is under"
 
     # The look and the sweep find it waiting and say nothing misleading about it.
-    waiting = await process.web._store.waiting_turns(OWNER, limit=10)  # noqa: SLF001
+    waiting = await process.web._store.waiting_turns(OWNER, limit=10)
     assert [turn.conversation_id for turn in waiting] == [fresh.conversation_id]
     caplog.clear()
     await process.driver.resume_after_restart()
@@ -418,7 +418,7 @@ async def test_a_first_round_the_limit_held_back_in_a_fresh_conversation_starts_
 
     started = await next_run_of(process.web, OWNER, fresh.conversation_id)
     assert await recorded(world.pool, started) == TIGHT
-    assert await process.web._store.pending_goal_round(OWNER, fresh.conversation_id) is None  # noqa: SLF001
+    assert await process.web._store.pending_goal_round(OWNER, fresh.conversation_id) is None
     final = await world.goals.get(owner_id=OWNER, session_id=fresh.conversation_id)
     assert final is not None and final.rounds_started == 1
 
@@ -476,6 +476,9 @@ class Told:
     async def raise_notice(self, draft: Any) -> None:
         self.drafts.append(draft)
 
+    async def resolve_target(self, audience: Any, kind: Any, refs: Any = None) -> None:
+        del audience, kind, refs
+
 
 async def refused_wakes_then_a_startable_queue(
     world: SimpleNamespace, refused: int
@@ -514,24 +517,22 @@ async def test_what_the_rules_refused_is_kept_and_skipped_until_the_rules_or_wha
     world: SimpleNamespace,
 ) -> None:
     later, _startable, sender_run, legal = await refused_wakes_then_a_startable_queue(world, 3)
-    fingerprint = await later.web._answers.runs.rules_fingerprint()  # noqa: SLF001
+    fingerprint = await later.web._answers.runs.rules_fingerprint()
     still = (fingerprint, "unrecorded")
 
     async def waiting() -> set[str]:
-        page = await later.web._store.waiting_turns(  # noqa: SLF001
-            FINANCE_OWNER, limit=100, refused_under=still
-        )
+        page = await later.web._store.waiting_turns(FINANCE_OWNER, limit=100, refused_under=still)
         return {turn.conversation_id for turn in page}
 
     assert set(legal) <= await waiting()
     await later.web.start_waiting_turns(FINANCE_OWNER)
     # Refused under these rules, with the Run each has now: not looked at again.
     assert not set(legal) & await waiting()
-    assert await later.web._store.owners_with_waiting_turns(refused_under=still) == ()  # noqa: SLF001
+    assert await later.web._store.owners_with_waiting_turns(refused_under=still) == ()
     # Under other rules (written, or an age changed) they are looked at again.
     assert set(legal) <= {
         turn.conversation_id
-        for turn in await later.web._store.waiting_turns(  # noqa: SLF001
+        for turn in await later.web._store.waiting_turns(
             FINANCE_OWNER, limit=100, refused_under=("another-rules", "unrecorded")
         )
     }
@@ -582,7 +583,7 @@ async def test_a_wake_is_waiting_from_the_message_to_the_turn_that_follows_it_an
 ) -> None:
     conversation, _ = await person_turn(world, RESTRICTED)
     _, sender_run = await person_turn(world, FREE)
-    store = world.web._store  # noqa: SLF001
+    store = world.web._store
 
     async def waiting_wake() -> bool:
         async with world.pool.acquire() as conn:

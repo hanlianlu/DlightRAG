@@ -531,7 +531,7 @@ class Application:
             await catalogue.start(validate_only=self._config.is_reader)
         except ModelCatalogueSchemaError, ModelCatalogueValidationError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - serve degraded
             self._components.health.mark_component_degraded("providers")
             logger.warning(
                 "Runtime model catalogue initialization failed",
@@ -557,7 +557,7 @@ class Application:
         """Run one startup capability probe; a failure degrades providers, never startup."""
         try:
             await probe()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a failed probe only marks providers degraded
             self._components.health.mark_component_degraded("providers")
             logger.warning(
                 "Startup model capability probe failed",
@@ -590,7 +590,7 @@ class Application:
                 await components.memory_store.initialize()
         except RunSchemaError, WebConversationSchemaError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the process serves, degraded, without Run state
             self._runs_ready = False
             components.health.mark_component_degraded("operational_state")
             logger.warning(
@@ -612,7 +612,7 @@ class Application:
             await self._components.corpora.initialize()
         except StorageSchemaError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the process serves, degraded, without corpora
             self._components.health.mark_component_degraded("corpus_storage")
             logger.warning(
                 "Workspace registry initialization failed",
@@ -666,7 +666,7 @@ class Application:
         """Start the background hot-workspace promotion worker (writers only)."""
         try:
             self._components.corpora.start_promotion_worker()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - serve degraded
             self._components.health.mark_component_degraded("corpus_storage")
             logger.warning(
                 "Promotion worker failed to start",
@@ -687,7 +687,7 @@ class Application:
         listener = self._components.cancellation_listener
         try:
             await listener.start()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - no listener degrades Runs, not the start
             self._degrade_runs("cancellation_listener")
             logger.warning(
                 "Run cancellation listener failed to start",
@@ -726,7 +726,7 @@ class Application:
         self._components.health.mark_component_healthy("cancellation_listener")
         try:
             await self._components.coordinator.start()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - no coordinator degrades Runs, not the start
             self._degrade_runs("run_coordinator")
             logger.warning(
                 "Run coordinator failed to start",

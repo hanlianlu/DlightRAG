@@ -583,20 +583,6 @@ class SessionMemoryPass:
             min_unconsolidated=PROFILE_CONSOLIDATION_EVERY_ADDS,
         )
 
-    async def consolidate_profile(self, *, owner_id: str, run_id: str) -> int:
-        """Deduplicate and fuse overlapping memories across an owner's active profile.
-
-        Runs without adding any new table or daemon loop: guarded by a cross-process PostgreSQL
-        advisory lock so replicas never run duplicate consolidation storms, and paginates past
-        the 100-record single-page cap in bounded batches. Returns the number of settled
-        merge/update writes.
-        """
-        return await self._consolidate_profile(
-            owner_id=owner_id,
-            run_id=run_id,
-            min_unconsolidated=0,
-        )
-
     async def _consolidate_profile(
         self, *, owner_id: str, run_id: str, min_unconsolidated: int
     ) -> int:

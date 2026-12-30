@@ -22,6 +22,7 @@ from dlightrag.adapters.http.browser.deps import (
     get_web_conversation_service,
     request_reader,
 )
+from dlightrag.adapters.http.browser.etag import etag_matches
 from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
@@ -34,7 +35,7 @@ router = APIRouter()
 
 #: The overview is a whole-Run read from a derived index whose version the panel holds: a browser
 #: revalidates it each time rather than trusting a max-age, and an unchanged Run answers 304.
-_OVERVIEW_CACHE = {"Cache-Control": "private, no-cache"}
+_OVERVIEW_CACHE = {"Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
 
 
 def _etag(version: str, reader: ReaderView) -> str:
@@ -118,7 +119,7 @@ async def answer_run_overview(
     if overview is None:
         raise HTTPException(status_code=404, detail="Answer run not found")
     headers = {**_OVERVIEW_CACHE, "ETag": _etag(overview.version, reader)}
-    if request.headers.get("if-none-match") == headers["ETag"]:
+    if etag_matches(request.headers.getlist("if-none-match"), headers["ETag"]):
         return Response(status_code=304, headers=headers)
     return JSONResponse(
         content={

@@ -12,8 +12,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, cast
-from unittest.mock import MagicMock
+from typing import Any
 
 import asyncpg
 import pytest
@@ -23,10 +22,10 @@ from dlightrag.adapters.postgres.runtime.run_store import _WORKSPACE_SNAPSHOT_HI
 from dlightrag.engine.agent.run.agentspace import session_heads_root, stage_session_head
 from dlightrag.engine.agent.run.execution.agentspace_claim import claim_run_agentspace
 from dlightrag.engine.runtime.agentspace import AgentspaceHeadCommit, SessionNotesLimits
-from dlightrag.engine.runtime.coordinator import RunSession
 from tests.conftest import FingerprintingRunStore
 from tests.support.host_sandbox import host_adapter
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
+from tests.support.run_session import run_session
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -287,7 +286,7 @@ async def test_the_snapshot_a_fork_lane_stands_on_survives_the_sessions_history_
 
     async def commit(run_id: str, *, after: str) -> None:
         async with pool.acquire() as conn:
-            await store._commit_agentspace_head(  # noqa: SLF001 - the terminal write's own step
+            await store._commit_agentspace_head(  # the terminal write's own step
                 conn,
                 _OWNER,
                 AgentspaceHeadCommit(
@@ -316,15 +315,15 @@ async def test_the_snapshot_a_fork_lane_stands_on_survives_the_sessions_history_
 async def _claim_for(
     run_id: str, claimed_epoch: int, store: PGAgentspaceStore, root: Path, **prepared: Any
 ) -> Any:
-    session = MagicMock(
+    session = run_session(
         owner_id=_OWNER,
         run_id=run_id,
-        workspace_epoch=None,
-        execution=MagicMock(fencing_epoch=claimed_epoch, workspace_store=store),
+        fencing_epoch=claimed_epoch,
+        workspace_store=store,
         prepared_input={"agent_session_id": SESSION, **prepared},
     )
     return await claim_run_agentspace(
-        session=cast(RunSession, session),
+        session=session,
         workspace_store=store,
         session_id=SESSION,
         execution_environment="sandbox",

@@ -144,7 +144,7 @@ def test_write_tool_never_overwrites_outside_target_under_symlink_race(tmp_path:
         for i in range(800):
             # Reset integrity latch if a write caught a link mid-race so we keep exercising
             # the write path under active competition.
-            env._integrity_violations = ()  # noqa: SLF001
+            env._integrity_violations = ()
             await tool.execute(WriteArgs(path="out.txt", content=f"payload-{i}\n"), runtime)
             assert secret_file.read_text(encoding="utf-8") == original
 

@@ -236,7 +236,7 @@ class DlightRAGRebuildTool(RebuildTool):
                     get_env_value("TIKTOKEN_MODEL_NAME", "gpt-4o-mini", str)
                 )
                 global_config["embedding_token_limit"] = max_token_size
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - tiktoken's download may fail
                 logger.warning("Tokenizer unavailable, skipping truncation: %s", exc)
         return global_config
 
@@ -266,7 +266,7 @@ class DlightRAGRebuildTool(RebuildTool):
         try:
             await self.full_docs.initialize()
             await self.doc_status.initialize()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - a CLI: it prints why and setup ends
             print(f"Storage initialization failed: {exc}")
             return False
         print(f"- Doc Status:     {self.storage_names['doc_status']}")
@@ -283,7 +283,7 @@ class DlightRAGRebuildTool(RebuildTool):
         for storage in self.all_storages():
             try:
                 await storage.finalize()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning("Failed to finalize rebuild storage", exc_info=True)
 
     def release_locks(self) -> None:
@@ -617,7 +617,7 @@ async def _probe_embedder(embedder: Any) -> None:
     does not work ends the command before a vector has been dropped."""
     try:
         await embedder.embed_texts(["probe"])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any failed probe stops the rebuild before it drops
         raise SystemExit(
             f"Nothing was rebuilt: the embedding did not answer a probe ({type(exc).__name__}); "
             "check the Connection, the model and the dimension."
@@ -627,7 +627,7 @@ async def _probe_embedder(embedder: Any) -> None:
 def _finalize_share_data(finalize: Callable[[], None]) -> None:
     try:
         finalize()
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger.warning("Failed to finalize LightRAG shared storage", exc_info=True)
 
 

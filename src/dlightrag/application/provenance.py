@@ -821,7 +821,7 @@ class RunAttestationCache:
 
     A ``succeeded`` Run's event log and transcript are immutable (save for pruning, which
     ``records_pruned`` captures), while Skill contracts can change when a Skill is updated on disk
-    (captured by ``contracts_digest`` with periodic revalidation). Caching here avoids re-scanning
+    (captured by ``_contracts_digest``, which the key holds, re-read after a TTL). Caching here avoids re-scanning
     thousands of run events and walking the Skill filesystem on every conversation history read.
     """
 

@@ -58,7 +58,7 @@ async def dedicated_connection(connect_kwargs: Mapping[str, Any]) -> AsyncIterat
         # connection is terminated instead, and the reason it closes still propagates.
         try:
             await asyncio.wait_for(connection.close(), timeout=_STATEMENT_TIMEOUT_SECONDS)
-        except Exception:
+        except Exception:  # noqa: BLE001 - the connection is dropped either way
             connection.terminate()
 
 
@@ -123,7 +123,7 @@ class PGNotificationHub:
             try:
                 async with self._connect() as connection:
                     await self._serve(connection)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - every way the listener fails is logged below
                 failure = exc
             if self._closed:
                 return  # closing can surface as a connection error instead of a cancellation

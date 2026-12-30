@@ -146,7 +146,7 @@ def _close_quietly(value):
         return
     try:
         close()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - another library's close must not cost the levels
         _llm_aided.logger.debug("Title-aided cleanup failed: {}", type(exc).__name__)
 
 
@@ -196,7 +196,7 @@ def _bounded_request_title_levels(title_aided_config, title_dict, prompt_builder
             timeout=_TITLE_AIDED_READ_TIMEOUT_SECONDS,
             max_retries=0,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - title levels are optional; the kind is logged
         _llm_aided.logger.warning("Title-aided LLM client setup failed: {}", type(exc).__name__)
         return None
 
@@ -222,7 +222,7 @@ def _bounded_request_title_levels(title_aided_config, title_dict, prompt_builder
                 if set(levels) == expected_keys:
                     return levels
                 raise ValueError("title keys did not match")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - any failed attempt is retried
                 _llm_aided.logger.warning(
                     "Title-aided LLM attempt {}/{} failed: {}",
                     attempt,

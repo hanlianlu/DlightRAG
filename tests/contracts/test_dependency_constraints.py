@@ -48,6 +48,23 @@ def test_compose_publishes_every_port_on_host_loopback_only() -> None:
             assert str(port).startswith("127.0.0.1:"), (name, port)
 
 
+def test_only_the_api_takes_up_active_goals_when_the_stack_starts() -> None:
+    """A second process that scans would take up the same goals at once (ADR 0007)."""
+    compose = _compose()
+    recovering = [
+        name
+        for name, service in compose["services"].items()
+        if service.get("image") == compose["x-app"]["image"]
+        and service.get("environment", {}).get("DLIGHTRAG_DEPLOYMENT__GOAL_RECOVERY") != "false"
+    ]
+
+    assert recovering == ["dlightrag-api"], (
+        "In docker-compose.yml, give every service built from the `app` anchor but the API "
+        'DLIGHTRAG_DEPLOYMENT__GOAL_RECOVERY: "false"; goal recovery is on in: '
+        f"{recovering}"
+    )
+
+
 def test_compose_mounts_the_operator_skills_root_read_only() -> None:
     """The global Skills root is operator-provisioned and read-only for the Agent.
 

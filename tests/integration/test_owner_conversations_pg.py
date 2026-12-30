@@ -211,7 +211,7 @@ async def dump(pool: Any) -> dict[str, list[tuple[Any, ...]]]:
     found: dict[str, list[tuple[Any, ...]]] = {}
     async with pool.acquire() as conn:
         for table, order in tables.items():
-            rows = await conn.fetch(f"SELECT * FROM {table} ORDER BY {order}")  # noqa: S608 - fixed names
+            rows = await conn.fetch(f"SELECT * FROM {table} ORDER BY {order}")  # fixed names
             found[table] = [tuple(row.values()) for row in rows]
     return found
 

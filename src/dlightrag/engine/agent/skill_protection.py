@@ -358,7 +358,10 @@ def mask_reader_strings(value: Any, mask: Callable[[str], str]) -> Any:
     if isinstance(value, str):
         return mask(value)
     if isinstance(value, Mapping):
-        return {key: mask_reader_strings(item, mask) for key, item in value.items()}
+        return {
+            (mask(key) if isinstance(key, str) else key): mask_reader_strings(item, mask)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
         return [mask_reader_strings(item, mask) for item in value]
     if isinstance(value, tuple):

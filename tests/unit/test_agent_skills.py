@@ -15,6 +15,7 @@ from dlightrag.engine.agent import skills
 from dlightrag.engine.agent.environment.access import (
     AccessScheduler,
 )
+from dlightrag.engine.agent.sealed_artifact import Reader
 from dlightrag.engine.agent.sealed_artifact import contracts as sealed_artifact_contracts
 from dlightrag.engine.agent.skill_delivery import DeliveryLedger
 from dlightrag.engine.agent.skills import (
@@ -1930,11 +1931,13 @@ def test_a_sealed_declaration_may_name_the_briefs_its_page_is_read_against(tmp_p
         "case-skill",
         frontmatter=(
             "attestation: verify.py\nsealed_artifact:\n  name: case.json\n  gate: gate.py\n"
-            "  unsealed_label: Unsealed memo\n  readers: [hosts/sums.md, hosts/case.md]\n"
+            "  unsealed_label: Unsealed memo\n  readers:\n    - hosts/sums.md\n"
+            "    - {brief: hosts/case.md, reads: scripts/numbers.py}\n"
         ),
         files={
             "verify.py": "",
             "gate.py": "",
+            "scripts/numbers.py": "",
             "hosts/sums.md": "Find what is wrong.",
             "hosts/case.md": "Find what does not follow.",
         },
@@ -1944,21 +1947,34 @@ def test_a_sealed_declaration_may_name_the_briefs_its_page_is_read_against(tmp_p
     served = next(skill for skill in catalog.metadata if skill.name == "case-skill")
 
     assert served.sealed_artifact is not None
-    assert served.sealed_artifact.readers == ("hosts/sums.md", "hosts/case.md")
-    hosts = builtin / "case-skill" / "hosts"
+    assert served.sealed_artifact.readers == (
+        Reader("hosts/sums.md"),
+        Reader("hosts/case.md", "scripts/numbers.py"),
+    )
+    skill = builtin / "case-skill"
     assert sealed_artifact_contracts(catalog.metadata)[0].readers == (
-        hosts / "sums.md",
-        hosts / "case.md",
+        Reader(skill / "hosts" / "sums.md"),
+        Reader(skill / "hosts" / "case.md", skill / "scripts" / "numbers.py"),
     )
     # A document like the others: the Run reads it and cannot hand it over.
     assert catalog.protected_digests() >= {hashlib.sha256(b"Find what is wrong.").hexdigest()}
 
 
 @pytest.mark.parametrize(
-    "readers", ["[hosts/absent.md]", "[gate.py]", "[../reader.md]", "hosts/reader.md"]
+    "readers",
+    [
+        "[hosts/absent.md]",
+        "[gate.py]",
+        "[../reader.md]",
+        "hosts/reader.md",
+        "[{brief: hosts/reader.md}]",
+        "[{brief: hosts/reader.md, reads: hosts/reader.md}]",
+        "[{brief: hosts/reader.md, reads: scripts/absent.py}]",
+        "[{brief: hosts/reader.md, reads: gate.py, more: 1}]",
+    ],
 )
-def test_a_sealed_declaration_naming_no_brief_the_skill_carries_is_not_served(
-    tmp_path: Path, readers: str
+def test_a_sealed_declaration_naming_no_reader_the_skill_carries_is_not_served(
+    tmp_path: Path, readers: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     builtin = tmp_path / "builtin"
     _write_skill(
@@ -1974,6 +1990,9 @@ def test_a_sealed_declaration_naming_no_brief_the_skill_carries_is_not_served(
     catalog = SkillCatalog.discover(builtin_root=builtin, owner_root=tmp_path / "none")
 
     assert [skill.name for skill in catalog.metadata] == []
+    # the refusal says what an entry may be, or which named file is not there
+    assert "absent" in readers or "{brief: <Skill-relative .md file>, reads:" in caplog.text
+    assert "absent" not in readers or "which the Skill does not carry" in caplog.text
 
 
 def test_a_sealed_declaration_without_a_verifier_is_not_served(tmp_path: Path) -> None:

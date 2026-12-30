@@ -11,8 +11,7 @@ from __future__ import annotations
 import datetime
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
-from unittest.mock import MagicMock
+from typing import Any
 
 import pytest
 
@@ -31,8 +30,8 @@ from dlightrag.engine.runtime.agentspace import (
     SessionAgentspaceHeadRecord,
     SessionNotesLimits,
 )
-from dlightrag.engine.runtime.coordinator import RunSession
 from tests.support.host_sandbox import host_adapter
+from tests.support.run_session import run_session
 from tests.support.workspace_store import InMemoryWorkspaceStore
 
 _OWNER = "owner"
@@ -131,15 +130,14 @@ def _head_of(snapshot: AgentspaceSnapshotRecord) -> SessionAgentspaceHeadRecord:
 
 
 async def _claim(root: Path, store: _HeadStore, **prepared: Any) -> ClaimedAgentspace:
-    session = MagicMock(
+    session = run_session(
         owner_id=_OWNER,
         run_id=_NEW,
-        workspace_epoch=None,
-        execution=MagicMock(fencing_epoch=1, workspace_store=store),
+        workspace_store=store,
         prepared_input={"agent_session_id": _SESSION, **prepared},
     )
     return await claim_run_agentspace(
-        session=cast(RunSession, session),
+        session=session,
         workspace_store=store,
         session_id=_SESSION,
         execution_environment="sandbox",

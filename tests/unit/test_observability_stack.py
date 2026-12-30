@@ -190,9 +190,9 @@ class _FakeClickHouse:
         self.altered: list[str] = []
 
     def __call__(self, statement: str, **_kwargs: Any) -> str:
-        if statement == cli._TELEMETRY_TABLES:  # noqa: SLF001 - the query under test
+        if statement == cli._TELEMETRY_TABLES:  # the query under test
             return "\n".join(self.tables)
-        if statement == cli._TELEMETRY_TIME_COLUMNS:  # noqa: SLF001 - the query under test
+        if statement == cli._TELEMETRY_TIME_COLUMNS:  # the query under test
             return "\n".join(
                 f"{table}\t{column}" for table, columns in self.tables.items() for column in columns
             )
@@ -470,7 +470,7 @@ class _FakeApi:
         if collection in self.stack:
             return _Response({"data": self.stack[collection]})
         names = self.documents.setdefault(collection, {})
-        key = cli._COLLECTION_KEYS[collection]  # noqa: SLF001 - the contract under test
+        key = cli._COLLECTION_KEYS[collection]  # the contract under test
         if method == "GET":
             data = [{"id": identifier, key: name} for name, identifier in names.items()]
             return _Response({"data": data, "meta": {"total": len(data)}})
@@ -738,9 +738,8 @@ _NAMED_ATTRIBUTE = re.compile(r"\b(?:Span|Resource|Log)?Attributes\['([^']+)'\]"
 def test_no_shipped_artifact_reads_a_key_the_conventions_do_not_define() -> None:
     """A query is a contract with the wire, so its keys are checked against the registry.
 
-    Two shipped artifacts once read `gen_ai.usage.input_cached_tokens`, a key no
-    OpenTelemetry revision has ever defined; the exporter emitted it too, so the query and
-    the exporter agreed with each other and neither agreed with the registry. A
+    A query and the exporter can agree with each other on a key that no OpenTelemetry
+    revision defines, and then neither agrees with the registry. A
     hand-written list of forbidden names cannot hold that — it is a second copy of the
     vocabulary, and it goes stale in the same direction as the thing it guards. These keys
     come from the installed conventions instead, and a key they mark as replaced
@@ -871,7 +870,7 @@ def test_no_shipped_artifact_names_a_stack_instance() -> None:
         assert not _OBJECT_ID.search(text), f"{path.name} carries an ObjectId"
         assert "id" not in document, f"{path.name} names its own id"
         assert all("id" not in tile for tile in document.get("tiles", [])), path.name
-        assert set(cli._ENV_REFERENCE.findall(text)) <= known, path.name  # noqa: SLF001
+        assert set(cli._ENV_REFERENCE.findall(text)) <= known, path.name
 
     # An id is never shipped as a value: the push asks the stack, and an operator may override.
     example = (cli.stack_root() / "stack" / ".env.example").read_text(encoding="utf-8")
@@ -1006,7 +1005,7 @@ def test_a_push_reads_the_stack_env_file_the_operator_edits(
     for key in variables:
         monkeypatch.delenv(key, raising=False)
 
-    assert cli._push_alerts(argparse.Namespace(dry_run=True)) == 0  # noqa: SLF001
+    assert cli._push_alerts(argparse.Namespace(dry_run=True)) == 0
     printed = capsys.readouterr().out
     assert "UPSERT /api/v2/webhooks — channel Product · Telegram" in printed
     assert "UPSERT /api/v2/alerts — alert Product · api 5xx" in printed
@@ -1016,7 +1015,7 @@ def test_a_push_reads_the_stack_env_file_the_operator_edits(
         "DLIGHTRAG_TELEGRAM_CHAT_ID=chat-9\nDLIGHTRAG_TELEGRAM_WEBHOOK_URL=https://example.invalid/bot\n",
         encoding="utf-8",
     )
-    assert cli._push_alerts(argparse.Namespace(dry_run=True)) == 0  # noqa: SLF001
+    assert cli._push_alerts(argparse.Namespace(dry_run=True)) == 0
     assert "UPSERT /api/v2/alerts — alert Product · api 5xx" in capsys.readouterr().out
 
 
@@ -1137,7 +1136,7 @@ def test_a_push_asks_the_stack_for_its_ids_and_writes_them_into_the_artifacts(
         monkeypatch.delenv(name, raising=False)
     api = _FakeApi(stack={"connections": _SEEDED_CONNECTIONS, "sources": _SEEDED_SOURCES})
 
-    assert cli._push_alerts(argparse.Namespace(dry_run=False), opener=api) == 0  # noqa: SLF001
+    assert cli._push_alerts(argparse.Namespace(dry_run=False), opener=api) == 0
 
     alert = next(
         body for method, path, body, _ in api.sent if method == "POST" and "alerts" in path

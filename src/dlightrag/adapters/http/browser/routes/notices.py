@@ -19,6 +19,7 @@ from dlightrag.adapters.http.browser.app_shell import app_html_response
 from dlightrag.adapters.http.browser.deps import get_application
 from dlightrag.adapters.http.errors import invalid_request
 from dlightrag.application.access.control import AccessSubject
+from dlightrag.application.notices.model import TARGET_REF_MAX_CHARS, TargetKind
 from dlightrag.application.notices.service import PAGE_DEFAULT, PAGE_MAX, NoticeView
 from dlightrag.application.opaque_cursor import format_utc_timestamp
 
@@ -32,6 +33,15 @@ class MarkAllReadInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     up_to_opened_seq: int = Field(ge=0)
+
+
+class MarkTargetReadInput(BaseModel):
+    """Mark every open Notice pointing at one viewed target (such as a conversation) as read."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: TargetKind
+    ref: str = Field(min_length=1, max_length=TARGET_REF_MAX_CHARS)
 
 
 def _user(request: Request) -> AccessSubject:
@@ -78,7 +88,7 @@ async def notices_page() -> FileResponse:
 
 
 @page_router.get("/notices/{notice_id}", response_class=FileResponse)
-async def notice_page(notice_id: str) -> FileResponse:  # noqa: ARG001
+async def notice_page(notice_id: str) -> FileResponse:
     """Load the Web application and let it open the inbox on this Notice."""
     return app_html_response("index.html")
 
@@ -129,6 +139,21 @@ async def mark_all_notices_read(request: Request, body: MarkAllReadInput) -> Non
     notices_service = get_application(request).notices
     reader = await notices_service.reader(_user(request))
     await notices_service.mark_all_read(reader, up_to_seq=body.up_to_opened_seq)
+
+
+@router.post("/read-target")
+async def mark_target_notices_read(request: Request, body: MarkTargetReadInput) -> dict[str, Any]:
+    """Mark open Notices pointing at one viewed target as read and return updated unread counts."""
+    notices_service = get_application(request).notices
+    reader = await notices_service.reader(_user(request))
+    unread = await notices_service.mark_target_read(reader, kind=body.kind, ref=body.ref)
+    return {
+        "unread": {
+            "action": unread.action,
+            "alert": unread.alert,
+            "info": unread.info,
+        }
+    }
 
 
 @router.post("/{notice_id}/read", status_code=status.HTTP_204_NO_CONTENT)

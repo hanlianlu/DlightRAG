@@ -12,8 +12,10 @@ import {
   markAllNoticesRead,
   markNoticeDone,
   markNoticeRead,
+  markTargetNoticesRead,
   type Notice,
   type NoticeState,
+  type NoticeTargetKind,
   type NoticeUnread,
   readNoticesSummary,
 } from '../api/notices.ts';
@@ -46,6 +48,7 @@ export interface NoticeApi {
   summary: typeof readNoticesSummary;
   markRead: typeof markNoticeRead;
   markAllRead: typeof markAllNoticesRead;
+  markTargetRead: typeof markTargetNoticesRead;
   done: typeof markNoticeDone;
   putPushSubscription: typeof putPushSubscription;
   deletePushSubscription: typeof deletePushSubscription;
@@ -56,6 +59,7 @@ const WIRE: NoticeApi = {
   summary: readNoticesSummary,
   markRead: markNoticeRead,
   markAllRead: markAllNoticesRead,
+  markTargetRead: markTargetNoticesRead,
   done: markNoticeDone,
   putPushSubscription,
   deletePushSubscription,
@@ -93,11 +97,17 @@ export class NoticeStore extends Store {
   readonly #applyBadge: (count: number) => void;
   readonly #pushDriver: BrowserPushDriver;
   readonly #summaryReads = new LatestRequest();
+  readonly #targetReads = new LatestRequest();
   readonly #openReads = new LatestRequest();
   readonly #resolvedReads = new LatestRequest();
   readonly #pending = new Set<string>();
 
   #summary: NoticeUnread = ZERO_UNREAD;
+  #summarySeq = 0;
+  #appliedSummarySeq = 0;
+  #activeConversationId: string | null = null;
+  #unreadEpoch = 0;
+  #ackedTarget: {conversationId: string; epoch: number} | null = null;
   #openNotices: readonly Notice[] = [];
   #resolvedNotices: readonly Notice[] = [];
   #openNextCursor: string | null = null;
@@ -180,6 +190,7 @@ export class NoticeStore extends Store {
     }
 
     this.#pushMessageCleanup = this.#pushDriver.onPushArrived(() => {
+      this.#unreadEpoch += 1;
       void this.refreshSummary();
     });
 
@@ -255,19 +266,53 @@ export class NoticeStore extends Store {
     }
   }
 
+  /** Follow the conversation currently open on screen so its unread Notices clear automatically
+   *  once the reader actually views it (while the tab is visible). */
+  setActiveConversation(conversationId: string | null): void {
+    if (conversationId === this.#activeConversationId) return;
+    this.#activeConversationId = conversationId;
+    if (conversationId === null) return;
+    this.#maybeMarkActiveConversationRead();
+  }
+
+  /** Drop cached Notices for deleted conversations or Schedules and refresh the badge count. */
+  onTargetDeleted(kind: NoticeTargetKind, refs?: readonly string[]): void {
+    if (refs !== undefined && refs.length === 0) return;
+    const removed = refs === undefined ? null : new Set(refs);
+    const matches = (notice: Notice): boolean =>
+      notice.target?.kind === kind && (removed === null || removed.has(notice.target.ref));
+    let changed = false;
+    const nextOpen = this.#openNotices.filter((notice) => !matches(notice));
+    if (nextOpen.length !== this.#openNotices.length) {
+      this.#openNotices = nextOpen;
+      changed = true;
+    }
+    const nextResolved = this.#resolvedNotices.map((notice) => {
+      if (!matches(notice)) return notice;
+      changed = true;
+      return {...notice, target: null};
+    });
+    this.#resolvedNotices = nextResolved;
+    this.#unreadEpoch += 1;
+    if (changed) this.changed();
+    void this.refreshSummary();
+  }
+
   /** Start freshness polling: read summary now, every 60s while visible, and on visibility restore. */
   startPolling(): void {
     if (this.#polling) return;
     this.#polling = true;
-    const visible = (): boolean =>
-      typeof document === 'undefined' || document.visibilityState === 'visible';
+    const visible = (): boolean => this.#isVisible();
     if (visible()) void this.refreshSummary();
     this.#timer = setInterval(() => {
       if (visible()) void this.refreshSummary();
     }, this.#pollIntervalMs);
     if (typeof document !== 'undefined') {
       const onVisibility = (): void => {
-        if (document.visibilityState === 'visible') void this.refreshSummary();
+        if (document.visibilityState === 'visible') {
+          this.#unreadEpoch += 1;
+          void this.refreshSummary();
+        }
       };
       document.addEventListener('visibilitychange', onVisibility);
       this.#visibilityCleanup = () => {
@@ -288,18 +333,32 @@ export class NoticeStore extends Store {
   }
 
   /** Refresh the summary whenever a watched Run settles (most Notices follow one). */
-  followRuns(runs: {subscribeSettled(handler: () => void): () => void}): () => void {
-    return runs.subscribeSettled(() => {
-      if (this.#polling) void this.refreshSummary();
+  followRuns(
+    runs: {subscribeSettled(handler: (run?: {conversationId?: string | null}) => void): () => void},
+  ): () => void {
+    return runs.subscribeSettled((run) => {
+      if (!this.#polling) return;
+      this.#unreadEpoch += 1;
+      const active = this.#activeConversationId;
+      const sameConversation =
+        active !== null && (run?.conversationId === undefined || run.conversationId === active);
+      if (sameConversation && this.#isVisible()) {
+        void this.#markConversationReadNow(active, this.#unreadEpoch);
+        return;
+      }
+      void this.refreshSummary();
     });
   }
 
   async refreshSummary(): Promise<void> {
+    const seq = ++this.#summarySeq;
     const signal = this.#summaryReads.start();
     try {
       const unread = await this.#api.summary(signal);
-      if (!this.#summaryReads.isCurrent(signal)) return;
+      if (!this.#summaryReads.isCurrent(signal) || seq < this.#appliedSummarySeq) return;
+      this.#appliedSummarySeq = seq;
       this.#setSummary(unread);
+      this.#maybeMarkActiveConversationRead();
     } catch {
       // A failed background summary poll leaves the last known count intact.
     } finally {
@@ -454,9 +513,15 @@ export class NoticeStore extends Store {
     this.#pushSubscribed = false;
     this.#pushPending = false;
     this.#summaryReads.cancel();
+    this.#targetReads.cancel();
     this.#openReads.cancel();
     this.#resolvedReads.cancel();
     this.#pending.clear();
+    this.#activeConversationId = null;
+    this.#summarySeq = 0;
+    this.#appliedSummarySeq = 0;
+    this.#unreadEpoch = 0;
+    this.#ackedTarget = null;
     this.#openNotices = [];
     this.#resolvedNotices = [];
     this.#openNextCursor = null;
@@ -468,9 +533,61 @@ export class NoticeStore extends Store {
     this.#setSummary(ZERO_UNREAD);
   }
 
+  #isVisible(): boolean {
+    return typeof document === 'undefined' || document.visibilityState === 'visible';
+  }
+
+  get #totalUnread(): number {
+    return this.#summary.action + this.#summary.alert + this.#summary.info;
+  }
+
+  #maybeMarkActiveConversationRead(): void {
+    const active = this.#activeConversationId;
+    if (active === null || !this.#isVisible() || this.#totalUnread === 0) return;
+    const epoch = this.#unreadEpoch;
+    if (this.#ackedTarget?.conversationId === active && this.#ackedTarget.epoch === epoch) return;
+    void this.#markConversationReadNow(active, epoch);
+  }
+
+  async #markConversationReadNow(conversationId: string, epoch: number): Promise<void> {
+    this.#ackedTarget = {conversationId, epoch};
+    const seq = ++this.#summarySeq;
+    this.#summaryReads.cancel();
+    const signal = this.#targetReads.start();
+    try {
+      const unread = await this.#api.markTargetRead('conversation', conversationId, signal);
+      if (!this.#targetReads.isCurrent(signal)) return;
+      let changedList = false;
+      this.#openNotices = this.#openNotices.map((n) => {
+        if (n.target?.kind === 'conversation' && n.target.ref === conversationId && !n.read) {
+          changedList = true;
+          return {...n, read: true};
+        }
+        return n;
+      });
+      if (seq >= this.#appliedSummarySeq) {
+        this.#appliedSummarySeq = seq;
+        this.#setSummary(unread);
+      }
+      if (this.#ackedTarget?.conversationId === conversationId && this.#ackedTarget.epoch === epoch) {
+        this.#ackedTarget = {conversationId, epoch: this.#unreadEpoch};
+      }
+      if (changedList) this.changed();
+    } catch {
+      if (this.#ackedTarget?.conversationId === conversationId && this.#ackedTarget.epoch === epoch) {
+        this.#ackedTarget = null;
+      }
+    } finally {
+      this.#targetReads.finish(signal);
+    }
+  }
+
   #setSummary(next: NoticeUnread): void {
     const prev = this.#summary;
+    const increased =
+      next.action > prev.action || next.alert > prev.alert || next.info > prev.info;
     const same = prev.action === next.action && prev.alert === next.alert && prev.info === next.info;
+    if (increased) this.#unreadEpoch += 1;
     this.#summary = next;
     this.#applyBadge(next.action + next.alert);
     if (!same) this.changed();

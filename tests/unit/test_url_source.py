@@ -10,9 +10,12 @@ import httpx
 import pytest
 
 from dlightrag.engine.public_http import (
+    PublicHttpPolicyError,
     PublicHttpPresentation,
+    PublicHttpStatusError,
     avalidate_public_http_url,
     fetch_public_http,
+    fetch_public_http_prefix,
     normalize_public_http_url_identity,
 )
 from dlightrag.engine.rag.corpus.sources.base import SourceDocument
@@ -511,3 +514,76 @@ async def test_async_public_url_validation_still_rejects_private_resolution(
     )
     with pytest.raises(ValueError, match="public"):
         await avalidate_public_http_url("https://private.example/doc.pdf")
+
+
+async def test_a_refusal_states_its_status_and_the_address_that_gave_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve_public_http(
+        monkeypatch,
+        lambda request: (
+            httpx.Response(302, headers={"location": "https://other.example.com/walled"})
+            if request.url.path == "/page"
+            else httpx.Response(403)
+        ),
+    )
+
+    with pytest.raises(PublicHttpStatusError) as refused:
+        await fetch_public_http("https://example.com/page", max_bytes=100)
+
+    assert refused.value.status_code == 403
+    assert refused.value.final_url == "https://other.example.com/walled"
+
+
+async def test_a_prefix_bound_may_depend_on_what_answered(monkeypatch: pytest.MonkeyPatch) -> None:
+    serve_public_http(
+        monkeypatch,
+        lambda _: httpx.Response(200, content=b"0123456789", headers={"content-type": "text/x"}),
+    )
+
+    found = await fetch_public_http_prefix(
+        "https://example.com/page",
+        max_bytes=lambda media_type, head: 3 if (media_type, head[:1]) == ("text/x", b"0") else 9,
+    )
+
+    assert found.content == b"012"
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["224.0.0.1", "ff0e::1", "::ffff:127.0.0.1", "240.0.0.1", "0.0.0.0", "::", "64:ff9b::a00:1"],
+)
+async def test_a_name_that_leads_to_no_public_unicast_address_is_not_asked(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, port))
+        ],
+    )
+
+    with pytest.raises(PublicHttpPolicyError, match="public host"):
+        await avalidate_public_http_url("https://a.example.org/x")
+
+
+async def test_a_name_outside_ascii_is_looked_up_and_asked_as_the_client_spells_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    looked: list[str] = []
+
+    def answered(host: str, port: int, *_: object, **__: object) -> list[tuple[object, ...]]:
+        looked.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    served = _Served()
+    monkeypatch.setattr(socket, "getaddrinfo", answered)
+    serve_public_http(monkeypatch, served)
+
+    await fetch_public_http("https://straße.de./report", max_bytes=100)
+
+    assert looked == [
+        "xn--strae-oqa.de"
+    ]  # the system's resolver alone reads the name as strasse.de
+    assert served.requests[0].headers["host"] == "xn--strae-oqa.de"

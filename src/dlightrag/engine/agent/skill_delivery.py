@@ -425,10 +425,6 @@ class DeliveryLedger:
             if (activation := self.record.activation(skill)) is not None
         )
 
-    def loaded_skills(self) -> tuple[str, ...]:
-        """The Skills this ledger has seen loaded, in the order each was first loaded."""
-        return tuple(self._declared)
-
     def record_execution(self, *, tool_name: str, command: str | None, failed: bool) -> None:
         """One executed Tool call, when the Tool is one whose subject can name a verifier."""
         if tool_name in EXECUTION_TOOLS:

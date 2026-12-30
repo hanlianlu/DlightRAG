@@ -20,6 +20,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import logging
 import mimetypes
 import secrets
 import struct
@@ -104,6 +105,8 @@ from dlightrag.engine.sources import DeclaredSource, safe_source_filename
 from dlightrag.engine.web_sources.contracts import (
     WebExtractResult,
 )
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_ATTACHMENTS = 6
 _DEFAULT_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
@@ -1374,7 +1377,7 @@ class ResourceRegistry:
                 # Never send a URL rejected by the local public/anonymous policy to
                 # an external extraction provider.
                 raise
-            except Exception:
+            except Exception:  # noqa: BLE001 - the Extract chain answers for any failed fetch
                 # A failed fetch bound nothing, so there is nothing of this read's to
                 # forget: what the Resource holds now another read bound or admitted.
                 return await self._fallback_text_view(
@@ -2345,7 +2348,8 @@ class ResourceRegistry:
             extracted = await extract(url)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - a failed step passes the URL to the next one
+            logger.warning("A hosted Extract step failed (%s)", type(exc).__name__)
             return None
         if not extracted.text.strip():
             return None

@@ -459,7 +459,8 @@ class RetrievalPlanner:
                         clean["creation_date_to"] = datetime.fromisoformat(creation_date_to_str)
                 candidate = MetadataFilter(**clean)
                 metadata_filter = candidate if not candidate.is_empty() else None
-            except Exception:
+            # A date at the edge of the calendar overflows on its way to UTC.
+            except ValidationError, OverflowError:
                 logger.warning(
                     "RetrievalPlanner: invalid filter values for query: %s",
                     safe_log_text(query, max_length=80),

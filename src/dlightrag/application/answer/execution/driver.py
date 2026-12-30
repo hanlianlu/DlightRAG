@@ -905,7 +905,7 @@ class AgentRunDriver:
         trace["memory_recall_chars"] = self._recalled.chars
         return trace
 
-    async def settle(self, *, cancel_children: bool) -> None:
+    async def settle(self, *, cancel_children: bool, lease_lost: bool = False) -> None:
         register_wake = getattr(self._context.session, "register_wake_callback", None)
         if callable(register_wake):
             register_wake(None)
@@ -916,7 +916,18 @@ class AgentRunDriver:
             register_child_cancel(None)
         if self._subagent_host is not None:
             try:
-                await self._subagent_host.stop(cancel=cancel_children)
+                await self._subagent_host.stop(
+                    cancel=cancel_children,
+                    lease_lost=lease_lost,
+                )
+            except LeaseLostError:
+                observe_lease_loss = getattr(self._context.session, "observe_lease_loss", None)
+                if callable(observe_lease_loss):
+                    observe_lease_loss()
+                logger.info(
+                    "Run %s lost its lease while settling local Child Session tasks",
+                    self._context.session.run_id,
+                )
             except Exception:
                 logger.exception("Failed to settle local Child Session tasks")
 

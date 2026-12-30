@@ -1291,7 +1291,7 @@ def _sniff_image_media_type(data: bytes) -> str | None:
         with Image.open(io.BytesIO(data)) as image:
             image.verify()
         return media_type
-    except Exception:
+    except Exception:  # noqa: BLE001 - Pillow raises many kinds: not an image
         return None
 
 

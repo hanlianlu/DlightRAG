@@ -343,7 +343,7 @@ export class DlSettingsDialog extends LightElement {
     if (!dialog) return;
     if (!dialog.open) {
       dialog.returnValue = '';
-      showOwnedModal(this, dialog);
+      showOwnedModal(this, dialog, {onScrimDismiss: () => { void this.#requestClose(); }});
       document.body.classList.add('settings-open');
     }
     this.#focusEntry();
@@ -381,7 +381,7 @@ export class DlSettingsDialog extends LightElement {
     return html`
       <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title"
               ${ref(this.#dialogRef)}
-              @click=${this.#scrimClick} @cancel=${this.#cancelled} @close=${this.#closed}
+              @cancel=${this.#cancelled} @close=${this.#closed}
               @dl-settings-summary=${this.#summarized} @dl-toast-request=${this.#toastRequested}>
         <div class=${styles.frame} data-level=${this.level}>
           <dl-icon-button class="${styles.close} ${shared.iconAction}" name="close" size="sm"
@@ -593,10 +593,6 @@ export class DlSettingsDialog extends LightElement {
   #navKeydown = (event: KeyboardEvent): void => {
     const items = this.#navButtons();
     if (items.includes(event.target as HTMLButtonElement)) rovingFocusKeydown(event, items);
-  };
-
-  #scrimClick = (event: MouseEvent): void => {
-    if (event.target === this.#dialog()) void this.#requestClose();
   };
 
   #summarized = (event: CustomEvent<SettingsSummary>): void => {

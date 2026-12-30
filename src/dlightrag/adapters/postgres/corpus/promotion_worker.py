@@ -331,7 +331,7 @@ class PGPromotionWorker:
             renewal_task.cancel()
             try:
                 await renewal_task
-            except asyncio.CancelledError, Exception:
+            except asyncio.CancelledError:
                 logger.debug(
                     "Promotion lease renewal task ended for workspace '%s'",
                     workspace,
@@ -441,7 +441,7 @@ class PGPromotionWorker:
                     workspace,
                 )
                 await conn.execute(
-                    f"ALTER TABLE ONLY {pg_identifier(default_child_name(parent))} "  # noqa: S608
+                    f"ALTER TABLE ONLY {pg_identifier(default_child_name(parent))} "
                     f"VALIDATE CONSTRAINT {_exclusion_constraint_name(parent, workspace)}"
                 )
             if _CUTOVER_PAUSE_HOOK is not None:
@@ -449,15 +449,15 @@ class PGPromotionWorker:
             # Only now the short RENAME/ATTACH loop.
             for parent, staging, child in staged:
                 await conn.execute(
-                    f"ALTER TABLE {pg_identifier(staging)} "  # noqa: S608 - deterministic
+                    f"ALTER TABLE {pg_identifier(staging)} "  # deterministic
                     f"RENAME TO {child}"
                 )
                 await conn.execute(
-                    f"ALTER TABLE {pg_qualified_identifier(parent)} "  # noqa: S608
+                    f"ALTER TABLE {pg_qualified_identifier(parent)} "
                     f"ATTACH PARTITION {child} FOR VALUES IN ({workspace_literal})"
                 )
                 await conn.execute(
-                    f"ALTER TABLE ONLY {pg_identifier(default_child_name(parent))} "  # noqa: S608
+                    f"ALTER TABLE ONLY {pg_identifier(default_child_name(parent))} "
                     f"DROP CONSTRAINT {_exclusion_constraint_name(parent, workspace)}"
                 )
             # Copying into detached staging tables does not fire the metadata
@@ -614,7 +614,7 @@ class PGPromotionWorker:
             staging_suffix,
         )
         for row in staging_rows:
-            await conn.execute(f"DROP TABLE {pg_identifier(str(row['name']))}")  # noqa: S608
+            await conn.execute(f"DROP TABLE {pg_identifier(str(row['name']))}")
 
         constraint_suffix = f"_{workspace_digest}_excl"
         constraint_rows = await conn.fetch(
@@ -632,7 +632,7 @@ class PGPromotionWorker:
         )
         for row in constraint_rows:
             await conn.execute(
-                f"ALTER TABLE ONLY {pg_identifier(str(row['table_name']))} "  # noqa: S608
+                f"ALTER TABLE ONLY {pg_identifier(str(row['table_name']))} "
                 f"DROP CONSTRAINT {pg_identifier(str(row['constraint_name']))}"
             )
 
@@ -735,7 +735,7 @@ async def _relation_exists(conn: Any, table_name: str) -> bool:
 
 async def _drop_relation(conn: Any, table_name: str) -> None:
     if await _relation_exists(conn, table_name):
-        await conn.execute(f"DROP TABLE {pg_identifier(table_name)}")  # noqa: S608
+        await conn.execute(f"DROP TABLE {pg_identifier(table_name)}")
 
 
 async def _parent_columns(conn: Any, parent: str) -> list[str]:
@@ -761,14 +761,14 @@ async def _create_staging(conn: Any, parent: str, staging: str, workspace: str) 
     future partition bound, so ATTACH PARTITION skips the whole-table scan.
     """
     await conn.execute(
-        f"CREATE TABLE {pg_identifier(staging)} ("  # noqa: S608
+        f"CREATE TABLE {pg_identifier(staging)} ("
         f"LIKE {pg_qualified_identifier(parent)} "
         "INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING STORAGE INCLUDING COMPRESSION"
         ")"
     )
     workspace_literal = await conn.fetchval("SELECT quote_literal($1)", workspace)
     await conn.execute(
-        f"ALTER TABLE {pg_identifier(staging)} "  # noqa: S608
+        f"ALTER TABLE {pg_identifier(staging)} "
         f"ADD CONSTRAINT {pg_identifier(f'{staging}_workspace_chk')} "
         f"CHECK (workspace = {workspace_literal})"
     )
@@ -869,13 +869,13 @@ async def _build_staging_indexes(conn: Any, parent: str, staging: str) -> None:
                 f"could not re-target index definition for {parent}.{index_name}"
             )
         retargeted = retargeted.replace(f"INDEX {index_name} ", f"INDEX {staged_index} ", 1)
-        await conn.execute(retargeted)  # noqa: S608 - rewritten trusted definition
+        await conn.execute(retargeted)  # rewritten trusted definition
         if bool(row["indisprimary"]):
             primary_index = staged_index
     if primary_index is None:
         raise PromotionAttemptError(f"parent {parent} exposes no primary key index")
     await conn.execute(
-        f"ALTER TABLE {pg_identifier(staging)} "  # noqa: S608 - deterministic
+        f"ALTER TABLE {pg_identifier(staging)} "  # deterministic
         f"ADD CONSTRAINT {pg_identifier(f'{staging}_pkey')} "
         f"PRIMARY KEY USING INDEX {primary_index}"
     )
@@ -898,7 +898,7 @@ async def _drop_stale_artifacts(conn: Any, parent: str, workspace: str) -> None:
     await _drop_relation(conn, staging_partition_name(parent, workspace))
     default_child = default_child_name(parent)
     await conn.execute(
-        f"ALTER TABLE ONLY {pg_identifier(default_child)} "  # noqa: S608
+        f"ALTER TABLE ONLY {pg_identifier(default_child)} "
         f"DROP CONSTRAINT IF EXISTS {_exclusion_constraint_name(parent, workspace)}"
     )
 
@@ -923,7 +923,7 @@ async def _add_exclusion_check(
     default_child = default_child_name(parent)
     tmp_constraint = _exclusion_constraint_name(parent, workspace)
     await conn.execute(
-        f"ALTER TABLE ONLY {pg_identifier(default_child)} "  # noqa: S608
+        f"ALTER TABLE ONLY {pg_identifier(default_child)} "
         f"ADD CONSTRAINT {tmp_constraint} "
         f"CHECK (workspace <> {workspace_literal}) NOT VALID"
     )

@@ -337,7 +337,7 @@ async def stage_run_session_head(
     if target.seeded_manifest_digest is not None:
         try:
             current = await asyncio.to_thread(carried_manifest_digest, bound.workspace)
-        except Exception:
+        except Exception:  # noqa: BLE001 - staging below reads the tree again and logs why
             current = None
         if current == target.seeded_manifest_digest:
             return

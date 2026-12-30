@@ -395,7 +395,7 @@ class ModelBindingsRegistry:
                 if found is None:
                     raise ApplicationNotFoundError("Model Connection not found")
                 read = self._unseal(found)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - one unreadable Connection keeps its keys
                 logger.warning(
                     "Model Connection %s could not be read again (%s); the keys held stay",
                     connection_id,

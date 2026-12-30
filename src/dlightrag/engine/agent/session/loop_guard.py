@@ -7,7 +7,8 @@ argument text. A repeat is refused, not executed:
 
 1. ``"failed_until_mutation"`` (default): an identical retry of a failed call, until a different
    mutating (non-``read_only``) call has succeeded after it, in a later turn or later in its own,
-   where the mutating calls run in their order. One of its own turn does not count where it is
+   where the mutating calls run in their order, or an earlier unrefused mutating call in the
+   proposed turn itself will run before it. One of its own turn does not count where it is
    proposed again too, so a batch made again as a whole stays refused.
 2. ``"until_mutation"`` (e.g. shell commands): an identical retry of a succeeded or failed call,
    until such a mutating call as in 1, or until the Tools have run long enough since the earlier
@@ -139,13 +140,18 @@ def judge_turn(
     *,
     read_only_tools: frozenset[str],
     repeat_guards: Mapping[str, RepeatGuard],
+    executable_call_ids: frozenset[str] | None = None,
 ) -> GuardVerdict:
     """Judge the calls of a turn the model proposes against the operation that led to it."""
     turns = _operation_turns(ancestry)
     if not calls or not turns:
         return GuardVerdict({})
     refusals = _identical_refusals(
-        turns, calls, read_only_tools=read_only_tools, repeat_guards=repeat_guards
+        turns,
+        calls,
+        read_only_tools=read_only_tools,
+        repeat_guards=repeat_guards,
+        executable_call_ids=executable_call_ids,
     )
     for call_id, refusal in _stagnation_refusals(turns, calls, read_only_tools).items():
         refusals.setdefault(call_id, refusal)
@@ -229,18 +235,31 @@ def _identical_refusals(
     *,
     read_only_tools: frozenset[str],
     repeat_guards: Mapping[str, RepeatGuard],
+    executable_call_ids: frozenset[str] | None = None,
 ) -> dict[str, Refusal]:
     refusals: dict[str, Refusal] = {}
     window = turns[-_LOOP_GUARD_TURNS:]
     proposed = frozenset(map(_signature, calls))
-    for call in calls:
-        reason = _identical_reason(
-            window,
-            call,
-            proposed=proposed,
-            guard=repeat_guards.get(call.name, "failed_until_mutation"),
-            read_only_tools=read_only_tools,
-        )
+    preceding_mutations: list[tuple[int, _Signature]] = []
+    last_allowed: dict[_Signature, int] = {}
+    for index, call in enumerate(calls):
+        sig = _signature(call)
+        guard = repeat_guards.get(call.name, "failed_until_mutation")
+        after_last = last_allowed.get(sig, -1)
+        later_mutations = tuple(m for pos, m in preceding_mutations if pos > after_last)
+        if after_last >= 0 and (
+            guard == "window" or (guard == "until_mutation" and not later_mutations)
+        ):
+            reason: Literal["returned", "failed"] | None = "returned"
+        else:
+            reason = _identical_reason(
+                window,
+                call,
+                proposed=proposed,
+                preceding_mutations=later_mutations,
+                guard=guard,
+                read_only_tools=read_only_tools,
+            )
         if reason == "failed":
             refusals[call.id] = Refusal(
                 reason,
@@ -255,6 +274,15 @@ def _identical_refusals(
                 "recent turns. Use that result or change the command/query; repeating it cannot "
                 "add evidence.",
             )
+        else:
+            last_allowed[sig] = index
+            if (
+                call.name in repeat_guards
+                and call.name not in read_only_tools
+                and not call.argument_error
+                and (executable_call_ids is None or call.id in executable_call_ids)
+            ):
+                preceding_mutations.append((index, sig))
     return refusals
 
 
@@ -263,35 +291,45 @@ def _identical_reason(
     call: ToolCall,
     *,
     proposed: frozenset[_Signature],
+    preceding_mutations: Sequence[_Signature],
     guard: RepeatGuard,
     read_only_tools: frozenset[str],
 ) -> Literal["returned", "failed"] | None:
     """Why ``call`` repeats the latest identical call of ``window`` that was not refused, or
     ``None``. A refusal says nothing about its call, so the call is judged by one that was not.
 
-    A different mutating call that succeeded after that one means local state has moved on, except
-    for a ``"window"`` Tool, whose answer comes from outside. One of the same turn counts only where
-    it is not among the ``proposed`` calls: a batch made again as a whole says nothing new.
+    A different mutating call that succeeded after that one—or an earlier unrefused mutating call
+    in the current turn that was not part of the earlier turn—means local state moves on before
+    ``call`` runs, except for a ``"window"`` Tool, whose answer comes from outside. One of the same
+    turn counts only where it is not among the ``proposed`` calls: a batch made again as a whole
+    says nothing new.
     """
     signature = _signature(call)
     ran_since = 0.0
     for turn in reversed(window):
         ran_since += turn.seconds
         # Last call first, so that what came after an identical call is known when it is met.
-        mutated = moved_on = False
+        moved_on = False
         for prior, outcome in zip(reversed(turn.calls), reversed(turn.outcomes), strict=True):
             if _signature(prior) == signature:
                 if outcome == "repeated_call" or (
                     outcome != "failed" and guard == "failed_until_mutation"
                 ):
                     continue
-                if moved_on or (guard == "until_mutation" and ran_since >= _POLL_SECONDS):
+                prior_sigs = frozenset(turn.signatures)
+                same_turn_moved_on = guard != "window" and any(
+                    ahead != signature and ahead not in prior_sigs for ahead in preceding_mutations
+                )
+                if (
+                    moved_on
+                    or same_turn_moved_on
+                    or (guard == "until_mutation" and ran_since >= _POLL_SECONDS)
+                ):
                     return None
                 return "failed" if outcome == "failed" else "returned"
             if guard != "window" and prior.name not in read_only_tools and outcome == "succeeded":
-                mutated = True
                 moved_on = moved_on or _signature(prior) not in proposed
-        if mutated:
+        if moved_on:
             return None
     return None
 

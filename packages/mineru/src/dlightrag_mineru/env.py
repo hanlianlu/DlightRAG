@@ -1,7 +1,7 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Resolve and read the sidecar's dotenv file.
 
-The shell component's ``env.sh`` rules, in Python: the file is ``MINERU_ENV_FILE`` when
+The file is ``MINERU_ENV_FILE`` when
 it is set and non-empty, else ``.env.mineru`` beside the project root; a relative
 value resolves against that root. Reading is by key name, never wholesale -- the
 file holds title-aided credentials the parser process has no business seeing in its

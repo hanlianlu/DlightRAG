@@ -335,3 +335,77 @@ test('roster page showing a child running or with a changed operationId invalida
   assert.equal(reads['page:child-a'], 3);
   assert.equal(refreshed.messages[0]?.content, 'op:op-2');
 });
+
+test('KeptTraces caches entryDetail, overview, roster page, and live SWR activity snapshots across panel reopens and clears all on sign-out', async () => {
+  let detailReads = 0;
+  let overviewReads = 0;
+  const kept = new KeptTraces();
+  const source = kept.sourceFor('run-swr', () => ({
+    ...countingSource({}, 'running'),
+    page: async () => ({
+      run: {status: 'running', startedAt: null, finishedAt: null},
+      children: [],
+      nextCursor: null,
+    }),
+    overview: async () => {
+      overviewReads += 1;
+      return {
+        runId: 'run-swr',
+        totals: {steps: overviewReads, kinds: {}, decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0}, toolTimeMs: 0},
+        agents: [],
+        findings: [],
+        findingsTotal: 0,
+        usage: null,
+      };
+    },
+    activity: async () => ({
+      messages: [{sequence: 1, role: 'assistant', content: 'step 1'}],
+      nextCursor: null,
+      running: true,
+    }) as unknown as ActivityPage,
+    since: async (_agent: string | null, sequence: number) => ({
+      messages: sequence === 1 ? [{sequence: 2, role: 'assistant', content: 'step 2'}] : [],
+      nextCursor: null,
+      running: true,
+    }) as unknown as ActivityPage,
+    entryDetail: async (_agent: string | null, sequence: number) => {
+      detailReads += 1;
+      return {
+        sequence,
+        role: 'assistant',
+        content: '',
+        at: null,
+        reasoning: null,
+        stopReason: null,
+        toolCalls: [{id: 'c1', name: 'bash', arguments: {command: 'ls'}, argumentError: null}],
+        usage: null,
+      };
+    },
+  } as unknown as TracesSource));
+
+  assert.equal(source.peekOverview?.(), null);
+  assert.equal(source.peekPage?.(), null);
+  assert.equal(source.peekActivity?.(null), null);
+  assert.equal(source.peekEntryDetail?.(null, 1), null);
+
+  await source.overview(signal);
+  await source.page(null, signal);
+  await source.activity(null, null, signal);
+  await source.since?.(null, 1, signal);
+
+  assert.equal(source.peekOverview?.()?.totals.steps, 1);
+  assert.equal(source.peekPage?.()?.run?.status, 'running');
+  assert.equal(source.peekActivity?.(null)?.messages.length, 2, 'live SWR snapshot merges since() deltas');
+
+  const d1 = await source.entryDetail?.(null, 1, signal);
+  const d2 = await source.entryDetail?.(null, 1, signal);
+  assert.equal(detailReads, 1, 'immutable entry detail is cached across clicks and panel reopens');
+  assert.deepEqual(d1, d2);
+  assert.equal(source.peekEntryDetail?.(null, 1)?.sequence, 1);
+
+  kept.forget();
+  assert.equal(source.peekOverview?.(), null);
+  assert.equal(source.peekPage?.(), null);
+  assert.equal(source.peekActivity?.(null), null);
+  assert.equal(source.peekEntryDetail?.(null, 1), null);
+});

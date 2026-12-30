@@ -162,7 +162,7 @@ def project_source_payloads(
                     source.document_id,
                     workspace=source.workspace,
                 )
-            except Exception:
+            except UnicodeEncodeError:
                 download_url = None
             if not download_url:
                 logger.info(

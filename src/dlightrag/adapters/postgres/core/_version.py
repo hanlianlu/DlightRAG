@@ -124,7 +124,7 @@ async def update_extension_if_behind(conn: Any, extension: str) -> None:
         return
     try:
         await conn.execute(f"ALTER EXTENSION {extension} UPDATE")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a refused update leaves the old version
         logger.warning(
             "PostgreSQL extension %s stays at %s while the server carries %s (%s); "
             "run ALTER EXTENSION %s UPDATE as its owner.",

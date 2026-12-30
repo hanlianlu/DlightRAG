@@ -195,7 +195,7 @@ async def _count(pool: Any, table: str, **where: Any) -> int:
     async with pool.acquire() as conn:
         return int(
             await conn.fetchval(
-                f"SELECT count(*)::int FROM {table} "  # noqa: S608 - fixed table/column names
+                f"SELECT count(*)::int FROM {table} "  # fixed table/column names
                 + (f"WHERE {clause}" if clause else ""),
                 *where.values(),
             )

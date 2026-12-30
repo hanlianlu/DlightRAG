@@ -32,6 +32,15 @@ from scripts.verify_release_contract import (
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_the_page_of_working_rules_stays_a_page() -> None:
+    """Every agent reads it whole before it starts, and a rule there is kept by nobody but its reader."""
+    words = len((ROOT / "AGENTS.md").read_text(encoding="utf-8").split())
+    assert words <= 700, (
+        f"AGENTS.md has {words} words: make the new rule a type, a lint rule or a test in tests/contracts, or say it in place "
+        "of one that is there"
+    )
+
+
 def test_the_adr_index_is_current() -> None:
     """`make platform-check` runs the same comparison; this is the fast half of it."""
     assert INDEX_PATH.read_text(encoding="utf-8") == render(entries())

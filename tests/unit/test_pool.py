@@ -223,7 +223,7 @@ class TestPGPoolGet:
 
         calls = 0
 
-        async def operation(conn):  # noqa: ANN001, ANN202
+        async def operation(conn):
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -266,7 +266,7 @@ class TestPGPoolGet:
 
         calls = 0
 
-        async def operation(conn):  # noqa: ANN001, ANN202
+        async def operation(conn):
             nonlocal calls
             calls += 1
             assert conn is connection
@@ -309,7 +309,7 @@ class TestPGPoolGet:
         _session_settings(mock_config)
         _endpoint(mock_config)
 
-        async def operation(conn):  # noqa: ANN001, ANN202
+        async def operation(conn):
             return "ok"
 
         with (

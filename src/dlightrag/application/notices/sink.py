@@ -10,10 +10,10 @@ for a Fire, a Run or an import to fail.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Protocol
 
-from dlightrag.application.notices.model import Audience, NoticeDraft
+from dlightrag.application.notices.model import Audience, NoticeDraft, TargetKind
 
 
 class NoticeSink(Protocol):
@@ -25,6 +25,16 @@ class NoticeSink(Protocol):
 
     async def resolve_notice(self, audience: Audience, key: str) -> None:
         """Resolve the audience's open Notice of this key, if there is one."""
+        ...
+
+    async def resolve_target(
+        self,
+        audience: Audience,
+        kind: TargetKind,
+        refs: Collection[str] | None = None,
+    ) -> None:
+        """Resolve every open Notice of ``audience`` targeting ``kind`` (and ``refs``, or every
+        ref of that kind when ``refs`` is ``None``), and clear dead target pointers."""
         ...
 
     async def reconcile(
@@ -47,6 +57,14 @@ class NullNoticeSink:
         return None
 
     async def resolve_notice(self, audience: Audience, key: str) -> None:
+        return None
+
+    async def resolve_target(
+        self,
+        audience: Audience,
+        kind: TargetKind,
+        refs: Collection[str] | None = None,
+    ) -> None:
         return None
 
     async def reconcile(

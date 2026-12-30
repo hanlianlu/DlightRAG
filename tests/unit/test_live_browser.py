@@ -325,7 +325,7 @@ class StepHarness:
             ),
             clock=self.clock,
         )
-        self.live._pace = _Pace(self.clock, window=self.WINDOW)  # noqa: SLF001
+        self.live._pace = _Pace(self.clock, window=self.WINDOW)
         self.reader = self.live.frames()
         self.frame_id = 0
 
@@ -343,7 +343,7 @@ class StepHarness:
         """
         for index in range(self.WINDOW):
             self.clock.advance(0.4)
-            await self.live._deliver(self.frame())  # noqa: SLF001 - the pace is what the test drives
+            await self.live._deliver(self.frame())  # the pace is what the test drives
             if index / self.WINDOW >= share:
                 await anext(self.reader)
         if not self.keep_watching:
@@ -370,7 +370,7 @@ class StepHarness:
     @property
     def budget(self) -> LivePreviewBudget:
         """What the session is delivering at now, as the state message would carry it."""
-        return self.live._budget  # noqa: SLF001 - the budget is the thing under test
+        return self.live._budget  # the budget is the thing under test
 
 
 async def test_a_run_without_a_lease_has_no_live_session():
@@ -767,13 +767,13 @@ async def test_one_budget_serves_the_whole_session_whoever_drives():
 
     # The seat is authority over the page, not an allowance of frames: taking it and
     # handing it back change nothing about what is delivered, and no frame changes it.
-    assert live._budget == BUDGET  # noqa: SLF001
-    assert live._interval() == pytest.approx(1 / BUDGET.frames_per_second)  # noqa: SLF001
+    assert live._budget == BUDGET
+    assert live._interval() == pytest.approx(1 / BUDGET.frames_per_second)
     seat = await live.take_control()
     assert seat.token is not None
-    assert live._interval() == pytest.approx(1 / BUDGET.frames_per_second)  # noqa: SLF001
+    assert live._interval() == pytest.approx(1 / BUDGET.frames_per_second)
     await live.release_control(token=seat.token)
-    assert live._interval() == pytest.approx(1 / BUDGET.frames_per_second)  # noqa: SLF001
+    assert live._interval() == pytest.approx(1 / BUDGET.frames_per_second)
     assert page.methods() == []
 
 
@@ -1147,7 +1147,7 @@ async def test_a_lease_record_that_cannot_be_written_does_not_stop_the_person_dr
         raise ConnectionError("the database is down")
 
     live, _page = session()
-    live._write_control = failing  # noqa: SLF001 - the store is the piece under test here
+    live._write_control = failing  # the store is the piece under test here
 
     assert (await live.take_control()).control == "human"
     assert live.control == "human"
@@ -1186,7 +1186,7 @@ async def test_screencast_follows_active_page_across_popup_open_and_close():
     # A popup/new tab becomes active while Tab 1 goes quiet; human input also lands on Tab 2.
     seat = await live.take_control()
     assert seat.token is not None
-    browser._page = tab2  # noqa: SLF001
+    browser._page = tab2
     await live.send(LiveInput(kind="mouse", action="click", x=12, y=34), token=seat.token)
     assert tab2.mouse.events == [("click", 12, 34, "left", 1)]
 
@@ -1207,7 +1207,7 @@ async def test_screencast_follows_active_page_across_popup_open_and_close():
     assert sequence_of(update.frame) == 2
 
     # Closing the popup returns focus to Tab 1 instead of detaching the session.
-    browser._page = tab1  # noqa: SLF001
+    browser._page = tab1
     tab2.close()
     for _ in range(200):
         if tab1.methods().count("Page.startScreencast") == 2:

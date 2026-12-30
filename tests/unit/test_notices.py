@@ -923,3 +923,139 @@ def test_the_policy_defaults_and_bounds() -> None:
         NoticesSettings(retention_days=1)
     with pytest.raises(ValidationError):
         NoticesSettings.model_validate({"unknown": 1})
+
+
+async def test_resolve_target_closes_open_conversation_notices_and_clears_dead_targets() -> None:
+    from dlightrag.application.notices.core_types import (
+        GOAL_BLOCKED,
+        GOAL_COMPLETED,
+        GoalBlockedParams,
+        GoalCompletedParams,
+    )
+    from dlightrag.application.notices.model import TargetKind
+
+    notices, store, _clock = _notices()
+    other = Audience.owned_by("erin")
+    cid_gone = "1b403067-afeb-5081-af44-9041011080a1"
+    cid_keep = "13aa4ea2-f9d7-5bb5-bd92-e5e8c34a02df"
+
+    await notices.raise_notice(
+        GOAL_BLOCKED.draft(
+            OWNER,
+            "goal-gone",
+            GoalBlockedParams(rounds=1, max_rounds=20),
+            target=Target.conversation(cid_gone),
+        )
+    )
+    await notices.raise_notice(
+        GOAL_COMPLETED.draft(
+            OWNER,
+            "goal-gone-old",
+            GoalCompletedParams(rounds=2, max_rounds=20),
+            target=Target.conversation(cid_gone),
+        )
+    )
+    await notices.resolve_notice(OWNER, GOAL_COMPLETED.key("goal-gone-old"))
+    await notices.raise_notice(
+        GOAL_BLOCKED.draft(
+            OWNER,
+            "goal-keep",
+            GoalBlockedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_keep),
+        )
+    )
+    await notices.raise_notice(_paused(subject="sched-1"))
+    await notices.raise_notice(
+        GOAL_BLOCKED.draft(
+            other,
+            "goal-other",
+            GoalBlockedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_gone),
+        )
+    )
+
+    # Empty refs is a no-op (never treated as wildcard).
+    await notices.resolve_target(OWNER, TargetKind.CONVERSATION, ())
+    assert any(n.key == GOAL_BLOCKED.key("goal-gone") and n.is_open for n in store.notices.values())
+
+    # Single deleted conversation: closes open notices & clears dead targets on resolved ones.
+    await notices.resolve_target(OWNER, TargetKind.CONVERSATION, (cid_gone,))
+    by_key = {(n.audience, n.key): n for n in store.notices.values()}
+    assert not by_key[(OWNER, GOAL_BLOCKED.key("goal-gone"))].is_open
+    assert by_key[(OWNER, GOAL_BLOCKED.key("goal-gone"))].target is None
+    assert by_key[(OWNER, GOAL_COMPLETED.key("goal-gone-old"))].target is None
+    # Surviving conversation, schedule, and other owner's notices are untouched.
+    assert by_key[(OWNER, GOAL_BLOCKED.key("goal-keep"))].is_open
+    assert by_key[(OWNER, GOAL_BLOCKED.key("goal-keep"))].target == Target.conversation(cid_keep)
+    assert by_key[(OWNER, SCHEDULE_PAUSED.key("sched-1"))].is_open
+    assert by_key[(other, GOAL_BLOCKED.key("goal-other"))].is_open
+
+    # Wildcard (refs=None) resolves every remaining conversation notice for OWNER only.
+    await notices.resolve_target(OWNER, TargetKind.CONVERSATION)
+    by_key = {(n.audience, n.key): n for n in store.notices.values()}
+    assert not by_key[(OWNER, GOAL_BLOCKED.key("goal-keep"))].is_open
+    assert by_key[(OWNER, GOAL_BLOCKED.key("goal-keep"))].target is None
+    assert by_key[(OWNER, SCHEDULE_PAUSED.key("sched-1"))].is_open
+    assert by_key[(other, GOAL_BLOCKED.key("goal-other"))].is_open
+
+
+async def test_mark_target_read_marks_conversation_notices_and_resolves_ends_when_read() -> None:
+    from dlightrag.application.notices.core_types import (
+        GOAL_BLOCKED,
+        GOAL_COMPLETED,
+        GoalBlockedParams,
+        GoalCompletedParams,
+    )
+    from dlightrag.application.notices.model import Reader, TargetKind, Unread
+
+    notices, store, _clock = _notices()
+    reader = Reader(OWNER.owner_id or "", deployment=False)
+    other = Audience.owned_by("erin")
+    cid = "13aa4ea2-f9d7-5bb5-bd92-e5e8c34a02df"
+    cid_other = "1b403067-afeb-5081-af44-9041011080a1"
+
+    await notices.raise_notice(
+        GOAL_COMPLETED.draft(
+            OWNER,
+            "g-done",
+            GoalCompletedParams(rounds=2, max_rounds=16),
+            target=Target.conversation(cid),
+        )
+    )
+    await notices.raise_notice(
+        GOAL_BLOCKED.draft(
+            OWNER,
+            "g-blocked",
+            GoalBlockedParams(rounds=1, max_rounds=20),
+            target=Target.conversation(cid),
+        )
+    )
+    await notices.raise_notice(
+        GOAL_COMPLETED.draft(
+            OWNER,
+            "g-other-conv",
+            GoalCompletedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid_other),
+        )
+    )
+    await notices.raise_notice(
+        GOAL_COMPLETED.draft(
+            other,
+            "g-erin",
+            GoalCompletedParams(rounds=1, max_rounds=10),
+            target=Target.conversation(cid),
+        )
+    )
+
+    unread = await notices.mark_target_read(reader, kind=TargetKind.CONVERSATION, ref=cid.upper())
+    assert unread == Unread(action=1, alert=0, info=0)
+
+    by_key = {(n.audience, n.key): n for n in store.notices.values()}
+    # ends_when_read=True notice is resolved; producer-resolved notice stays open but is now read.
+    assert not by_key[(OWNER, GOAL_COMPLETED.key("g-done"))].is_open
+    assert by_key[(OWNER, GOAL_BLOCKED.key("g-blocked"))].is_open
+    open_views = await notices.list(reader, resolved=False, locale="en")
+    open_by_key = {v.notice.key: v for v in open_views}
+    assert open_by_key[GOAL_BLOCKED.key("g-blocked")].read is True
+    assert open_by_key[GOAL_COMPLETED.key("g-other-conv")].read is False
+    assert by_key[(other, GOAL_COMPLETED.key("g-erin"))].is_open

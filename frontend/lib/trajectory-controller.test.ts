@@ -228,3 +228,150 @@ test('TrajectoryController memoizes projections across unchanged inputs and inva
   assert.notEqual(third, localized);
   assert.equal(third.steps.length, 3);
 });
+
+test('TrajectoryController serves inline small tool arguments without HTTP calls and falls back when omitted', async () => {
+  const host = fakeHost();
+  host.connect();
+  let detailFetches = 0;
+  const page: ActivityPage = {
+    messages: [
+      {
+        ...makeMessage(10, ''),
+        usage: {input_tokens: 4000, output_tokens: 150},
+        stopReason: 'tool_use',
+        toolCalls: [
+          {id: 'c-small', name: 'bash', subject: 'pytest', arguments: {command: 'pytest -q'}},
+          {id: 'c-big', name: 'write', subject: 'report.html', argumentsOmitted: true},
+        ],
+      },
+    ],
+    nextCursor: null,
+    running: false,
+  };
+  const source: ActivityReader = {
+    runId: 'run-inline',
+    activity: async () => page,
+    entryDetail: async (_agent, sequence) => {
+      detailFetches += 1;
+      return {
+        sequence,
+        role: 'assistant',
+        content: '',
+        at: null,
+        reasoning: null,
+        stopReason: 'tool_use',
+        toolCalls: [
+          {id: 'c-small', name: 'bash', arguments: {command: 'pytest -q'}, argumentError: null},
+          {id: 'c-big', name: 'write', arguments: {path: 'report.html', content: 'huge'}, argumentError: null},
+        ],
+        usage: {input_tokens: 4000, output_tokens: 150},
+      };
+    },
+  };
+
+  const controller = new TrajectoryController(host);
+  await controller.load(source, null);
+
+  const inline = controller.detailOf(10, 'c-small');
+  assert.ok(inline && inline !== 'loading' && inline !== 'failed');
+  assert.deepEqual(inline.usage, {input_tokens: 4000, output_tokens: 150});
+  controller.ensureDetail(10, 'c-small');
+  assert.equal(detailFetches, 0, 'inline small tool call skips network fetch');
+
+  assert.equal(controller.detailOf(10, 'c-big'), undefined, 'omitted oversized args require detail fetch');
+  controller.ensureDetail(10, 'c-big');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(detailFetches, 1, 'oversized call triggers exactly one entryDetail fetch');
+  const loaded = controller.detailOf(10, 'c-big');
+  assert.ok(loaded && loaded !== 'loading' && loaded !== 'failed');
+  assert.equal(loaded.toolCalls[1]?.name, 'write');
+
+  // Verify an in-flight/failed oversized sibling fetch never clobbers an inlined small call.
+  const failingSource: ActivityReader = {
+    runId: 'run-inline-fail',
+    activity: async () => page,
+    entryDetail: async () => { throw new Error('network error'); },
+  };
+  const controller2 = new TrajectoryController(host);
+  await controller2.load(failingSource, null);
+  controller2.ensureDetail(10, 'c-big');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(controller2.detailOf(10, 'c-big'), 'failed');
+  const stillInline = controller2.detailOf(10, 'c-small');
+  assert.ok(stillInline && stillInline !== 'loading' && stillInline !== 'failed', 'inlined sibling call stays readable even when oversized sibling detail fails');
+  const usageInline = controller2.detailOf(10, {usageOnly: true});
+  assert.ok(usageInline && usageInline !== 'loading' && usageInline !== 'failed', 'turn usage stays inline even when a sibling call is omitted');
+  host.disconnect();
+});
+
+test('TrajectoryController preserves visible messages while fetching a filtered slice and hydrates live SWR snapshots via since()', async () => {
+  const host = fakeHost();
+  host.connect();
+  let resolveFilter!: (page: ActivityPage) => void;
+  let sinceSeq: number | null = null;
+  let activityReads = 0;
+  const cachedRunning: ActivityPage = {
+    messages: [makeMessage(1, 'cached step 1'), makeMessage(2, 'cached step 2')],
+    nextCursor: '1',
+    running: true,
+  };
+  const source: ActivityReader = {
+    runId: 'run-swr',
+    peekActivity: (_agent, filter) => (filter === undefined ? cachedRunning : null),
+    activity: async (_agent, _cursor, _signal, filter) => {
+      activityReads += 1;
+      if (filter === 'failed') {
+        return await new Promise<ActivityPage>((resolve) => { resolveFilter = resolve; });
+      }
+      return cachedRunning;
+    },
+    since: async (_agent, seq) => {
+      sinceSeq = seq;
+      return {messages: [makeMessage(3, 'live step 3')], nextCursor: null, running: true};
+    },
+  };
+
+  const controller = new TrajectoryController(host);
+  const loadPromise = controller.load(source, null);
+  // Synchronously hydrated from peekActivity before awaiting network.
+  assert.equal(controller.loaded, true);
+  assert.equal(controller.messages.length, 2);
+  await loadPromise;
+  assert.equal(activityReads, 0, 'SWR live hydrate catches up via since() instead of re-fetching head');
+  assert.equal(sinceSeq, 2);
+  assert.equal(controller.messages.length, 3);
+
+  // Switching to a server-filtered tab keeps existing messages visible without blanking the pane.
+  controller.selectFilter('failed');
+  assert.equal(controller.loaded, true);
+  assert.equal(controller.filterLoading, true);
+  assert.equal(controller.messages.length, 3);
+  resolveFilter({messages: [makeMessage(9, 'failed step')], nextCursor: null, running: false});
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(controller.filterLoading, false);
+  assert.equal(controller.messages[0]?.sequence, 9);
+
+  // If a server-filtered switch fails, filter/fetchedFilter/pager roll back cleanly so retry works.
+  let rejectTools = true;
+  const flakySource: ActivityReader = {
+    runId: 'run-flaky',
+    activity: async (_agent, _cursor, _signal, filter) => {
+      if (filter === 'tools' && rejectTools) throw new Error('boom');
+      return {messages: [makeMessage(1, `slice:${filter ?? 'all'}`)], nextCursor: '1', running: false};
+    },
+  };
+  const controller2 = new TrajectoryController(host);
+  await controller2.load(flakySource, null);
+  assert.equal(controller2.filter, 'all');
+  assert.equal(controller2.pager.hasOlder, true);
+  controller2.selectFilter('tools');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(controller2.filter, 'all', 'failed filter switch rolls back active filter');
+  assert.equal(controller2.fetchedFilter, 'all');
+  assert.equal(controller2.pager.hasOlder, true, 'cursor is preserved on filter failure');
+  rejectTools = false;
+  controller2.selectFilter('tools');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(controller2.filter, 'tools', 'retrying the failed filter succeeds cleanly');
+  host.disconnect();
+});

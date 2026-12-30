@@ -15,7 +15,7 @@ from dlightrag.engine.agent.session.entries import ToolResultMessageEntry
 from dlightrag.engine.agent.tool_content import tool_content_attachments
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from tests.integration.run_runtime_pg_harness import isolated_run_runtime
-from tests.integration.test_attachment_replay_pg import (  # noqa: F401
+from tests.integration.test_attachment_replay_pg import (
     OWNER,
     drive,
     new_run,

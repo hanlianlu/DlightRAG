@@ -117,6 +117,20 @@ export async function markAllNoticesRead(upToOpenedSeq: number): Promise<void> {
   if (!response.ok) throw await apiError(response);
 }
 
+export async function markTargetNoticesRead(
+  kind: NoticeTargetKind,
+  ref: string,
+  signal?: AbortSignal,
+): Promise<NoticeUnread> {
+  const response = await fetch('/web/api/notices/read-target', {
+    method: 'POST',
+    headers: csrfHeaders('application/json'),
+    body: JSON.stringify({kind, ref}),
+    signal,
+  });
+  return (await parseWire(response, noticesSummarySchema)).unread;
+}
+
 export async function markNoticeDone(noticeId: string): Promise<void> {
   const response = await fetch(`/web/api/notices/${encodeURIComponent(noticeId)}/done`, {
     method: 'POST',

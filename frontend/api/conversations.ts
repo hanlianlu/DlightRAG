@@ -363,16 +363,28 @@ const agentChildStatus = v.pipe(
 );
 export type AgentChildStatus = v.InferOutput<typeof agentChildStatus>;
 
-/** One tool call of an assistant message: the server sends its id, name, and the Tool's own bounded
- *  subject for the call (a command, query or path label, never its raw argument or result payload). */
+/** One tool call of an assistant message: the server sends its id, name, the Tool's own bounded
+ *  subject, and (when within the inline budget on `/transcript`) its ReaderView-masked arguments. */
 const toolCall = v.pipe(
   v.object({
     id: v.optional(v.nullable(v.string())),
     name: v.optional(v.nullable(v.string())),
     /** The bounded, tool-reported subject from the Run's event log; left out when the Tool derived none. */
     subject: v.optional(v.nullable(v.string())),
+    /** ReaderView-masked arguments inlined for typical small tool calls (<= 4 KB). */
+    arguments: v.optional(v.unknown()),
+    argument_error: v.optional(v.nullable(v.string())),
+    /** True when arguments exceeded the inline budget and must be fetched via `/transcript/{sequence}`. */
+    arguments_omitted: v.optional(v.boolean()),
   }),
-  v.transform((w) => ({id: w.id ?? '', name: w.name ?? '', subject: w.subject ?? ''})),
+  v.transform((w) => ({
+    id: w.id ?? '',
+    name: w.name ?? '',
+    subject: w.subject ?? '',
+    ...('arguments' in w && w.arguments !== undefined ? {arguments: w.arguments} : {}),
+    ...(w.argument_error ? {argumentError: w.argument_error} : {}),
+    ...(w.arguments_omitted ? {argumentsOmitted: true as const} : {}),
+  })),
 );
 
 const activityMessage = v.pipe(
@@ -397,6 +409,10 @@ const activityMessage = v.pipe(
     /** The model's reasoning for this assistant message, masked at the server edge and bounded there.
      *  Left out of every message that is not an assistant turn, and of a page that does not state it. */
     reasoning: v.optional(v.string()),
+    /** Per-turn token usage for assistant turns when stated on the activity page. */
+    usage: v.optional(v.nullable(v.record(v.string(), v.unknown()))),
+    /** Model stop reason for assistant turns when stated on the activity page. */
+    stop_reason: v.optional(v.nullable(v.string())),
     /** Compaction checkpoint bounds when role is `compaction`. */
     covered_through_sequence: v.optional(v.number()),
     first_retained_sequence: v.optional(v.number()),
@@ -415,6 +431,8 @@ const activityMessage = v.pipe(
     isError: w.is_error ?? false,
     at: w.at ?? null,
     reasoning: w.reasoning ?? '',
+    ...(w.usage ? {usage: w.usage} : {}),
+    ...(w.stop_reason ? {stopReason: w.stop_reason} : {}),
     ...(w.covered_through_sequence !== undefined ? {coveredThroughSequence: w.covered_through_sequence} : {}),
     ...(w.first_retained_sequence !== undefined ? {firstRetainedSequence: w.first_retained_sequence} : {}),
   })),

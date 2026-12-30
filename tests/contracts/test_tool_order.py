@@ -8,9 +8,9 @@ system prompt and of the external-connection reference message that Session send
 record holds what no shape varies: the sentence naming the tools a Child never holds, and the
 tools it forbids. These are the core's shapes, which hold no Module of the vertical, so the
 record is one file for every tree and the stripped core is held to it, not to a copy made again
-(`export_core.py` makes it again only after the product is renamed, which changes the hashes).
+(an export makes it again only after the product is renamed, which changes the hashes).
 Re-record, once a change is decided to be intended, with
-``DLIGHTRAG_UPDATE_GOLDENS=1 uv run pytest tests/unit/test_tool_order.py``.
+``DLIGHTRAG_UPDATE_GOLDENS=1 uv run pytest tests/contracts/test_tool_order.py``.
 """
 
 from __future__ import annotations

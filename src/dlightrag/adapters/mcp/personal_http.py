@@ -511,11 +511,14 @@ class PersonalMcpClient:
                 return ToolResult.text(content)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - foreign failures become safe lines
             if (remote_err := _remote_tool_error(exc)) is not None:
                 raise remote_err from None
             if (unsupported := _unsupported_result(exc)) is not None:
                 raise unsupported from None
+            logger.warning(
+                "MCP call failed: %s%s", oauth_failure_category(exc), _exchange_suffix(transport)
+            )
             if transport.authentication_failed:
                 raise ConnectionsError("MCP authentication failed", 401) from None
             raise ConnectionsError("MCP call failed; outcome may be unknown") from None
@@ -558,7 +561,12 @@ class PersonalMcpClient:
                 yield session
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - foreign failures become safe lines
+            logger.warning(
+                "MCP resource request failed: %s%s",
+                oauth_failure_category(exc),
+                _exchange_suffix(transport),
+            )
             if transport.authentication_failed:
                 raise ConnectionsError("MCP authentication failed", 401) from None
             raise ConnectionsError("MCP resource request failed") from None
@@ -766,7 +774,7 @@ class PersonalMcpClient:
             # A cancelled authorization is a real ending, and the only trace of it is this line.
             logger.warning("Authorized MCP discovery cancelled%s", _exchange_suffix(transport))
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - foreign failures become safe lines
             logger.warning(
                 "Authorized MCP discovery failed: %s%s",
                 oauth_failure_category(exc),

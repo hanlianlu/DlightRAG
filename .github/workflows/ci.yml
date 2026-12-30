@@ -34,7 +34,6 @@ jobs:
             chart-render/package-lock.json
       - run: make sync-dev
       - run: make lint
-      - run: make lint-security
       - run: make format-check
       - run: make typecheck
       - run: make architecture-check

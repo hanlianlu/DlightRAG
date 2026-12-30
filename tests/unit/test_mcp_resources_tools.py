@@ -1,11 +1,13 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """The MCP Resource tools' pinned contracts and their dispatch to one Run's host."""
 
-from typing import Any
+import asyncio
+from typing import Any, cast
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
+from dlightrag.agent_modules.connections.mcp_resource_host import RunMcpResourceHost
 from dlightrag.agent_modules.connections.tools import (
     MCP_LIST_RESOURCE_TEMPLATES,
     MCP_LIST_RESOURCES,
@@ -16,12 +18,20 @@ from dlightrag.agent_modules.connections.tools import (
     mcp_resource_declarations,
     mcp_resource_tools,
 )
+from dlightrag.application.connections.models import (
+    CatalogueTool,
+    DispatchCredentials,
+)
+from dlightrag.application.connections.service import Connections
+from dlightrag.engine.agent.run.bindings import ConnectionSurface, RunToolClaim
 from dlightrag.engine.agent.session.plan import AgentToolPlan
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
     ToolResult,
     ToolRuntime,
 )
+from dlightrag.engine.credential_cipher import CredentialCipher
+from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
 from tests.support.tool_helpers import tool_runtime
 
 _NAMES = (MCP_LIST_RESOURCES, MCP_LIST_RESOURCE_TEMPLATES, MCP_READ_RESOURCE)
@@ -174,3 +184,82 @@ async def test_a_host_failure_result_propagates_unchanged() -> None:
     assert result is failure
     assert result.is_error is True
     assert result.text_content == "The server refused the read."
+
+
+_STOPS = [RunCancellationObserved(), LeaseLostError(), asyncio.CancelledError()]
+
+
+class _Store:
+    """The store's side of one call: it gates it, watches it, and keeps what is observed."""
+
+    def __init__(self) -> None:
+        self.observed: list[str | None] = []
+
+    async def resource_gate(self, **_: Any) -> DispatchCredentials:
+        return DispatchCredentials("c" * 32, 1, 1, "https://fixture.example/mcp", None, 0, None)
+
+    dispatch_gate = resource_gate
+
+    async def dispatch_alive(self, **_: Any) -> bool:
+        return True
+
+    async def wait_dispatch_change(self, timeout: float) -> None:
+        await asyncio.sleep(timeout)
+
+    async def observe_call(self, *, error: str | None, **_: Any) -> None:
+        self.observed.append(error)
+
+
+@pytest.mark.parametrize("stop", _STOPS, ids=lambda stop: type(stop).__name__)
+@pytest.mark.parametrize("path", ["resource read", "tool call"])
+async def test_a_stop_met_at_a_gate_passes_through_and_says_nothing_of_the_connection(
+    path: str, stop: BaseException
+) -> None:
+    store = _Store()
+    connections = Connections(
+        store=cast(Any, store),
+        mcp=cast(Any, None),
+        cipher=CredentialCipher(None),
+        resources=cast(Any, object()),
+    )
+    connections._validate_endpoint = lambda _endpoint: None  # type: ignore[method-assign]
+    # The last check before the remote call, which is the one after the gate answered.
+    checks_left = 2 if path == "resource read" else 3
+
+    async def check_cancelled() -> None:
+        nonlocal checks_left
+        checks_left -= 1
+        if not checks_left:
+            raise stop
+
+    claim = RunToolClaim("owner-1", "run-1", "worker-1", 1, check_cancelled)
+    runtime = tool_runtime()
+
+    with pytest.raises(type(stop)):
+        if path == "resource read":
+            await connections.list_resources(claim=claim, runtime=runtime, connection_id="c" * 32)
+        else:
+            tool = CatalogueTool("get", "Get", {"type": "object"}, local_name="mcp__x__get")
+            await connections._dispatch(tool, claim, (), _NoArguments(), runtime)
+
+    assert store.observed == []
+
+
+class _NoArguments(BaseModel):
+    pass
+
+
+@pytest.mark.parametrize("stop", _STOPS[:2], ids=lambda stop: type(stop).__name__)
+async def test_the_host_does_not_answer_a_stop_with_a_tool_error(stop: Exception) -> None:
+    class _Operations:
+        async def list_resources(self, **_: Any) -> ToolResult:
+            raise stop
+
+    host = RunMcpResourceHost(
+        surface=(ConnectionSurface(connection_id="c" * 32, token="docs", label="Docs"),),
+        operations=cast(Any, _Operations()),
+        claim=cast(Any, None),
+    )
+
+    with pytest.raises(type(stop)):
+        await host.list_resources(connection="docs", cursor=None, runtime=tool_runtime())

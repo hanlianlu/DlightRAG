@@ -2130,9 +2130,30 @@ async def test_the_activity_subject_is_metadata_and_never_leaks_arguments_or_res
 
     assert page is not None
     call = page.messages[0]["tool_calls"][0]
-    assert call == {"id": "call-1", "name": "read", "subject": "https://example.test/report.pdf"}
-    assert "private/notes.md" not in str(page.payload())
+    assert call == {
+        "id": "call-1",
+        "name": "read",
+        "subject": "https://example.test/report.pdf",
+        "arguments": {"path": "private/notes.md"},
+    }
+    assert "result" not in call
     assert "file contents" not in call["subject"]
+
+    # Non-activity surfaces (and include_inline_details=False) omit raw tool arguments entirely.
+    stripped = await service.observation.activity_page(
+        owner_id=ANSWER_OWNER,
+        run_id="run-1",
+        limit=10,
+        include_inline_details=False,
+        reader=reader_of(),
+    )
+    assert stripped is not None
+    assert stripped.messages[0]["tool_calls"][0] == {
+        "id": "call-1",
+        "name": "read",
+        "subject": "https://example.test/report.pdf",
+    }
+    assert "private/notes.md" not in str(stripped.payload())
 
 
 async def test_a_protected_load_skill_result_stays_masked_beside_its_subject() -> None:
@@ -2702,7 +2723,7 @@ async def test_the_newest_screenshot_a_run_stored_is_read_whole() -> None:
     store = FakeRunStore(
         blobs={digest: b"jpeg\xff\xd9"},
     )
-    store._resources = (  # noqa: SLF001 - the store double's own catalog
+    store._resources = (  # the store double's own catalog
         _fetched_resource(
             resource_id="res-shot-1",
             digest=digest,

@@ -9,7 +9,7 @@ event. Subscribers replay durable events and detach without touching the run.
 
 import asyncio
 import datetime
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, cast
 
@@ -25,509 +25,18 @@ from dlightrag.engine.runtime.coordinator import (
     SettledRun,
 )
 from dlightrag.engine.runtime.errors import RunExecutionError
-from dlightrag.engine.runtime.policy import MAX_RECLAIMS_WITHOUT_PROGRESS
 from dlightrag.engine.runtime.records import (
     ClaimedRun,
     DeletedRun,
     DeletedSession,
     Failed,
-    LeaseRenewal,
-    RunAccessScope,
     RunDeletion,
     RunEvent,
     RunExecutionContext,
     RunExecutionOutcome,
-    RunRecord,
-    ShutdownOutcome,
     Succeeded,
-    SweepOutcome,
-    TerminalOutcome,
 )
-
-_OWNER = "owner-alpha"
-
-
-class _MemoryStore:
-    """An in-memory stand-in for the fenced PostgreSQL run store."""
-
-    def __init__(self) -> None:
-        self.runs: dict[str, dict[str, Any]] = {}
-        self.events: dict[str, list[RunEvent]] = {}
-        self.sweeps = 0
-        self.claims = 0
-        self.trims = 0
-        self.prunes = 0
-        self.compactions = 0
-        self.clears = 0
-        self.pass_order: list[str] = []
-        self.trim_batches: list[int] = []
-        self.compact_batches: list[int] = []
-        self.clear_batches: list[int] = []
-        self.prune_batches: list[int | tuple[DeletedRun, ...] | RunDeletion] = []
-        self.trim_failures = 0
-        self.artifact_writes: list[dict[str, Any]] = []
-        self.claim_gate: asyncio.Event | None = None
-        self.heartbeats = 0
-        self.heartbeat_failures = 0
-        self.heartbeat_result: Any = None
-        self.finish_success_calls = 0
-        self.token_append_calls = 0
-        self.token_append_started = asyncio.Event()
-        self.token_append_gate: asyncio.Event | None = None
-        self.token_append_failure: Exception | None = None
-        self.shutdown_releases = 0
-
-    # -- test helpers -------------------------------------------------
-    def add_run(self, run_id: str, **overrides: Any) -> None:
-        self.runs[run_id] = {
-            "run_id": run_id,
-            "status": "queued",
-            "durable_progress_version": 0,
-            "last_reclaim_progress_version": 0,
-            "reclaims_without_progress": 0,
-            "fencing_epoch": 0,
-            "lease_owner": None,
-            "lease_live": False,
-            "cancel_requested": False,
-            "next_event_sequence": 1,
-            "result": None,
-            "error_kind": None,
-            "request": {"query": "why"},
-            **overrides,
-        }
-        self.events.setdefault(run_id, [])
-
-    def _record(self, row: Mapping[str, Any]) -> RunRecord:
-        now = datetime.datetime.now(datetime.UTC)
-        return RunRecord(
-            run_id=str(row["run_id"]),
-            run_kind=row.get("run_kind", "answer"),
-            lane="query",
-            submitted_by=_OWNER,
-            access_scope=RunAccessScope(kind="owner", scope_id=_OWNER),
-            submission_key=None or str(str(row["run_id"])),
-            request_fingerprint="test-fingerprint",
-            prepared_input=row.get("prepared_input"),
-            status=row["status"],
-            phase=None,
-            stop_reason=None,
-            cancel_requested_at=now if row["cancel_requested"] else None,
-            lease_owner=row["lease_owner"],
-            lease_expires_at=now if row["lease_owner"] else None,
-            fencing_epoch=int(row["fencing_epoch"]),
-            durable_progress_version=int(row["durable_progress_version"]),
-            last_reclaim_progress_version=int(row["last_reclaim_progress_version"]),
-            reclaims_without_progress=int(row["reclaims_without_progress"]),
-            next_event_sequence=int(row["next_event_sequence"]),
-            events_trimmed_at=None,
-            result=row["result"],
-            error_kind=row["error_kind"],
-            error_message=None,
-            created_at=now,
-            updated_at=now,
-            started_at=now,
-            finished_at=now if row["status"] in ("succeeded", "failed", "cancelled") else None,
-        )
-
-    def _owns(self, row: Mapping[str, Any], worker_id: str, epoch: int) -> bool:
-        return (
-            row["status"] == "running"
-            and row["lease_owner"] == worker_id
-            and row["lease_live"]
-            and int(row["fencing_epoch"]) == epoch
-        )
-
-    def _append(self, row: dict[str, Any], event_type: str, payload: Mapping[str, Any]) -> int:
-        sequence = int(row["next_event_sequence"])
-        row["next_event_sequence"] = sequence + 1
-        self.events[str(row["run_id"])].append(
-            RunEvent(
-                sequence=sequence,
-                event_type=event_type,  # type: ignore[arg-type]
-                payload=dict(payload),
-                created_at=datetime.datetime.now(datetime.UTC),
-            )
-        )
-        return sequence
-
-    # -- store surface -------------------------------------------------
-    async def accept_run(self, *, envelope: Any, run_id: str) -> Any:
-        raise NotImplementedError("coordinator tests do not exercise admission")
-
-    async def claim_next(self, *, worker_id: str, **_filters: Any) -> ClaimedRun | None:
-        if self.claim_gate is not None:
-            self.claim_gate.set()
-        self.claims += 1
-        run_kinds = _filters.get("run_kinds")
-        for row in self.runs.values():
-            if run_kinds is not None and row.get("run_kind", "answer") not in run_kinds:
-                continue
-            eligible = row["status"] == "queued" or (
-                row["status"] == "running" and not row["lease_live"]
-            )
-            if not eligible or row["cancel_requested"]:
-                continue
-            if row["status"] == "running":
-                row["reclaims_without_progress"] = int(row["reclaims_without_progress"]) + 1
-                if int(row["reclaims_without_progress"]) >= MAX_RECLAIMS_WITHOUT_PROGRESS:
-                    row["status"] = "failed"
-                    row["error_kind"] = "run_abandoned"
-                    row["finished_at"] = True
-                    continue
-            row["status"] = "running"
-            row["lease_owner"] = worker_id
-            row["lease_live"] = True
-            row["fencing_epoch"] = int(row["fencing_epoch"]) + 1
-            from dlightrag.engine.agent.session.memory import MemoryAgentSessionRepository
-            from dlightrag.engine.runtime.records import RunExecutionContext
-            from tests.support.in_memory_session_repository import NoHostUpdate
-
-            return ClaimedRun(
-                run=self._record(row),
-                execution=RunExecutionContext(
-                    owner_id=_OWNER,
-                    run_id=str(row["run_id"]),
-                    worker_id=worker_id,
-                    lease_owner=worker_id,
-                    fencing_epoch=int(row["fencing_epoch"]),
-                    session_repository=MemoryAgentSessionRepository[NoHostUpdate](),
-                ),
-            )
-        return None
-
-    async def heartbeat(
-        self, *, owner_id: str, run_id: str, worker_id: str, fencing_epoch: int
-    ) -> LeaseRenewal:
-        self.heartbeats += 1
-        if self.heartbeat_failures > 0:
-            self.heartbeat_failures -= 1
-            raise RuntimeError("transient heartbeat failure")
-        if self.heartbeat_result is not None:
-            return cast(LeaseRenewal, self.heartbeat_result)
-        row = self.runs[run_id]
-        if not self._owns(row, worker_id, fencing_epoch):
-            return LeaseRenewal(renewed=False, cancel_requested=False)
-        return LeaseRenewal(renewed=True, cancel_requested=bool(row["cancel_requested"]))
-
-    async def record_phase(
-        self, *, owner_id: str, run_id: str, worker_id: str, fencing_epoch: int, phase: str
-    ) -> int | None:
-        row = self.runs[run_id]
-        if not self._owns(row, worker_id, fencing_epoch):
-            return None
-        return self._append(row, "progress", {"phase": phase})
-
-    async def write_checkpoint(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        checkpoint: Mapping[str, object],
-        phase: str | None = None,
-    ) -> bool:
-        row = self.runs[run_id]
-        if not self._owns(row, worker_id, fencing_epoch):
-            return False
-        row["checkpoint"] = dict(checkpoint)
-        if phase is not None:
-            row["phase"] = phase
-        row["durable_progress_version"] = int(row["durable_progress_version"]) + 1
-        return True
-
-    async def start_handoff(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        checkpoint: Mapping[str, object],
-    ) -> bool:
-        return await self.write_checkpoint(
-            owner_id=owner_id,
-            run_id=run_id,
-            worker_id=worker_id,
-            fencing_epoch=fencing_epoch,
-            checkpoint=checkpoint,
-            phase="handed_off",
-        )
-
-    async def append_event(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        phase: str | None,
-        event_type: str,
-        payload: Mapping[str, object],
-    ) -> int | None:
-        if event_type == "token":
-            self.token_append_calls += 1
-            self.token_append_started.set()
-            if self.token_append_gate is not None:
-                await self.token_append_gate.wait()
-            if self.token_append_failure is not None:
-                raise self.token_append_failure
-        row = self.runs[run_id]
-        if not self._owns(row, worker_id, fencing_epoch):
-            return None
-        if phase is not None:
-            row["phase"] = phase
-        return self._append(row, event_type, dict(payload))
-
-    async def finish_success(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        result: Mapping[str, Any],
-        stop_reason: str | None = None,
-        publications: Sequence[Any] = (),
-        workspace_head: object | None = None,
-    ) -> TerminalOutcome:
-        del publications, workspace_head
-        self.finish_success_calls += 1
-        row = self.runs[run_id]
-        if row["cancel_requested"]:
-            return await self.finish_cancelled(
-                owner_id=owner_id, run_id=run_id, worker_id=worker_id, fencing_epoch=fencing_epoch
-            )
-        return self._finish(
-            row,
-            worker_id,
-            fencing_epoch,
-            status="succeeded",
-            result=dict(result),
-            event_type="done",
-            payload={"status": "succeeded", "result": dict(result)},
-        )
-
-    async def finish_failure(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        error_kind: str,
-        error_message: str,
-        result: Mapping[str, object] | None = None,
-    ) -> TerminalOutcome:
-        row = self.runs[run_id]
-        if row["cancel_requested"]:
-            return await self.finish_cancelled(
-                owner_id=owner_id,
-                run_id=run_id,
-                worker_id=worker_id,
-                fencing_epoch=fencing_epoch,
-            )
-        row["error_kind"] = error_kind
-        return self._finish(
-            row,
-            worker_id,
-            fencing_epoch,
-            status="failed",
-            result=None if result is None else dict(result),
-            event_type="error",
-            payload={"kind": error_kind, "message": error_message},
-        )
-
-    async def defer(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        checkpoint: Mapping[str, object],
-        next_attempt_at: datetime.datetime,
-        phase: str = "deferred",
-    ) -> bool:
-        row = self.runs[run_id]
-        if row["lease_owner"] != worker_id or row["fencing_epoch"] != fencing_epoch:
-            return False
-        row.update(
-            status="queued",
-            phase=phase,
-            checkpoint=dict(checkpoint),
-            next_attempt_at=next_attempt_at,
-            lease_owner=None,
-            lease_expires_at=None,
-        )
-        return True
-
-    async def resume_repair(self, *, owner_id: str, run_id: str) -> bool:
-        row = self.runs[run_id]
-        if row.get("phase") != "waiting_for_repair":
-            return False
-        row.update(status="queued", phase="deferred", next_attempt_at=None)
-        return True
-
-    async def wait_for_repair(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        checkpoint: Mapping[str, object],
-    ) -> bool:
-        row = self.runs[run_id]
-        if row["lease_owner"] != worker_id or row["fencing_epoch"] != fencing_epoch:
-            return False
-        row.update(
-            phase="waiting_for_repair",
-            checkpoint=dict(checkpoint),
-            next_attempt_at=None,
-            lease_owner=None,
-            lease_expires_at=None,
-        )
-        return True
-
-    async def finish_cancelled(
-        self,
-        *,
-        owner_id: str,
-        run_id: str,
-        worker_id: str,
-        fencing_epoch: int,
-        result: Mapping[str, object] | None = None,
-    ) -> TerminalOutcome:
-        return self._finish(
-            self.runs[run_id],
-            worker_id,
-            fencing_epoch,
-            status="cancelled",
-            result=dict(result) if result is not None else None,
-            event_type="done",
-            payload={"status": "cancelled"},
-        )
-
-    def _finish(
-        self,
-        row: dict[str, Any],
-        worker_id: str,
-        fencing_epoch: int,
-        *,
-        status: str,
-        result: dict[str, Any] | None,
-        event_type: str,
-        payload: Mapping[str, Any],
-    ) -> TerminalOutcome:
-        if not self._owns(row, worker_id, fencing_epoch):
-            return TerminalOutcome(committed=False, status=None, event_sequence=None)
-        row["status"] = status
-        row["result"] = result
-        row["lease_owner"] = None
-        row["lease_live"] = False
-        sequence = self._append(row, event_type, payload)
-        return TerminalOutcome(committed=True, status=status, event_sequence=sequence)  # type: ignore[arg-type]
-
-    async def release_for_shutdown(
-        self, *, owner_id: str, run_id: str, worker_id: str, fencing_epoch: int
-    ) -> ShutdownOutcome:
-        self.shutdown_releases += 1
-        row = self.runs[run_id]
-        if not self._owns(row, worker_id, fencing_epoch):
-            return "lease_lost"
-        if row["cancel_requested"]:
-            self._finish(
-                row,
-                worker_id,
-                fencing_epoch,
-                status="cancelled",
-                result=None,
-                event_type="done",
-                payload={"status": "cancelled"},
-            )
-            return "cancelled"
-        row["status"] = "queued"
-        row["lease_owner"] = None
-        row["lease_live"] = False
-        return "requeued"
-
-    async def sweep_once(self) -> SweepOutcome:
-        self.sweeps += 1
-        return SweepOutcome(cancelled=0, abandoned=0)
-
-    async def compact_evidence_logs(self) -> int:
-        self.compactions += 1
-        self.pass_order.append("compact")
-        return self.compact_batches.pop(0) if self.compact_batches else 0
-
-    async def clear_finished_run_working_state(self) -> int:
-        self.clears += 1
-        self.pass_order.append("clear")
-        return self.clear_batches.pop(0) if self.clear_batches else 0
-
-    async def trim_expired_event_logs(self) -> int:
-        self.trims += 1
-        self.pass_order.append("trim")
-        if self.trim_failures > 0:
-            self.trim_failures -= 1
-            raise RuntimeError("trim unavailable")
-        return self.trim_batches.pop(0) if self.trim_batches else 0
-
-    async def prune_expired_runs(self) -> RunDeletion:
-        self.prunes += 1
-        if not self.prune_batches:
-            return RunDeletion(runs=0, artifacts=0)
-        batch = self.prune_batches.pop(0)
-        if isinstance(batch, int):
-            return RunDeletion(runs=batch, artifacts=0)
-        if isinstance(batch, RunDeletion):
-            return batch
-        return RunDeletion(runs=len(batch), artifacts=0, deleted=batch)
-
-    async def read_event_page(
-        self, *, owner_id: str, run_id: str, after_sequence: int = 0
-    ) -> tuple[RunEvent, ...]:
-        return tuple(
-            event for event in self.events.get(run_id, []) if event.sequence > after_sequence
-        )
-
-    async def get_run(self, *, owner_id: str, run_id: str) -> RunRecord | None:
-        row = self.runs.get(run_id)
-        return self._record(row) if row is not None else None
-
-    async def get_run_global(self, *, run_id: str) -> RunRecord | None:
-        row = self.runs.get(run_id)
-        return self._record(row) if row is not None else None
-
-    async def agent_sessions_present(self, *, session_ids: Sequence[str]) -> frozenset[str]:
-        return frozenset()
-
-    async def any_agent_session(self) -> bool:
-        return False
-
-    async def any_run(self) -> bool:
-        return bool(self.runs)
-
-    async def list_runs(
-        self,
-        *,
-        owner_id: str,
-        after_run_id: str | None = None,
-        limit: int = 50,
-        newest_first: bool = False,
-    ) -> tuple[RunRecord, ...]:
-        return ()
-
-    async def list_run_artifacts(self, *, owner_id: str, run_id: str) -> tuple[Any, ...]:
-        return ()
-
-    async def list_artifact_attachments(self, *, owner_id: str, run_id: str) -> tuple[Any, ...]:
-        return ()
-
-    async def request_cancellation(self, *, owner_id: str, run_id: str) -> Any:
-        self.runs[run_id]["cancel_requested"] = True
-        return None
+from tests.support.run_store import DEFAULT_OWNER, MemoryRunStore
 
 
 class _Executor:
@@ -598,7 +107,7 @@ async def _settle(predicate: Any, *, timeout: float = 2.0) -> None:
 
 
 def _coordinator(
-    store: _MemoryStore,
+    store: MemoryRunStore,
     executor: _Executor,
     *,
     query_worker_concurrency: int = 2,
@@ -619,7 +128,7 @@ def _coordinator(
 class TestSchedulingAndLease:
     async def test_a_process_that_only_accepts_admits_a_run_and_claims_none(self) -> None:
         """An operator's command leaves the Run to a worker of the deployment, which finds it in the store they share."""
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             return Succeeded({"answer": "done"})
@@ -635,7 +144,7 @@ class TestSchedulingAndLease:
         assert store.claims == 0 and store.runs["run-a"]["status"] == "queued"
 
     async def test_reserves_a_local_slot_before_it_claims_a_row(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.claim_gate = asyncio.Event()
         release = asyncio.Event()
 
@@ -661,7 +170,7 @@ class TestSchedulingAndLease:
             await coordinator.aclose()
 
     async def test_a_session_carries_the_instant_its_run_began(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         seen: list[datetime.datetime] = []
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -680,13 +189,13 @@ class TestSchedulingAndLease:
         assert started.tzinfo is not None
 
     def test_a_claim_that_stamped_no_start_is_refused_before_a_session_is_made(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.add_run("run-a", status="running")
-        record = replace(store._record(store.runs["run-a"]), started_at=None)  # noqa: SLF001
+        record = replace(store._record(store.runs["run-a"]), started_at=None)
         claimed = ClaimedRun(
             run=record,
             execution=RunExecutionContext(
-                owner_id=_OWNER,
+                owner_id=DEFAULT_OWNER,
                 run_id="run-a",
                 worker_id="w",
                 lease_owner="w",
@@ -700,7 +209,7 @@ class TestSchedulingAndLease:
             RunSession(cast(Any, store), claimed, broker=cast(Any, None), writes=cast(Any, None))
 
     async def test_lease_loss_stops_execution_and_forbids_later_writes(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         stopped = asyncio.Event()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -730,7 +239,7 @@ class TestSchedulingAndLease:
             await coordinator.aclose()
 
     async def test_a_worker_that_lost_its_lease_cannot_append_or_finish(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         outcome: dict[str, Any] = {}
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -756,7 +265,7 @@ class TestSchedulingAndLease:
             await coordinator.aclose()
 
     async def test_sweeper_runs_without_holding_an_execution_slot(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         hold = asyncio.Event()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -809,7 +318,7 @@ class _RaisingReclaimer:
 class TestRetentionMaintenance:
     """Retention runs on every run-owning process, needs no slot, and leaks no task."""
 
-    async def _running(self, store: _MemoryStore, **kwargs: Any) -> RunCoordinator:
+    async def _running(self, store: MemoryRunStore, **kwargs: Any) -> RunCoordinator:
         coordinator = RunCoordinator(
             store=store,
             executors={
@@ -824,7 +333,7 @@ class TestRetentionMaintenance:
         return coordinator
 
     async def test_the_scheduler_trims_events_and_prunes_runs_on_its_cadence(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         coordinator = await self._running(store, maintenance_seconds=0.01)
         try:
             await _settle(lambda: store.trims >= 2 and store.prunes >= 2)
@@ -835,7 +344,7 @@ class TestRetentionMaintenance:
         """Runtime reports identities; it does not decide which product owns a tree."""
         first = DeletedRun(owner_id="owner-alpha", run_id="run-one", run_kind="answer")
         second = DeletedRun(owner_id="owner-beta", run_id="run-two", run_kind="retrieval")
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.prune_batches = [(first, second)]
         reclaimer = _RecordingReclaimer()
         coordinator = RunCoordinator(
@@ -857,7 +366,7 @@ class TestRetentionMaintenance:
         """A Session's head trees are on disk beside its rows: the prune says which Sessions went."""
         deleted = DeletedRun(owner_id="owner-alpha", run_id="run-one", run_kind="answer")
         session = DeletedSession(owner_id="owner-alpha", session_id="session-one")
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.prune_batches = [
             RunDeletion(runs=1, artifacts=0, deleted=(deleted,), sessions=(session,))
         ]
@@ -882,7 +391,7 @@ class TestRetentionMaintenance:
         """A pass can delete a Session row without deleting a Run (a Run an earlier pass pruned
         left the Session routed to nothing else): the files its heads carry are still its own."""
         session = DeletedSession(owner_id="owner-alpha", session_id="session-one")
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.prune_batches = [RunDeletion(runs=0, artifacts=0, sessions=(session,))]
         reclaimer = _RecordingReclaimer()
         coordinator = RunCoordinator(
@@ -901,7 +410,7 @@ class TestRetentionMaintenance:
         assert reclaimer.reclaimed_sessions == [(session,)]
 
     async def test_a_reclaimer_fault_does_not_fail_the_maintenance_pass(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         deleted = DeletedRun(owner_id="owner-alpha", run_id="run-one", run_kind="answer")
         store.prune_batches = [(deleted,)]
         reclaimer = _RecordingReclaimer()
@@ -923,7 +432,7 @@ class TestRetentionMaintenance:
         assert reclaimer.sweeps == 1
 
     async def test_one_pass_drains_full_batches(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.compact_batches = [200, 200, 0]
         store.clear_batches = [200, 200, 0]
         store.trim_batches = [200, 200, 0]
@@ -953,7 +462,7 @@ class TestRetentionMaintenance:
     ) -> None:
         """A fleet that restarts together must not align every trim on one instant."""
         monkeypatch.setattr(coordinator_module, "_startup_jitter", lambda _cadence: 5.0)
-        store = _MemoryStore()
+        store = MemoryRunStore()
         coordinator = await self._running(store, maintenance_seconds=0.01)
         try:
             await asyncio.sleep(0.05)
@@ -968,7 +477,7 @@ class TestRetentionMaintenance:
         )
 
     async def test_a_transient_retention_fault_is_retried_not_fatal(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.trim_failures = 1
         coordinator = await self._running(store, maintenance_seconds=0.01)
         try:
@@ -977,7 +486,7 @@ class TestRetentionMaintenance:
             await coordinator.aclose()
 
     async def test_closing_leaves_no_retention_task_behind(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         coordinator = await self._running(store, maintenance_seconds=0.01)
         await _settle(lambda: store.trims >= 1)
         await coordinator.aclose()
@@ -989,7 +498,7 @@ class TestRetentionMaintenance:
 
 class TestWallClockTokenFlush:
     async def test_small_token_flushes_while_the_executor_remains_blocked(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
         executor_blocked = asyncio.Event()
         release = asyncio.Event()
@@ -1022,7 +531,7 @@ class TestWallClockTokenFlush:
             await coordinator.aclose()
 
     async def test_production_timer_observes_the_real_wall_clock_bound(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         release = asyncio.Event()
         started_at = 0.0
 
@@ -1051,7 +560,7 @@ class TestWallClockTokenFlush:
             await coordinator.aclose()
 
     async def test_tokens_coalesce_without_sliding_the_first_deadline(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
         buffered = asyncio.Event()
         release = asyncio.Event()
@@ -1089,7 +598,7 @@ class TestWallClockTokenFlush:
     async def test_size_or_manual_flush_racing_the_timer_appends_exactly_once(
         self, trigger: str
     ) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
         exposed: asyncio.Future[RunSession] = asyncio.get_running_loop().create_future()
         release = asyncio.Event()
@@ -1111,7 +620,7 @@ class TestWallClockTokenFlush:
         try:
             session = await exposed
             await scheduler.armed.wait()
-            async with session._lane:  # noqa: SLF001 - deterministic race setup
+            async with session._lane:  # deterministic race setup
                 if trigger == "size":
                     operation = asyncio.create_task(
                         session.emit_token("b" * coordinator_module.TOKEN_BATCH_CHARS)
@@ -1132,7 +641,7 @@ class TestWallClockTokenFlush:
 
     @pytest.mark.parametrize("trigger", ["size", "manual"])
     async def test_timer_winning_the_race_keeps_exact_text(self, trigger: str) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
         exposed: asyncio.Future[RunSession] = asyncio.get_running_loop().create_future()
         release = asyncio.Event()
@@ -1172,7 +681,7 @@ class TestWallClockTokenFlush:
             await coordinator.aclose()
 
     async def test_control_and_terminal_events_share_the_token_ordering_lane(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -1226,7 +735,7 @@ class TestWallClockTokenFlush:
     async def test_scheduled_flush_failure_or_lease_loss_cannot_commit_success(
         self, failure: str
     ) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
         release = asyncio.Event()
         rejected_late_token = asyncio.Event()
@@ -1262,9 +771,7 @@ class TestWallClockTokenFlush:
 
             assert rejected_late_token.is_set()
             assert store.finish_success_calls == 0
-            assert executor.sessions[0]._pending_tokens == [  # noqa: SLF001
-                "never successful"
-            ]
+            assert executor.sessions[0]._pending_tokens == ["never successful"]
             if failure == "store":
                 assert store.runs["run-a"]["status"] == "failed"
                 assert store.runs["run-a"]["error_kind"] == "run_execution_failed"
@@ -1277,7 +784,7 @@ class TestWallClockTokenFlush:
             await coordinator.aclose()
 
     async def test_shutdown_before_deadline_disarms_without_a_later_write_or_task(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
         blocked = asyncio.Event()
 
@@ -1311,7 +818,7 @@ class TestWallClockTokenFlush:
         )
 
     async def test_shutdown_cancellation_propagates_while_disarming_timer(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         sleeper = _CancellationBlockingTokenSleep()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -1343,7 +850,7 @@ class TestWallClockTokenFlush:
         assert store.shutdown_releases == 1
 
     async def test_shutdown_joins_an_in_flight_scheduled_write_before_release(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.token_append_gate = asyncio.Event()
         scheduler = _ControlledTokenSleep()
         executor_cancelled = asyncio.Event()
@@ -1392,7 +899,7 @@ class TestReasoningBatching:
     """Live reasoning is a second coalesced text stream beside tokens."""
 
     async def test_small_reasoning_batches_flush_on_the_shared_timer(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
         executor_blocked = asyncio.Event()
         release = asyncio.Event()
@@ -1424,7 +931,7 @@ class TestReasoningBatching:
             await coordinator.aclose()
 
     async def test_reasoning_coalesces_without_sliding_the_first_deadline(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         scheduler = _ControlledTokenSleep()
         buffered = asyncio.Event()
         release = asyncio.Event()
@@ -1457,7 +964,7 @@ class TestReasoningBatching:
             await coordinator.aclose()
 
     async def test_a_reasoning_batch_commits_at_the_character_bound(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             await session.emit_reasoning("r" * coordinator_module.TOKEN_BATCH_CHARS)
@@ -1490,7 +997,7 @@ class TestReasoningBatching:
         expected_types: list[str],
         expected_texts: list[str],
     ) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         first_text, second_text = expected_texts
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -1511,7 +1018,7 @@ class TestReasoningBatching:
         assert [event.payload["text"] for event in store.events["run-a"][:-1]] == expected_texts
 
     async def test_a_reset_flushes_pending_reasoning_before_it(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             await session.emit_reasoning("discarded")
@@ -1533,7 +1040,7 @@ class TestReasoningBatching:
         ]
 
     async def test_a_control_event_flushes_pending_reasoning_first(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             await session.emit_reasoning("thought")
@@ -1555,7 +1062,7 @@ class TestReasoningBatching:
         ]
 
     async def test_a_resumed_run_emits_reset_before_its_first_reasoning(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.add_run("run-a", next_event_sequence=4)
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -1577,7 +1084,7 @@ class TestReasoningBatching:
         ]
 
     async def test_pending_reasoning_is_flushed_before_a_terminal_transition(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             await session.emit_reasoning("partial thought")
@@ -1597,7 +1104,7 @@ class TestReasoningBatching:
 class TestDurableProgress:
     @pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled"])
     async def test_a_committed_terminal_tells_the_observer(self, status: str) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         told: list[SettledRun] = []
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -1610,7 +1117,7 @@ class TestDurableProgress:
         coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
         coordinator.observe_settled(told.append)
         store.add_run("run-a")
-        with coordinator._broker.waiter(_OWNER, "run-a") as notified:
+        with coordinator._broker.waiter(DEFAULT_OWNER, "run-a") as notified:
             await coordinator.start()
             try:
                 await asyncio.wait_for(notified.wait(), timeout=2)
@@ -1619,7 +1126,7 @@ class TestDurableProgress:
                 await coordinator.aclose()
 
         expected = SettledRun(
-            owner_id=_OWNER,
+            owner_id=DEFAULT_OWNER,
             run_id="run-a",
             run_kind="answer",
             status=status,  # type: ignore[arg-type]
@@ -1628,7 +1135,7 @@ class TestDurableProgress:
         assert told == [expected]
 
     async def test_an_observer_that_fails_never_fails_the_run(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             return Succeeded({"answer": "done"})
@@ -1639,7 +1146,7 @@ class TestDurableProgress:
         coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
         coordinator.observe_settled(broken)
         store.add_run("run-a")
-        with coordinator._broker.waiter(_OWNER, "run-a") as notified:
+        with coordinator._broker.waiter(DEFAULT_OWNER, "run-a") as notified:
             await coordinator.start()
             try:
                 await asyncio.wait_for(notified.wait(), timeout=2)
@@ -1650,7 +1157,7 @@ class TestDurableProgress:
         assert store.runs["run-a"]["status"] == "succeeded"
 
     async def test_tokens_are_coalesced_in_order_with_one_terminal_event(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             await session.enter_phase("generating")
@@ -1673,7 +1180,7 @@ class TestDurableProgress:
         assert store.finish_success_calls == 1
 
     async def test_durable_progress_survives_a_restart(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         attempts: list[int] = []
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -1697,7 +1204,7 @@ class TestDurableProgress:
         assert store.runs["run-a"]["result"] == {"answer": "resumed"}
 
     async def test_resumed_run_emits_reset_before_regenerated_output(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.add_run("run-a", next_event_sequence=4)
         store.events["run-a"] = []
 
@@ -1719,7 +1226,7 @@ class TestDurableProgress:
         ]
 
     async def test_first_attempt_never_emits_reset(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.add_run("run-a")
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -1736,7 +1243,7 @@ class TestDurableProgress:
         assert [event.event_type for event in store.events["run-a"]] == ["token", "done"]
 
     async def test_executor_failure_fails_the_run_with_its_public_kind(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             raise RunExecutionError("evidence_settlement_conflict", "conflict")
@@ -1756,7 +1263,7 @@ class TestDurableProgress:
         }
 
     async def test_a_run_whose_outages_spent_its_deferrals_fails(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             raise DependencyRetriesExhausted("parser")
@@ -1779,7 +1286,7 @@ class TestDurableProgress:
         }
 
     async def test_an_owner_classified_failure_keeps_its_actionable_message(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             raise RunExecutionError(
@@ -1802,7 +1309,7 @@ class TestDurableProgress:
         }
 
     async def test_an_unclassified_failure_never_leaks_its_exception_text(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             raise RuntimeError("postgres://user:secret@host/db is unreachable")
@@ -1823,7 +1330,7 @@ class TestDurableProgress:
 
     async def test_a_foreign_public_message_attribute_never_reaches_a_client(self) -> None:
         """Only the answer taxonomy vets a client-safe message; the shape does not."""
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         class _Impostor(RuntimeError):
             public_message = "postgres://user:secret@host/db is unreachable"
@@ -1842,7 +1349,7 @@ class TestDurableProgress:
         assert store.events["run-a"][-1].payload["message"] == "Run execution failed."
 
     async def test_a_run_without_a_prepared_input_fails_before_execution(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.add_run("run-a", prepared_input=None)
         executed = False
 
@@ -1868,7 +1375,7 @@ class TestHeartbeatResilience:
     """A store hiccup is not lease loss, and a dead heartbeat is not an outcome."""
 
     async def test_transient_heartbeat_failures_never_end_the_run(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.add_run("run-a")
         store.heartbeat_failures = 3
 
@@ -1893,7 +1400,7 @@ class TestHeartbeatResilience:
         assert store.runs["run-a"]["result"] == {"answer": "survived"}
 
     async def test_an_authoritative_non_renewal_still_stops_the_run(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.add_run("run-a")
         store.heartbeat_failures = 2
 
@@ -1924,7 +1431,7 @@ class TestHeartbeatResilience:
         assert store.events["run-a"] == []
 
     async def test_a_failing_heartbeat_task_never_replaces_the_run_outcome(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         store.add_run("run-a")
         store.heartbeat_result = _UnreadableRenewal()
         executions: list[asyncio.Task[Any]] = []
@@ -1964,7 +1471,7 @@ class _UnreadableRenewal:
 
 class TestCancellationAndShutdown:
     async def test_cancellation_is_observed_at_a_boundary_and_commits_cancelled(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         entered = asyncio.Event()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -1985,7 +1492,7 @@ class TestCancellationAndShutdown:
         await coordinator.start()
         try:
             await entered.wait()
-            await store.request_cancellation(owner_id=_OWNER, run_id="run-a")
+            await store.request_cancellation(owner_id=DEFAULT_OWNER, run_id="run-a")
             await _settle(lambda: store.runs["run-a"]["status"] == "cancelled")
         finally:
             await coordinator.aclose()
@@ -1993,7 +1500,7 @@ class TestCancellationAndShutdown:
         assert store.events["run-a"][-1].payload == {"status": "cancelled"}
 
     async def test_accepted_cancellation_wins_a_returned_executor_failure(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         entered = asyncio.Event()
         release = asyncio.Event()
 
@@ -2007,7 +1514,7 @@ class TestCancellationAndShutdown:
         await coordinator.start()
         try:
             await entered.wait()
-            await store.request_cancellation(owner_id=_OWNER, run_id="run-a")
+            await store.request_cancellation(owner_id=DEFAULT_OWNER, run_id="run-a")
             release.set()
             await _settle(lambda: store.runs["run-a"]["status"] == "cancelled")
         finally:
@@ -2021,7 +1528,7 @@ class TestCancellationAndShutdown:
         ]
 
     async def test_accepted_cancellation_wins_a_raised_executor_failure(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         entered = asyncio.Event()
         release = asyncio.Event()
 
@@ -2035,7 +1542,7 @@ class TestCancellationAndShutdown:
         await coordinator.start()
         try:
             await entered.wait()
-            await store.request_cancellation(owner_id=_OWNER, run_id="run-a")
+            await store.request_cancellation(owner_id=DEFAULT_OWNER, run_id="run-a")
             release.set()
             await _settle(lambda: store.runs["run-a"]["status"] == "cancelled")
         finally:
@@ -2048,7 +1555,7 @@ class TestCancellationAndShutdown:
         ]
 
     async def test_pending_tokens_are_flushed_before_a_terminal_transition(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             await session.emit_token("partial")
@@ -2065,7 +1572,7 @@ class TestCancellationAndShutdown:
         assert [event.event_type for event in store.events["run-a"]] == ["token", "done"]
 
     async def test_graceful_shutdown_requeues_without_crash_recovery(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         running = asyncio.Event()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -2086,7 +1593,7 @@ class TestCancellationAndShutdown:
         assert not coordinator._runs
 
     async def test_shutdown_leaves_no_background_task_running(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             return Succeeded({"answer": "done"})
@@ -2103,7 +1610,7 @@ class TestCancellationAndShutdown:
 
     async def test_shutdown_joins_a_shielded_write_it_already_started(self) -> None:
         """A shielded write must land before shutdown returns, not run detached."""
-        store = _MemoryStore()
+        store = MemoryRunStore()
         started = asyncio.Event()
         finished = asyncio.Event()
         original = store.finish_success
@@ -2135,7 +1642,7 @@ class TestCancellationAndShutdown:
 
 class TestSubscriptions:
     async def test_replays_durable_events_then_follows_to_the_terminal_event(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         gate = asyncio.Event()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -2153,7 +1660,7 @@ class TestSubscriptions:
             seen: list[RunEvent] = []
 
             async def consume() -> None:
-                async for event in coordinator.subscribe(owner_id=_OWNER, run_id="run-a"):
+                async for event in coordinator.subscribe(owner_id=DEFAULT_OWNER, run_id="run-a"):
                     seen.append(event)
 
             reader = asyncio.create_task(consume())
@@ -2168,7 +1675,7 @@ class TestSubscriptions:
         assert seen[-1].event_type == "done"
 
     async def test_reconnect_after_a_cursor_has_no_gap_or_duplicate(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             await session.enter_phase("generating")
@@ -2182,14 +1689,14 @@ class TestSubscriptions:
         try:
             await _settle(lambda: store.runs["run-a"]["status"] == "succeeded")
             first: list[int] = []
-            async for event in coordinator.subscribe(owner_id=_OWNER, run_id="run-a"):
+            async for event in coordinator.subscribe(owner_id=DEFAULT_OWNER, run_id="run-a"):
                 first.append(event.sequence)
                 if len(first) == 2:
                     break
             second = [
                 event.sequence
                 async for event in coordinator.subscribe(
-                    owner_id=_OWNER, run_id="run-a", after_sequence=first[-1]
+                    owner_id=DEFAULT_OWNER, run_id="run-a", after_sequence=first[-1]
                 )
             ]
         finally:
@@ -2199,7 +1706,7 @@ class TestSubscriptions:
         assert second == [3]
 
     async def test_detaching_a_subscriber_never_cancels_the_run(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         release = asyncio.Event()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
@@ -2211,7 +1718,7 @@ class TestSubscriptions:
         store.add_run("run-a")
         await coordinator.start()
         try:
-            stream = coordinator.subscribe(owner_id=_OWNER, run_id="run-a")
+            stream = coordinator.subscribe(owner_id=DEFAULT_OWNER, run_id="run-a")
             assert (await anext(stream)).event_type == "progress"
             await stream.aclose()
 
@@ -2223,7 +1730,7 @@ class TestSubscriptions:
             await coordinator.aclose()
 
     async def test_two_subscribers_each_see_the_whole_stream(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
 
         async def body(session: RunSession) -> RunExecutionOutcome:
             await session.emit_token("shared")
@@ -2237,7 +1744,7 @@ class TestSubscriptions:
             async def consume() -> list[int]:
                 return [
                     event.sequence
-                    async for event in coordinator.subscribe(owner_id=_OWNER, run_id="run-a")
+                    async for event in coordinator.subscribe(owner_id=DEFAULT_OWNER, run_id="run-a")
                 ]
 
             first, second = await asyncio.gather(consume(), consume())
@@ -2247,10 +1754,12 @@ class TestSubscriptions:
         assert first == second == [1, 2]
 
     async def test_unknown_run_yields_nothing_and_closes(self) -> None:
-        store = _MemoryStore()
+        store = MemoryRunStore()
         coordinator = _coordinator(store, _Executor(_noop), query_worker_concurrency=1)
 
-        events = [event async for event in coordinator.subscribe(owner_id=_OWNER, run_id="missing")]
+        events = [
+            event async for event in coordinator.subscribe(owner_id=DEFAULT_OWNER, run_id="missing")
+        ]
 
         assert events == []
 
@@ -2264,7 +1773,7 @@ def test_execution_slots_are_bounded_by_worker_concurrency(
     query_worker_concurrency: int,
 ) -> None:
     coordinator = RunCoordinator(
-        store=_MemoryStore(),
+        store=MemoryRunStore(),
         executors={"answer": _Executor(_noop)},
         query_worker_concurrency=query_worker_concurrency,
         corpus_mutation_worker_concurrency=1,
@@ -2275,7 +1784,7 @@ def test_execution_slots_are_bounded_by_worker_concurrency(
 def test_query_worker_concurrency_must_be_positive() -> None:
     with pytest.raises(ValueError, match="query_worker_concurrency must be positive"):
         RunCoordinator(
-            store=_MemoryStore(),
+            store=MemoryRunStore(),
             executors={"answer": _Executor(_noop)},
             query_worker_concurrency=0,
             corpus_mutation_worker_concurrency=1,
@@ -2290,7 +1799,7 @@ async def test_the_settlement_observer_hears_every_terminal_state(
     status: str, error_kind: str | None
 ) -> None:
     """Failure and cancellation reach the observer too: the goal driver records those outcomes."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     told: list[Any] = []
 
     async def body(session: RunSession) -> RunExecutionOutcome:
@@ -2303,7 +1812,7 @@ async def test_the_settlement_observer_hears_every_terminal_state(
     coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
     coordinator.observe_settled(told.append)
     store.add_run("run-a")
-    with coordinator._broker.waiter(_OWNER, "run-a") as notified:
+    with coordinator._broker.waiter(DEFAULT_OWNER, "run-a") as notified:
         await coordinator.start()
         try:
             await asyncio.wait_for(notified.wait(), timeout=2)
@@ -2312,7 +1821,7 @@ async def test_the_settlement_observer_hears_every_terminal_state(
             await coordinator.aclose()
 
     assert len(told) == 1
-    assert told[0].owner_id == _OWNER
+    assert told[0].owner_id == DEFAULT_OWNER
     assert told[0].run_id == "run-a"
     assert told[0].run_kind == "answer"
     assert told[0].status == status
@@ -2332,7 +1841,7 @@ async def test_a_settled_run_carries_the_success_trace_stop_reason(
     result: dict[str, Any], expected: str | None
 ) -> None:
     """The goal driver needs the executor's stop reason to tell a token-limit round from a finish."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     told: list[Any] = []
 
     async def body(session: RunSession) -> RunExecutionOutcome:
@@ -2341,7 +1850,7 @@ async def test_a_settled_run_carries_the_success_trace_stop_reason(
     coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
     coordinator.observe_settled(told.append)
     store.add_run("run-a")
-    with coordinator._broker.waiter(_OWNER, "run-a") as notified:
+    with coordinator._broker.waiter(DEFAULT_OWNER, "run-a") as notified:
         await coordinator.start()
         try:
             await asyncio.wait_for(notified.wait(), timeout=2)
@@ -2354,7 +1863,7 @@ async def test_a_settled_run_carries_the_success_trace_stop_reason(
 
 
 async def test_a_settlement_observer_that_fails_never_fails_the_run() -> None:
-    store = _MemoryStore()
+    store = MemoryRunStore()
 
     async def body(session: RunSession) -> RunExecutionOutcome:
         return Succeeded({"answer": "done"})
@@ -2365,7 +1874,7 @@ async def test_a_settlement_observer_that_fails_never_fails_the_run() -> None:
     coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
     coordinator.observe_settled(broken)
     store.add_run("run-a")
-    with coordinator._broker.waiter(_OWNER, "run-a") as notified:
+    with coordinator._broker.waiter(DEFAULT_OWNER, "run-a") as notified:
         await coordinator.start()
         try:
             await asyncio.wait_for(notified.wait(), timeout=2)
@@ -2378,7 +1887,7 @@ async def test_a_settlement_observer_that_fails_never_fails_the_run() -> None:
 
 async def test_failed_run_persists_session_partial_usage() -> None:
     """When an executor fails after accruing usage, the coordinator keeps partial_result on the Run."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     partial_usage = {
         "usage": {
             "usage_details": {"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500},
@@ -2397,7 +1906,7 @@ async def test_failed_run_persists_session_partial_usage() -> None:
 
     coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
     store.add_run("run-fail-usage")
-    with coordinator._broker.waiter(_OWNER, "run-fail-usage") as notified:
+    with coordinator._broker.waiter(DEFAULT_OWNER, "run-fail-usage") as notified:
         await coordinator.start()
         try:
             await asyncio.wait_for(notified.wait(), timeout=2)
@@ -2412,7 +1921,7 @@ async def test_failed_run_persists_session_partial_usage() -> None:
 
 async def test_cancelled_run_persists_session_partial_usage() -> None:
     """When a Run is cancelled mid-flight, finish_cancelled persists partial_result for accounting."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     partial_usage = {
         "usage": {
             "usage_details": {"input_tokens": 800, "output_tokens": 150, "total_tokens": 950},
@@ -2432,7 +1941,7 @@ async def test_cancelled_run_persists_session_partial_usage() -> None:
 
     coordinator = _coordinator(store, _Executor(body), query_worker_concurrency=1)
     store.add_run("run-cancel-usage")
-    with coordinator._broker.waiter(_OWNER, "run-cancel-usage") as notified:
+    with coordinator._broker.waiter(DEFAULT_OWNER, "run-cancel-usage") as notified:
         await coordinator.start()
         try:
             await asyncio.wait_for(notified.wait(), timeout=2)
@@ -2492,7 +2001,7 @@ async def test_driver_partial_usage_combines_completed_inflight_and_children() -
             ]
 
     fake_context = SimpleNamespace(
-        session=SimpleNamespace(owner_id=_OWNER, run_id="run-partial"),
+        session=SimpleNamespace(owner_id=DEFAULT_OWNER, run_id="run-partial"),
         repository=_FakeRepo(),
         session_id=session_id,
         store=_FakeStore(),
@@ -2515,7 +2024,7 @@ async def test_driver_partial_usage_combines_completed_inflight_and_children() -
 async def test_external_wake_subscription_wakes_idle_worker_immediately_with_long_sweep() -> None:
     """An idle worker waiting on a long fallback sweep claims immediately on external NOTIFY wake
     and unsubscribes cleanly on shutdown."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     wakers: list[Callable[[Any], None]] = []
     unsubscribed = 0
 
@@ -2545,7 +2054,7 @@ async def test_external_wake_subscription_wakes_idle_worker_immediately_with_lon
         await _settle(lambda: store.claims >= 1)
         assert len(wakers) == 1
         store.add_run("run-cross-process")
-        with coordinator._broker.waiter(_OWNER, "run-cross-process") as notified:
+        with coordinator._broker.waiter(DEFAULT_OWNER, "run-cross-process") as notified:
             wakers[0]("query")
             await asyncio.wait_for(notified.wait(), timeout=2)
             await _settle(lambda: not coordinator._runs)
@@ -2558,7 +2067,7 @@ async def test_external_wake_subscription_wakes_idle_worker_immediately_with_lon
 
 async def test_wake_arriving_during_empty_claim_is_not_swallowed() -> None:
     """Clearing the lane wake event before claim_next guarantees a concurrent NOTIFY is never lost."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     entered_claim = asyncio.Event()
     release_claim = asyncio.Event()
     original_claim_next = store.claim_next
@@ -2591,7 +2100,7 @@ async def test_wake_arriving_during_empty_claim_is_not_swallowed() -> None:
         # Enqueue and wake WHILE the first claim_next is still in-flight (and about to return None).
         store.add_run("run-race")
         coordinator.wake("query")
-        with coordinator._broker.waiter(_OWNER, "run-race") as notified:
+        with coordinator._broker.waiter(DEFAULT_OWNER, "run-race") as notified:
             release_claim.set()
             await asyncio.wait_for(notified.wait(), timeout=2)
             await _settle(lambda: not coordinator._runs)
@@ -2603,7 +2112,7 @@ async def test_wake_arriving_during_empty_claim_is_not_swallowed() -> None:
 
 async def test_user_cancel_local_records_partial_usage_partial_answer_and_fires_settled() -> None:
     """User cancellation preserves partial usage + streamed answer text and notifies settled."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     started = asyncio.Event()
     settled: list[tuple[str, str]] = []
 
@@ -2638,7 +2147,7 @@ async def test_user_cancel_local_records_partial_usage_partial_answer_and_fires_
     await coordinator.start()
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
-        coordinator.cancel_local(_OWNER, "run-cancel-user")
+        coordinator.cancel_local(DEFAULT_OWNER, "run-cancel-user")
         await _settle(lambda: not coordinator._runs)
     finally:
         await coordinator.aclose()
@@ -2653,7 +2162,7 @@ async def test_user_cancel_local_records_partial_usage_partial_answer_and_fires_
 
 async def test_lease_loss_on_cancel_and_failure_never_fires_settled() -> None:
     """Split-brain prevention: settled is NOT invoked when finish_cancelled/failed loses lease."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     settled: list[tuple[str, str]] = []
 
     def on_settled(event: Any) -> None:
@@ -2691,7 +2200,7 @@ async def test_lease_loss_on_cancel_and_failure_never_fires_settled() -> None:
 
 async def test_coordinator_claim_run_kinds_excludes_answer_runs() -> None:
     """A coordinator with claim_run_kinds excluding 'answer' never claims queued Answer Runs."""
-    store = _MemoryStore()
+    store = MemoryRunStore()
     claimed_kinds: list[str] = []
 
     async def body(session: RunSession) -> RunExecutionOutcome:

@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from dlightrag.application.answer.context import ContextAssembler
-from dlightrag.engine.agent.run.children.persistence import InMemoryChildStore
 from dlightrag.engine.agent.run.children.runner import run_child_session
 from dlightrag.engine.agent.run.children.subagents import (
     AskParentInput,
@@ -43,6 +42,7 @@ from dlightrag.engine.evidence.citations.finalization import finalize_answer
 from dlightrag.engine.evidence.ledger import ChildMerge, EvidenceDelta, EvidenceLedger
 from dlightrag.engine.public_http import PublicHttpFetch
 from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
+from tests.support.child_store import InMemoryChildStore
 from tests.support.dns import public_dns
 from tests.support.evidence import add_rows
 from tests.support.in_memory_session_repository import NoHostUpdate

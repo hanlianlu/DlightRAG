@@ -680,7 +680,7 @@ async def test_the_coordinator_applies_retention_without_an_execution_slot(
             fencing_epoch=claim.run.fencing_epoch,
             result={"answer": creation.run.run_id},
         )
-    pool = store._operation_pool  # noqa: SLF001 - backdating is test-only setup
+    pool = store._operation_pool  # backdating is test-only setup
     assert pool is not None
     async with pool.acquire() as conn:
         await conn.execute(
@@ -2263,7 +2263,7 @@ async def test_the_terminal_commit_stores_a_converted_products_view_from_the_run
     snapshot = next(
         row for row in rows if row.capabilities["resource_kind"] == "conversion_snapshot"
     )
-    blobs = PGRunBlobStore(pool=store._operation_pool)  # noqa: SLF001
+    blobs = PGRunBlobStore(pool=store._operation_pool)
     view = json.loads(await blobs.read(owner_id=_OWNER, digest=snapshot.digest) or b"")
     assert view["resource_id"] == artifact["resource_id"]
     assert "Revenue grew eleven percent." in view["text"]
@@ -2828,7 +2828,7 @@ def _answer_runtime(
     executor = AnswerExecutor(
         modules=(),
         store=store,
-        blob_store=PGRunBlobStore(pool=store._operation_pool),  # noqa: SLF001
+        blob_store=PGRunBlobStore(pool=store._operation_pool),
         warm=components.retrieval.warm,
         retrieve=components.retrieval.retrieve_result,
         models=components.models,

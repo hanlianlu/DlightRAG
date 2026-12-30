@@ -205,6 +205,7 @@ class RunActivity(Protocol):
         before: int | None = None,
         limit: int = ...,
         since: int | None = None,
+        include_inline_details: bool = True,
         reader: ReaderView,
     ) -> ActivityPage | None: ...
 
@@ -351,6 +352,7 @@ class OwnerConversationRecords:
                 child_session_id=child_session_id,
                 before=before,
                 limit=ACTIVITY_PAGE_MAX_LIMIT,
+                include_inline_details=False,
                 reader=reader,
             )
             if page is None:

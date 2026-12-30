@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -33,6 +34,7 @@ from dlightrag.application.notices.model import (
     NoticeRecord,
     Reader,
     Resolution,
+    TargetKind,
     Unread,
 )
 from dlightrag.application.notices.registry import NoticeRegistry
@@ -161,6 +163,20 @@ class Notices:
     async def resolve_notice(self, audience: Audience, key: str) -> None:
         await self._guarded(self._store.resolve(audience, key), "A notice could not be resolved")
 
+    async def resolve_target(
+        self,
+        audience: Audience,
+        kind: TargetKind,
+        refs: Collection[str] | None = None,
+    ) -> None:
+        if refs is not None and not refs:
+            return
+        await self._guarded(
+            self._store.resolve_target(audience, kind, refs),
+            "Notices targeting %s could not be resolved",
+            str(kind),
+        )
+
     async def reconcile(
         self, notice_type: str, read: Callable[[], Awaitable[Sequence[NoticeDraft]]]
     ) -> None:
@@ -281,6 +297,33 @@ class Notices:
         )
         for item in seen:
             await self._store.resolve_by(item.notice.notice_id, reader)
+
+    async def mark_target_read(
+        self,
+        reader: Reader,
+        *,
+        kind: TargetKind,
+        ref: str,
+    ) -> Unread:
+        """Mark every open Notice targeting ``(kind, ref)`` visible to ``reader`` as read,
+        resolving types that end when read, and return the reader's updated unread counts."""
+        canonical_ref = ref
+        if kind in (TargetKind.CONVERSATION, TargetKind.SCHEDULE):
+            try:
+                canonical_ref = str(uuid.UUID(ref))
+            except ValueError:
+                canonical_ref = ref
+        ending = tuple(
+            notice_type.name for notice_type in self._registry if notice_type.ends_when_read
+        )
+        await self._store.mark_target_read(
+            reader,
+            types=self._registry.names,
+            ending_types=ending,
+            kind=kind,
+            ref=canonical_ref,
+        )
+        return await self.summary(reader)
 
     async def done(self, reader: Reader, notice_id: str) -> None:
         """Resolve a Notice its reader ends, for its whole audience; refused for one its producer

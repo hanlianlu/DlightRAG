@@ -185,7 +185,8 @@ def attach_artifact_tool(
     what to do. A file under no declared name is an ordinary document, not a claim.
 
     ``page_reading`` has an HTML root delivered with an attested sealed artifact read by the readers
-    the artifact's Skill declares, and what they found stops that attach (ADR 0138).
+    the artifact's Skill declares, and what they found stops that attach, as does a number that moved
+    between the two readings without having been named (ADR 0138).
     """
 
     async def restore_sources(
@@ -345,15 +346,13 @@ def attach_artifact_tool(
                 )
             sealed_candidates: list[tuple[str, bytes]] = []
             unjudged = None
-            briefs = {
-                contract.skill: contract.readers
-                for contract in sealed_artifacts
-                if contract.readers
+            read_by = {
+                contract.skill: contract for contract in sealed_artifacts if contract.readers
             }
             html_root = PurePosixPath(attachment.relative_path).suffix.lower() in {".html", ".htm"}
             page: bytes | None = None
             page_error: str | None = None
-            if html_root and (sealed_artifacts or (page_reading is not None and briefs)):
+            if html_root and (sealed_artifacts or (page_reading is not None and read_by)):
                 try:
                     page, _st = read_confined_file(
                         artifacts_root, parse_relative_parts(attachment.relative_path)
@@ -396,6 +395,7 @@ def attach_artifact_tool(
             return refuse(unjudged)
         refused = None
         attested: dict[str, str] = {}
+        judged: dict[str, bytes] = {}
         for relative, data in sealed_candidates:
             # The gate is a small read-only Skill script over a temporary copy of the bytes; it
             # answers for the bytes, so a later turn re-attaching an already sealed Artifact gets
@@ -414,18 +414,20 @@ def attach_artifact_tool(
                 refused = verdict
                 break
             attested[relative] = verdict.skill
+            judged[relative] = verdict.payload
         if refused is not None:
             return refuse(refused)
         read_note = ""
-        owed = next((path for path, skill in attested.items() if skill in briefs), None)
+        owed = next((path for path, skill in attested.items() if skill in read_by), None)
         if page_reading is not None and html_root and owed is not None:
             if page is None:
                 read_note = NO_READER
             else:
                 reading = await page_reading.of(
                     page,
+                    contract=read_by[attested[owed]],
+                    artifact=judged[owed],
                     sealed_digest=attachment.files[owed],
-                    briefs=briefs[attested[owed]],
                     call=runtime.intent_id.value,
                 )
                 effects = _with_written(effects, reading.written)

@@ -146,7 +146,7 @@ def _canonical_numbers(value: object) -> object:
     return value
 
 
-#: The largest integer a double, and so a browser's number, holds exactly (``Number.MAX_SAFE_INTEGER``).
+#: The largest integer a double, and so a browser's number, holds exactly (JavaScript's largest safe integer).
 _EXACT_INTEGER_LIMIT = 2**53 - 1
 
 

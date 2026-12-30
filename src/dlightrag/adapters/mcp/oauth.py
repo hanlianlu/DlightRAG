@@ -182,7 +182,8 @@ class PersonalOAuthClient:
                 return saved
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - one answer for the caller; the kind is logged
+            logger.warning("OAuth refresh failed: %s", oauth_failure_category(exc))
             raise ConnectionsError("OAuth refresh needs authorization", 401) from None
         finally:
             if flow is not None:
@@ -313,7 +314,7 @@ class PersonalOAuthClient:
             )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - every SDK failure becomes one refusal
             # Every way out of here says what it was; a silent failure is the one thing an
             # operator cannot act on, and this is where the SDK's own error surfaces.
             logger.warning("OAuth authorization failed: %s", oauth_failure_category(exc))

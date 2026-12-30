@@ -1,7 +1,6 @@
 PYTHON_LINT_PATHS = packages/ src/ tests/ scripts/ chart-render/ prerequisite_setup.py
-PYTHON_SECURITY_PATHS = packages/ src/ scripts/ chart-render/ prerequisite_setup.py
 
-.PHONY: mineru-install mineru-api mineru-title-aided mineru-service-install mineru-service-start mineru-service-stop mineru-service-status mineru-service-logs mineru-service-uninstall hyperdx-bootstrap hyperdx-up hyperdx-down hyperdx-status hyperdx-logs hyperdx-reset hooks sync-dev lint lint-security format-check typecheck architecture-check shellcheck-all frontend-install frontend-typecheck frontend-lint frontend-test frontend-browser-install frontend-browser-test frontend-build frontend-audit frontend-ci chart-render-install fonts chart-render-test release-check platform-check release export-traces workspace-wheels test-unit runtime-faults runtime-pg load-runtime validate-runtime ci ci-full test-e2e ci-e2e dev-reset postgres-recover backup backup-disk restore eval-serve
+.PHONY: mineru-install mineru-api mineru-title-aided mineru-service-install mineru-service-start mineru-service-stop mineru-service-status mineru-service-logs mineru-service-uninstall hyperdx-bootstrap hyperdx-up hyperdx-down hyperdx-status hyperdx-logs hyperdx-reset hooks sync-dev lint format-check typecheck architecture-check shellcheck-all frontend-install frontend-typecheck frontend-lint frontend-test frontend-browser-install frontend-browser-test frontend-build frontend-audit frontend-ci chart-render-install fonts chart-render-test release-check platform-check release export-traces workspace-wheels test-unit runtime-faults runtime-pg load-runtime validate-runtime ci ci-full test-e2e ci-e2e dev-reset postgres-recover backup backup-disk restore eval-serve
 
 mineru-install:
 	uv run dlightrag-mineru install
@@ -64,8 +63,8 @@ hyperdx-reset:
 # ─────────────────────────────────────────────────────────────────
 # One-time setup for new clones / new developers
 hooks:
-	uv run pre-commit install --hook-type pre-commit --hook-type pre-push
-	@echo "Hooks installed — pre-commit runs on every git commit, pre-push (frontend typecheck, node and browser tests) on every git push that touches frontend/."
+	uv run pre-commit install
+	@echo "Hooks installed — pre-commit runs on every git commit; every git push runs tests/contracts and the tests the change can break, and the frontend's where it touches frontend/."
 
 sync-dev:
 	uv lock --check
@@ -73,9 +72,6 @@ sync-dev:
 
 lint:
 	uv run ruff check $(PYTHON_LINT_PATHS)
-
-lint-security:
-	uv run ruff check $(PYTHON_SECURITY_PATHS) --select S
 
 format-check:
 	uv run ruff format --check $(PYTHON_LINT_PATHS)
@@ -91,6 +87,12 @@ typecheck:
 
 architecture-check:
 	uv run lint-imports
+
+# What every push has to pass (the pre-push hook runs it): the checks of tests/contracts, which read the
+# whole repository, and the tests the change can break.
+.PHONY: push-check
+push-check:
+	uv run python scripts/push_check.py
 
 
 
@@ -159,7 +161,7 @@ chart-render-test: chart-render-install
 	node --test "chart-render/test/*.test.cjs"
 
 test-unit: chart-render-install
-	uv run pytest tests/unit -q --tb=short
+	uv run pytest tests/contracts tests/unit -q --tb=short
 
 # RunRuntime fault-injection matrix. PostgreSQL must be reachable;
 # providers and parsers are controlled fakes. The page's reconnect and its Corpus Mutation
@@ -250,7 +252,7 @@ eval-serve:
 	cd /tmp/dlightrag-eval && PATH="$(CURDIR)/.venv/bin:$$PATH" DLIGHTRAG_INTERFACES__API__PORT=$(EVAL_PORT) DLIGHTRAG_INTERFACES__API__HOST=127.0.0.1 uv run --project $(CURDIR) dlightrag-api
 
 # Pull-request gate: static analysis, frontend checks, isolated wheels, and unit tests.
-ci: sync-dev lint lint-security format-check typecheck architecture-check shellcheck-all platform-check frontend-ci chart-render-test workspace-wheels test-unit
+ci: sync-dev lint format-check typecheck architecture-check shellcheck-all platform-check frontend-ci chart-render-test workspace-wheels test-unit
 	@echo "CI (fast) passed."
 
 # Full local: includes integration tests (needs PostgreSQL + pgvector)

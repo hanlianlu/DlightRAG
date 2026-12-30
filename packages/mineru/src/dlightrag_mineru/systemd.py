@@ -1,9 +1,8 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Linux / WSL2 ``systemd --user`` units for the MinerU sidecar.
 
-Mirrors :mod:`dlightrag_mineru.launchd` and the shell manager it replaces
-(``systemd_service.sh``): same unit names and text, the same write ->
-``daemon-reload`` -> ``enable --now`` ordering, and the same refusal to guess when
+Mirrors :mod:`dlightrag_mineru.launchd`: the same write ->
+``daemon-reload`` -> ``enable --now`` ordering, and a refusal to guess when
 ``systemctl`` is absent (a container, or a WSL2 distribution without systemd).
 """
 

@@ -542,7 +542,7 @@ class RunSession:
                     await self._flush_locked()
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - kept and raised at the next boundary
             # Retrieve failures in this owned task and surface them at the next
             # executor/coordinator boundary; success is then impossible.
             self._background_failure = exc
@@ -575,7 +575,7 @@ class RunSession:
                 try:
                     self._guard()
                     await self._flush_locked()
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - kept and raised once sealing is done
                     failure = exc
             else:
                 self._pending_tokens.clear()

@@ -106,7 +106,7 @@ async def test_chunk_document_scope_index_is_owned_independently_of_bm25() -> No
         def __init__(self) -> None:
             self.executed: list[str] = []
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label == "ws chunk_document_scope_index"
             return await operation(self)
 
@@ -151,11 +151,11 @@ async def test_overwrite_chunk_vectors_writes_each_vector_for_its_chunk() -> Non
         def __init__(self) -> None:
             self.executed: list[tuple] = []
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def executemany(self, sql, values) -> None:  # noqa: ANN001
+        async def executemany(self, sql, values) -> None:
             self.executed.append((sql, values))
 
     db = FakeDB()
@@ -180,11 +180,11 @@ async def test_overwrite_chunk_vectors_respects_batch_record_budget(
         def __init__(self) -> None:
             self.batches: list[list[tuple]] = []
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def executemany(self, sql, values) -> None:  # noqa: ANN001
+        async def executemany(self, sql, values) -> None:
             self.batches.append(list(values))
 
     monkeypatch.setattr(PGChunkVectorStore, "_VECTOR_WRITE_MAX_RECORDS", 1)
@@ -212,11 +212,11 @@ async def test_resolve_scope_reports_the_probed_count_and_never_widens_an_exact_
         def __init__(self) -> None:
             self.fetches: list[tuple[Any, ...]] = []
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def fetchrow(self, *args):  # noqa: ANN002, ANN202
+        async def fetchrow(self, *args):
             self.fetches.append(args)
             return {"doc_exists": True, "chunk_count": 12}
 
@@ -249,11 +249,11 @@ async def test_resolve_scope_widens_to_contains_only_on_exact_miss() -> None:
         def __init__(self) -> None:
             self.fetches: list[tuple[Any, ...]] = []
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def fetchrow(self, *args):  # noqa: ANN002, ANN202
+        async def fetchrow(self, *args):
             self.fetches.append(args)
             if len(self.fetches) == 1:
                 return {"doc_exists": False, "chunk_count": 0}
@@ -283,11 +283,11 @@ async def test_resolve_scope_reports_the_cap_as_a_non_exact_sentinel() -> None:
         def __init__(self) -> None:
             self.fetch_args: tuple | None = None
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def fetchrow(self, *args):  # noqa: ANN002, ANN202
+        async def fetchrow(self, *args):
             self.fetch_args = args
             # The probe stopped at threshold + 1: a lower bound, never exact.
             return {"doc_exists": True, "chunk_count": 3}
@@ -315,11 +315,11 @@ async def test_read_scoped_chunks_keep_request_order_and_decode_rows() -> None:
         def __init__(self) -> None:
             self.fetch_args: tuple | None = None
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def fetch(self, *args):  # noqa: ANN002, ANN202
+        async def fetch(self, *args):
             self.fetch_args = args
             return [
                 {
@@ -368,7 +368,7 @@ async def test_read_scoped_chunks_skips_empty_request() -> None:
     )
 
     class FakeTextChunksDB:
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             raise AssertionError("empty request must not reach storage")
 
     fake = FakeLightRAG()
@@ -392,7 +392,7 @@ async def test_read_scoped_chunks_skips_storage_for_empty_scope() -> None:
     )
 
     class FakeTextChunksDB:
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             raise AssertionError("empty scope must not reach storage")
 
     fake = FakeLightRAG()
@@ -438,11 +438,11 @@ async def test_fetch_chunk_contents_reads_lightrag_doc_chunks() -> None:
         def __init__(self) -> None:
             self.fetch_args: tuple | None = None
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def fetch(self, *args):  # noqa: ANN002, ANN202
+        async def fetch(self, *args):
             self.fetch_args = args
             return [{"id": "chunk-a", "content": "hello"}]
 
@@ -465,11 +465,11 @@ async def test_update_chunk_bm25_languages_sends_chunks_and_languages_together()
         def __init__(self) -> None:
             self.execute_args: tuple | None = None
 
-        async def _run_with_retry(self, operation, timing_label=None):  # noqa: ANN001, ANN202
+        async def _run_with_retry(self, operation, timing_label=None):
             assert timing_label is None or isinstance(timing_label, str)
             return await operation(self)
 
-        async def execute(self, *args):  # noqa: ANN002, ANN202
+        async def execute(self, *args):
             self.execute_args = args
 
     fake = FakeLightRAG()

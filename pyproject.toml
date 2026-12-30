@@ -2,7 +2,7 @@
 
 [project]
 name = "dlightrag"
-version = "5.2.3"
+version = "5.2.4"
 description = "An agent that runs long, reads deep, and remembers — frontier RAG and durable memory, with the harness that keeps both running"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -11,8 +11,8 @@ license-files = ["LICENSE", "NOTICE"]
 maintainers = [{ name = "HanlianLyu" }, { name = "hllyu" }]
 dependencies = [
     # Standalone workspace packages
-    "dlightrag-memory==5.2.3",
-    "dlightrag-observability==5.2.3",
+    "dlightrag-memory==5.2.4",
+    "dlightrag-observability==5.2.4",
     # Built-in model providers (batteries included)
     "openai>=3.76.1",
     "anthropic>=2.25.0",
@@ -171,8 +171,13 @@ target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B"]
+select = ["E", "F", "W", "I", "UP", "B", "BLE", "S", "RUF100"]
 ignore = ["E501", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert by design, and run the commands and read the paths they made.
+"tests/**" = ["BLE", "S"]
+"packages/*/tests/**" = ["BLE", "S"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -323,7 +328,7 @@ forbidden_modules = [
 id = "agent-kernel-below-the-run-layer"
 name = "The Agent kernel stays pure: it imports nothing of the Run layer, the durable runtime or Evidence"
 type = "forbidden"
-# Every package and module of `engine.agent` but `run`; `tests/unit/test_import_contracts.py` fails when a new
+# Every package and module of `engine.agent` but `run`; `tests/contracts/test_import_contracts.py` fails when a new
 # kernel module is not named here.
 source_modules = [
     "dlightrag.engine.agent.builtin_skills",
@@ -614,7 +619,7 @@ id = "tools-below-agent"
 name = "Tools are composed per run, never by importing the orchestrator"
 type = "forbidden"
 # The two Child tool files and every Module file that declares tools (a `tools` module, or any file that builds a
-# `ToolDeclaration`); `tests/unit/test_import_contracts.py` fails when such a file is not named here (the wheel gate reads
+# `ToolDeclaration`); `tests/contracts/test_import_contracts.py` fails when such a file is not named here (the wheel gate reads
 # these names as written, so no wildcard).
 source_modules = [
     "dlightrag.engine.agent.run.children.activity",

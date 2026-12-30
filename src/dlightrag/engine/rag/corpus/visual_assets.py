@@ -82,7 +82,7 @@ class VisualAssetResolver:
             return None
         try:
             raw = base64.b64decode(image_data)
-        except Exception as exc:
+        except ValueError as exc:
             logger.warning(
                 "VisualAssetResolver: base64 decode failed for chunk_id=%s: %s", chunk_id, exc
             )

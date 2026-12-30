@@ -50,7 +50,7 @@ from dlightrag.engine.ai.reasoning import (
     REASONING_LEVELS,
     ReasoningConfigurationError,
     ReasoningLevel,
-    request_under_ceiling,
+    agent_request,
     resolve_reasoning,
 )
 from dlightrag.engine.ai.settings import ChatModelSelector
@@ -150,7 +150,7 @@ async def publication_views(
                 declared_mime=artifact.media_type,
                 deadline=deadline,
             )
-        except Exception:  # noqa: BLE001 - a product without a view still publishes
+        except Exception:  # a product without a view still publishes
             logger.warning(
                 "A published product keeps no conversion view",
                 extra={"resource_id": artifact.resource_id},
@@ -242,7 +242,7 @@ def agent_effort_trace(
         return {**stated, "effective": None, "ignored": "raw_kwargs"}
     if profile is None:
         return {**stated, "effective": None}
-    level = request_under_ceiling(profile.reasoning, effort or configured, ceiling)
+    level = agent_request(profile.reasoning, effort, configured, ceiling)
     try:
         resolved = resolve_reasoning(profile.reasoning, level)
     except ReasoningConfigurationError:

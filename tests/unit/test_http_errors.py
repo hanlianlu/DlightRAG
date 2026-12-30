@@ -187,7 +187,7 @@ def test_request_validation_names_fields_without_echoing_values() -> None:
     install_error_handlers(app)
 
     @app.post("/submit")
-    async def submit(body: Body) -> None:  # noqa: ARG001
+    async def submit(body: Body) -> None:
         return None
 
     response = TestClient(app).post(

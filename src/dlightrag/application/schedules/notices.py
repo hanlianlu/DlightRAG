@@ -25,7 +25,13 @@ from dlightrag.application.notices.core_types import (
     ScheduleFlaggedParams,
     ScheduleParams,
 )
-from dlightrag.application.notices.model import Audience, NoticeDraft, Severity, Target
+from dlightrag.application.notices.model import (
+    Audience,
+    NoticeDraft,
+    Severity,
+    Target,
+    TargetKind,
+)
 from dlightrag.application.notices.sink import NoticeSink
 from dlightrag.application.schedules.model import Fire, Schedule
 
@@ -135,6 +141,16 @@ async def resolve_check_notices(sink: NoticeSink, owner_id: str, schedule_id: st
     await _resolve(sink, owner_id, SCHEDULE_CHECK_CAPPED.key(schedule_id))
 
 
+async def resolve_schedule_target(sink: NoticeSink, owner_id: str, schedule_id: str) -> None:
+    """Resolve any remaining Notice targeting a deleted Schedule and clear dead target pointers."""
+    try:
+        await sink.resolve_target(Audience.owned_by(owner_id), TargetKind.SCHEDULE, (schedule_id,))
+    except Exception:
+        logger.warning(
+            "Could not resolve notices for deleted Schedule %s", schedule_id, exc_info=True
+        )
+
+
 async def _resolve(sink: NoticeSink, owner_id: str, key: str) -> None:
     """Resolve the owner's Notice, which a Notice that cannot be resolved never turns into a
     failure of the Schedule command or the Fire that asked."""
@@ -153,6 +169,7 @@ __all__ = [
     "resolve_check_notices",
     "resolve_fire_failed",
     "resolve_paused",
+    "resolve_schedule_target",
     "resolve_unconfirmed",
     "unconfirmed_draft",
 ]

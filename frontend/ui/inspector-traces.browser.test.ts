@@ -203,15 +203,18 @@ it('refetches a followed roster at most once per interval, counting its opening'
   await settle(20);
 
   expect(pages).to.equal(1, 'activity right after opening waits for the window');
-  const trailing = [...timers.values()].filter(({delay}) => delay > 0);
-  expect(trailing).to.have.length(1, 'one trailing refresh carries it all');
-  expect(trailing[0]!.delay).to.be.at.most(2000);
-  trailing[0]!.handler();
+  const rosterTimers = () => [...timers.values()].filter(({delay}) => delay > 350);
+  const activityTimers = () => [...timers.values()].filter(({delay}) => delay > 0 && delay <= 350);
+  expect(rosterTimers()).to.have.length(1, 'one trailing roster refresh carries it all');
+  expect(rosterTimers()[0]!.delay).to.be.at.most(2000);
+  rosterTimers()[0]!.handler();
   await waitFor(() => pages === 2);
 
-  // That refresh opened a window of its own.
+  // That refresh opened a window of its own; now that the roster confirmed the Run is live,
+  // activity deltas coalesce on their own short 350 ms window alongside the 2,000 ms roster timer.
   stated(dock, 'run-1');
-  expect([...timers.values()].filter(({delay}) => delay > 0)).to.have.length(2);
+  expect(rosterTimers()).to.have.length(2);
+  expect(activityTimers()).to.have.length(1);
 });
 
 it('re-reads the Run\'s own pane when a Run with no children moves', async () => {

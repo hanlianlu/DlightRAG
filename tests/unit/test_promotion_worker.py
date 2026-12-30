@@ -121,17 +121,17 @@ def _worker(
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def fake_gate(workspace: str, *, exclusive: bool = False):  # noqa: ANN001, ANN202
+    async def fake_gate(workspace: str, *, exclusive: bool = False):
         assert exclusive is True
         yield conn
 
     monkeypatch.setattr(worker_module, "workspace_write_gate", fake_gate)
 
     class _FakePool:
-        async def run_once(self, operation: Any) -> Any:  # noqa: ANN001, ANN401
+        async def run_once(self, operation: Any) -> Any:
             return await operation(conn)
 
-        async def run(self, operation: Any) -> Any:  # noqa: ANN001, ANN401
+        async def run(self, operation: Any) -> Any:
             return await operation(conn)
 
     monkeypatch.setattr(worker_module, "pg_pool", _FakePool())
@@ -139,7 +139,7 @@ def _worker(
 
 
 def _scripted_tables(monkeypatch: pytest.MonkeyPatch, parents: list[str]) -> None:
-    async def discover(conn: Any) -> list[str]:  # noqa: ANN001
+    async def discover(conn: Any) -> list[str]:
         return list(parents)
 
     monkeypatch.setattr(worker_module, "_discover_retrieval_parents", discover)
@@ -252,8 +252,8 @@ async def test_stale_cutover_recheck_aborts_without_failure_transition(
     conn = _Conn()
 
     async def stale_recheck(
-        conn_arg: Any,  # noqa: ANN001, ANN401
-        claim: Any,  # noqa: ANN001, ANN401
+        conn_arg: Any,
+        claim: Any,
         fence_owner: str,
         *,
         for_update: bool = False,
@@ -293,7 +293,7 @@ async def test_reclaimed_lease_during_failure_handling_releases_no_fence(
 ) -> None:
     _scripted_tables(monkeypatch, ["LIGHTRAG_DOC_CHUNKS"])
 
-    async def verify_fail(conn: Any, *args: Any) -> None:  # noqa: ANN001, ANN401
+    async def verify_fail(conn: Any, *args: Any) -> None:
         raise PromotionAttemptError("boom")
 
     monkeypatch.setattr(worker_module, "_verify_copy_checksums", verify_fail)
@@ -380,8 +380,8 @@ async def test_cancelled_stale_worker_releases_no_fence(
     monkeypatch.setattr(worker, "_cleanup_artifacts_on", AsyncMock())
 
     async def cancel_mid(
-        conn_arg: Any,  # noqa: ANN401
-        claim: Any,  # noqa: ANN401
+        conn_arg: Any,
+        claim: Any,
         fence_owner: str,
         renewal_lost: asyncio.Event,
     ) -> None:
@@ -429,8 +429,8 @@ async def test_cancelled_current_worker_cleans_its_staging_once(
     monkeypatch.setattr(worker, "_cleanup_artifacts_on", AsyncMock())
 
     async def cancel_mid(
-        conn_arg: Any,  # noqa: ANN401
-        claim: Any,  # noqa: ANN401
+        conn_arg: Any,
+        claim: Any,
         fence_owner: str,
         renewal_lost: asyncio.Event,
     ) -> None:
@@ -470,7 +470,7 @@ async def test_worker_skips_poll_loop_when_both_thresholds_are_none(
         await asyncio.sleep(0.05)
         await worker.aclose()
 
-    assert worker._task is None  # noqa: SLF001
+    assert worker._task is None
     job_store.claim_next.assert_not_awaited()
     disabled_logs = [
         rec.getMessage() for rec in caplog.records if "skipping promotion poll loop" in rec.message
@@ -486,9 +486,9 @@ def test_build_promotion_worker_wires_configured_thresholds() -> None:
     default_cfg = DlightragConfig()
     default_worker = _build_promotion_worker(default_cfg)
     assert default_worker is not None
-    assert default_worker._polling_enabled is False  # noqa: SLF001
+    assert default_worker._polling_enabled is False
 
     enabled_cfg = DlightragConfig.model_validate({"corpus": {"promotion": {"doc_threshold": 50}}})
     enabled_worker = _build_promotion_worker(enabled_cfg)
     assert enabled_worker is not None
-    assert enabled_worker._polling_enabled is True  # noqa: SLF001
+    assert enabled_worker._polling_enabled is True

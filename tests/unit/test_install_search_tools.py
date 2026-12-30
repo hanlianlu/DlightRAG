@@ -58,7 +58,7 @@ def _install(checkout: Path, machine: str) -> tuple[subprocess.CompletedProcess[
         (stubs / name).chmod(stubs.stat().st_mode | stat.S_IXUSR)
     log = checkout / "fetches.log"
     path = f"{stubs}:/usr/bin:/bin:/usr/sbin:/sbin"
-    completed = subprocess.run(  # noqa: S603 - a repository script with stub tools on PATH
+    completed = subprocess.run(  # a repository script with stub tools on PATH
         [str(checkout / "scripts/install-search-tools.sh"), str(checkout / "out")],
         capture_output=True,
         text=True,

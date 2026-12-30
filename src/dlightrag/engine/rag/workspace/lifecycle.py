@@ -20,7 +20,7 @@ async def await_shared_cleanup[T](task: asyncio.Task[T]) -> T:
             await asyncio.shield(task)
         except asyncio.CancelledError as exc:
             cancellation = defer_cancellation(cancellation, exc)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - the task's own error is read from it below
             break
     if cancellation is not None:
         if not task.cancelled() and (error := task.exception()) is not None:
@@ -69,7 +69,7 @@ async def shutdown_lightrag_worker_pools(lightrag: Any) -> int:
             result = func.shutdown(graceful=True)
             if inspect.isawaitable(result):
                 await cast(Awaitable[Any], result)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.debug("Failed to shutdown %s worker pool", label, exc_info=True)
         else:
             shutdown_count += 1

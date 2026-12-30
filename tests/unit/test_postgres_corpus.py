@@ -420,13 +420,13 @@ async def test_pipeline_recovery_waits_out_a_fence_then_holds_the_gate(
         def __init__(self) -> None:
             self.calls = 0
 
-        async def fetchrow(self, query: str, *args: Any) -> dict[str, Any]:  # noqa: ANN401
+        async def fetchrow(self, query: str, *args: Any) -> dict[str, Any]:
             return {"write_fence_until": datetime.datetime.now(datetime.UTC)}
 
         async def fetchval(self, query: str, *args: Any) -> float:
             return fence_values.pop(0)
 
-    async def run(op: Any) -> Any:  # noqa: ANN001, ANN401
+    async def run(op: Any) -> Any:
         return await op(_FenceConn())
 
     monkeypatch.setattr(corpus_module.pg_pool, "run", run)
@@ -440,7 +440,7 @@ async def test_pipeline_recovery_waits_out_a_fence_then_holds_the_gate(
     monkeypatch.setattr(corpus_module.pg_pool, "get", AsyncMock(return_value=fake_pool))
 
     @asynccontextmanager
-    async def fake_gate(workspace: str, *, exclusive: bool = False):  # noqa: ANN001, ANN202
+    async def fake_gate(workspace: str, *, exclusive: bool = False):
         states.append("gate-open")
         yield None
         states.append("gate-close")
@@ -481,19 +481,19 @@ async def test_pipeline_recovery_cancellation_propagates_while_waiting(
     )
 
     class _FenceConn:
-        async def fetchrow(self, query: str, *args: Any) -> dict[str, Any]:  # noqa: ANN401
+        async def fetchrow(self, query: str, *args: Any) -> dict[str, Any]:
             return {"write_fence_until": datetime.datetime.now(datetime.UTC)}
 
         async def fetchval(self, query: str, *args: Any) -> float:
             return 60.0  # always fenced
 
-    async def run(op: Any) -> Any:  # noqa: ANN001, ANN401
+    async def run(op: Any) -> Any:
         return await op(_FenceConn())
 
     monkeypatch.setattr(corpus_module.pg_pool, "run", run)
 
     @asynccontextmanager
-    async def fake_gate(workspace: str, *, exclusive: bool = False):  # noqa: ANN001, ANN202
+    async def fake_gate(workspace: str, *, exclusive: bool = False):
         pytest.fail("the gate must not open while a fence is active")
         yield None  # pragma: no cover
 

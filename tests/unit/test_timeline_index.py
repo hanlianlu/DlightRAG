@@ -239,7 +239,7 @@ async def test_incremental_merge_matches_full_rebuild_across_polls() -> None:
     assert third is not None
     assert store.full_step_loads == 1
     assert store.delta_step_loads[-1] == {_MAIN: 2, _CHILD: 0}
-    cached = observation._timeline_indexes.peek(ANSWER_OWNER, "run-1")  # noqa: SLF001
+    cached = observation._timeline_indexes.peek(ANSWER_OWNER, "run-1")
     assert cached is not None
     _assert_matches_full_rebuild(cached, rows=store.timeline_steps, subjects=store.tool_subjects)
     assert third.totals.marks["repeated"] == 1

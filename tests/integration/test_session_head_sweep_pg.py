@@ -13,8 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import MagicMock
 
 import asyncpg
@@ -32,9 +31,9 @@ from dlightrag.engine.agent.run.agentspace import (
     session_heads_root,
 )
 from dlightrag.engine.agent.run.execution.agentspace_claim import stage_run_session_head
-from dlightrag.engine.runtime.coordinator import RunSession
 from tests.conftest import FingerprintingRunStore
 from tests.support.pg import PG_CONN_KWARGS, drop_database, skip_without_postgres
+from tests.support.run_session import run_session
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -234,9 +233,7 @@ def _staging(tmp_path: Path, session_id: str, store: Any) -> tuple[Any, Any, Age
     workspace = tmp_path / "epoch" / "workspace"
     workspace.mkdir(parents=True)
     (workspace / "report.md").write_text("the user's file", encoding="utf-8")
-    run = SimpleNamespace(
-        run_id=str(uuid.uuid4()), pending_workspace_head=None, execution=MagicMock()
-    )
+    run = run_session(owner_id=_OWNER, run_id=str(uuid.uuid4()))
     target = AgentspaceHeadTarget(
         heads_root=session_heads_root(tmp_path / "ws", _OWNER, session_id),
         session_id=session_id,
@@ -271,9 +268,7 @@ async def test_a_run_whose_session_was_deleted_meanwhile_stages_no_head_and_make
             "DELETE FROM dlightrag_agent_sessions WHERE session_id = $1::uuid", session_id
         )
 
-    await stage_run_session_head(
-        session=cast(RunSession, run), bound=bound, target=target, workspace_store=store
-    )
+    await stage_run_session_head(session=run, bound=bound, target=target, workspace_store=store)
 
     assert run.pending_workspace_head is None
     assert not target.heads_root.exists()
@@ -294,9 +289,7 @@ async def test_a_run_whose_session_still_exists_stages_its_head(tmp_path: Path, 
     )
     run, bound, target = _staging(tmp_path, session_id, store)
 
-    await stage_run_session_head(
-        session=cast(RunSession, run), bound=bound, target=target, workspace_store=store
-    )
+    await stage_run_session_head(session=run, bound=bound, target=target, workspace_store=store)
 
     assert run.pending_workspace_head is not None
     assert (target.heads_root / run.run_id / "workspace" / "report.md").is_file()

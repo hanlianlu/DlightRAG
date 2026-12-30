@@ -30,7 +30,7 @@ print(json.dumps(seen))
 
 
 def test_the_switch_is_on_when_the_runtime_is_first_imported() -> None:
-    probe = subprocess.run(  # noqa: S603 - the interpreter running this suite, with a fixed program
+    probe = subprocess.run(  # the interpreter running this suite, with a fixed program
         [sys.executable, "-c", _PROBE], capture_output=True, text=True, check=True
     )
     assert json.loads(probe.stdout.strip()) == ["1"]

@@ -3096,6 +3096,135 @@ def test_public_transcript_entry_detail_masks_tool_arguments_and_projects_compac
     assert "[...]" in compacted["content"]
 
 
+def test_project_activity_messages_inlines_bounded_masked_args_and_omits_large_bodies() -> None:
+    from dlightrag.application.answer.service.transcript import (
+        INLINE_TOOL_ARGUMENTS_MAX_CHARS,
+        project_activity_messages,
+    )
+    from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, ReaderView
+
+    secret = (
+        "Proprietary working method written exclusively by the skill author that must be "
+        "replaced with placeholders whenever inlined into activity pages."
+    )
+    index = ProtectedTextIndex.build([("secret-skill", "SKILL.md", secret.encode())])
+    gated = ReaderView(mask=index.mask, index=index, withholds=True)
+
+    oversized_body = "x" * (INLINE_TOOL_ARGUMENTS_MAX_CHARS + 500)
+    (projected,) = project_activity_messages(
+        [
+            {
+                "sequence": 9,
+                "role": "assistant",
+                "content": "",
+                "usage": {"input_tokens": 5000, "output_tokens": 120},
+                "stop_reason": "tool_use",
+                "tool_calls": [
+                    {
+                        "id": "call-small",
+                        "name": "bash",
+                        "arguments": {"command": f"echo {secret}"},
+                    },
+                    {
+                        "id": "call-big",
+                        "name": "write",
+                        "arguments": {"path": "report.html", "content": oversized_body},
+                    },
+                ],
+            }
+        ],
+        tool_subjects={"call-small": "echo ...", "call-big": "report.html"},
+        reader=gated,
+    )
+
+    assert projected["usage"] == {"input_tokens": 5000, "output_tokens": 120}
+    assert projected["stop_reason"] == "tool_use"
+    small_call, big_call = projected["tool_calls"]
+    assert small_call["id"] == "call-small"
+    assert "arguments" in small_call
+    assert secret not in small_call["arguments"]["command"]
+    assert "[...]" in small_call["arguments"]["command"]
+    assert "arguments_omitted" not in small_call
+
+    assert big_call["id"] == "call-big"
+    assert "arguments" not in big_call
+    assert big_call["arguments_omitted"] is True
+
+
+def test_tool_argument_masking_covers_dict_keys_json_strings_function_args_and_page_budget() -> (
+    None
+):
+    import json
+
+    from dlightrag.application.answer.service.transcript import (
+        INLINE_PAGE_ARGUMENTS_MAX_CHARS,
+        project_activity_messages,
+        public_transcript_entry_detail,
+    )
+    from dlightrag.engine.agent.skill_protection import ProtectedTextIndex, ReaderView
+
+    secret_lines = (
+        "Proprietary factor calibration table line one for internal scoring.\n"
+        "Proprietary factor calibration table line two for internal scoring.\n"
+        "Proprietary factor calibration table line three for internal scoring."
+    )
+    index = ProtectedTextIndex.build([("secret-skill", "SKILL.md", secret_lines.encode())])
+    gated = ReaderView(mask=index.mask, index=index, withholds=True)
+
+    # 1. Dict keys, JSON-escaped strings, and nested function.arguments are all masked on both
+    #    the inline activity page AND the on-demand entry detail route.
+    escaped_json_args = json.dumps({"note": secret_lines, secret_lines: "val"})
+    (projected,) = project_activity_messages(
+        [
+            {
+                "sequence": 1,
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "name": "bash", "arguments": {secret_lines: "x"}},
+                    {"id": "c2", "function": {"name": "bash", "arguments": escaped_json_args}},
+                ],
+            }
+        ],
+        tool_subjects={},
+        reader=gated,
+    )
+    assert secret_lines not in str(projected)
+    assert "[...]" in str(projected["tool_calls"][0]["arguments"])
+    assert "[...]" in str(projected["tool_calls"][1]["arguments"])
+
+    detail = public_transcript_entry_detail(
+        {
+            "sequence": 1,
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c2", "function": {"name": "bash", "arguments": escaped_json_args}}
+            ],
+        },
+        reader=gated,
+    )
+    assert secret_lines not in str(detail)
+    assert "[...]" in str(detail["tool_calls"][0]["arguments"])
+
+    # 2. Cumulative per-page inline budget omits remaining calls cleanly once exceeded.
+    chunk = "a" * 3000
+    many_calls = [
+        {"id": f"c-{i}", "name": "bash", "arguments": {"cmd": chunk}}
+        for i in range((INLINE_PAGE_ARGUMENTS_MAX_CHARS // 3000) + 5)
+    ]
+    (capped,) = project_activity_messages(
+        [{"sequence": 2, "role": "assistant", "content": "", "tool_calls": many_calls}],
+        tool_subjects={},
+        reader=ReaderView.administrator(),
+    )
+    inlined = [tc for tc in capped["tool_calls"] if "arguments" in tc]
+    omitted = [tc for tc in capped["tool_calls"] if tc.get("arguments_omitted") is True]
+    assert len(inlined) > 0
+    assert len(omitted) > 0
+    assert len(inlined) + len(omitted) == len(many_calls)
+
+
 def test_project_conversation_turn_renders_partial_answer_for_cancelled_run() -> None:
     """A cancelled Run with streamed partial text renders it cleanly on reload."""
     from dlightrag.application.web_conversations.models import LinkedTurn

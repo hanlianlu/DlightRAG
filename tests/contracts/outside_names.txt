@@ -1,0 +1,41 @@
+# Names of other projects that a comment or a document of this repository names, one a line as
+# `name: whose it is`. test_names_in_comments.py refuses a line that nothing names any more.
+
+CapEff: the Linux kernel's /proc status
+no_new_privs: the Linux kernel's prctl
+as_file: Python's importlib.resources
+PGGraphStorage: LightRAG
+_build_mm_chunks_from_sidecars: LightRAG
+_reset_pool: LightRAG
+aquery_llm: LightRAG
+check_tables: LightRAG
+get_keywords_from_query: LightRAG
+parent_headings: LightRAG
+rerank_model_func: LightRAG
+update_llm_role_config: LightRAG
+DEFAULT_TIMEOUT: LightRAG
+llm_aided_title: MinerU
+httpOnly: Playwright's cookie
+TargetClosedError: Playwright
+ToolResponseMessage: OpenRouter's request schema
+GenerationConfig: Google's Interactions API
+SSLV3_ALERT_: OpenSSL
+TLS_ALERT_: OpenSSL
+pg_signal_backend: PostgreSQL
+pg_upgrade: PostgreSQL
+ts_debug: PostgreSQL
+ts_token_type: PostgreSQL
+jieba_lextype: the pg_jieba extension
+pg_database_size_bytes: postgres_exporter
+pg_locks_count: postgres_exporter
+pg_replication_lag_seconds: postgres_exporter
+pg_stat_database_numbackends: postgres_exporter
+intervalSeconds: ClickStack's alert task
+TCP_DENIED: Squid's log
+ReadWriteMany: Kubernetes
+PodDisrupted: Kubernetes, as OpenSandbox reports it
+PodFailed: Kubernetes, as OpenSandbox reports it
+auth_signing_key_file: the OpenSandbox server's configuration
+configToml: the OpenSandbox Helm chart
+server.execdAuth.existingSecret: the OpenSandbox Helm chart
+StartOnMount: launchd

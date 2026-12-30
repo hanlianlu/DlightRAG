@@ -1,7 +1,10 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Tests for deletion context collection."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from dlightrag.engine.rag.corpus.contracts import DocStatusMatch
 from dlightrag.engine.rag.corpus.ingestion.cleanup import (
@@ -337,6 +340,19 @@ class TestCascadeDelete:
 
         assert any("ambiguous" in e for e in stats["errors"])
         assert stats["docs_deleted"] == 0
+        mi.delete.assert_not_awaited()
+
+    async def test_cascade_delete_stops_at_a_cancellation(self) -> None:
+        ctx = _make_ctx(doc_ids={"doc-1", "doc-2"})
+        lr = _make_lightrag_for_delete()
+        lr.adelete_by_doc_id = AsyncMock(side_effect=asyncio.CancelledError)
+        mi = _make_metadata_index()
+
+        with pytest.raises(asyncio.CancelledError):
+            await cascade_delete(ctx=ctx, lightrag=lr, metadata_index=mi)
+
+        lr.adelete_by_doc_id.assert_awaited_once_with("doc-1", delete_llm_cache=True)
+        mi.upsert.assert_awaited_once()
         mi.delete.assert_not_awaited()
 
     async def test_cascade_delete_empty_context(self) -> None:

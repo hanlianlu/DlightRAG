@@ -198,7 +198,7 @@ async def person_turn(
 
 async def next_run(world: SimpleNamespace, conversation: str) -> str:
     """The newest Run of the conversation: what the last thing started there was."""
-    page = await world.web._store.history_page(  # noqa: SLF001
+    page = await world.web._store.history_page(
         OWNER, conversation, page=ConversationHistoryPageRequest(limit=3)
     )
     assert page is not None
@@ -381,7 +381,7 @@ async def hold_a_place(world: SimpleNamespace, user: UserContext = RESTRICTED) -
 
 async def waiting_in(world: SimpleNamespace) -> tuple[str, ...]:
     """The conversations of the owner whose next turn nobody has started and something could start."""
-    return tuple(w.conversation_id for w in await world.web._store.waiting_turns(OWNER, limit=10))  # noqa: SLF001
+    return tuple(w.conversation_id for w in await world.web._store.waiting_turns(OWNER, limit=10))
 
 
 def settled(run_id: str) -> SettledRun:
@@ -415,7 +415,7 @@ async def test_queued_words_the_limit_held_back_start_when_the_run_that_held_the
     started = await next_run(world, conversation)
     assert started != holder
     assert await recorded(world.pool, started) == TIGHT
-    assert await world.web._store.queue_messages(OWNER, conversation) == ()  # noqa: SLF001
+    assert await world.web._store.queue_messages(OWNER, conversation) == ()
     assert await waiting_in(world) == ()
 
 
@@ -447,7 +447,7 @@ async def test_a_goals_next_round_the_limit_held_back_starts_when_a_place_is_fre
 
     await tighten(world.policies)
     conversation, person_run = await person_turn(world, RESTRICTED)
-    seed = await world.web._store.submission_seed(OWNER, conversation, attachment_limit=0)  # noqa: SLF001
+    seed = await world.web._store.submission_seed(OWNER, conversation, attachment_limit=0)
     assert seed is not None
     async with (
         world.pool.acquire() as conn
@@ -460,7 +460,7 @@ async def test_a_goals_next_round_the_limit_held_back_starts_when_a_place_is_fre
         objective="finish the model", max_rounds=4,
     )  # fmt: skip
     content = '<goal_round>Objective: "finish the model"</goal_round>'
-    assert await world.web._store.enqueue_goal_round(  # noqa: SLF001
+    assert await world.web._store.enqueue_goal_round(
         OWNER, conversation, request_id=str(uuid.uuid7()), content=content,
         prompt_digest=hashlib.sha256(content.encode()).hexdigest(), goal_id=goal.id,
         goal_revision=goal.revision + 1, goal_round=1,
@@ -469,7 +469,7 @@ async def test_a_goals_next_round_the_limit_held_back_starts_when_a_place_is_fre
     assert not await world.web.accept_queued_turn(
         OWNER, parent_run_id=person_run, workspaces=("default",)
     )
-    assert await world.web._store.pending_goal_round(OWNER, conversation) is not None  # noqa: SLF001
+    assert await world.web._store.pending_goal_round(OWNER, conversation) is not None
     assert await waiting_in(world) == (conversation,)
 
     await settle(world.store, holder)
@@ -478,7 +478,7 @@ async def test_a_goals_next_round_the_limit_held_back_starts_when_a_place_is_fre
     started = await next_run(world, conversation)
     assert started not in (person_run, holder)
     assert await recorded(world.pool, started) == TIGHT
-    assert await world.web._store.pending_goal_round(OWNER, conversation) is None  # noqa: SLF001
+    assert await world.web._store.pending_goal_round(OWNER, conversation) is None
 
 
 async def test_a_turn_a_message_asked_for_that_the_limit_held_back_starts_when_a_place_is_free(
@@ -609,10 +609,10 @@ async def test_only_a_conversation_something_could_start_is_waited_for(
     assert live is not None
 
     assert await waiting_in(world) == ()
-    assert await world.web._store.owners_with_waiting_turns() == ()  # noqa: SLF001
+    assert await world.web._store.owners_with_waiting_turns() == ()
     await settle(world.store, live.run.run_id)
     assert await waiting_in(world) == (working,)
-    assert await world.web._store.owners_with_waiting_turns() == (OWNER,)  # noqa: SLF001
+    assert await world.web._store.owners_with_waiting_turns() == (OWNER,)
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +679,7 @@ READS_NOTHING_OF_FINANCES = rules_of(("legal", ("legal",)))
 
 async def next_run_of(web: Any, owner: str, conversation: str) -> str:
     """The newest Run of a conversation of this owner."""
-    page = await web._store.history_page(  # noqa: SLF001
+    page = await web._store.history_page(
         owner, conversation, page=ConversationHistoryPageRequest(limit=3)
     )
     assert page is not None
@@ -687,7 +687,7 @@ async def next_run_of(web: Any, owner: str, conversation: str) -> str:
 
 
 async def waiting_in_for(web: Any, owner: str) -> tuple[str, ...]:
-    return tuple(w.conversation_id for w in await web._store.waiting_turns(owner, limit=10))  # noqa: SLF001
+    return tuple(w.conversation_id for w in await web._store.waiting_turns(owner, limit=10))
 
 
 async def finance_turn(web: Any, store: Any, *, workspaces: tuple[str, ...]) -> tuple[str, str]:
@@ -782,6 +782,9 @@ async def test_nothing_nobody_submits_starts_for_an_owner_who_can_query_none_of_
         async def raise_notice(self, draft: Any) -> None:
             told.append(draft)
 
+        async def resolve_target(self, audience: Any, kind: Any, refs: Any = None) -> None:
+            del audience, kind, refs
+
     web, driver = serve(world, access=READS_NOTHING_OF_FINANCES, notices=Told())
 
     assert not await web.accept_queued_turn(
@@ -792,7 +795,7 @@ async def test_nothing_nobody_submits_starts_for_an_owner_who_can_query_none_of_
 
     # Nothing started; the words are still queued, the wake still unanswered; the owner is told once.
     assert await next_run_of(web, FINANCE_OWNER, conversation) == person_run
-    queued = await web._store.queue_messages(FINANCE_OWNER, conversation)  # noqa: SLF001
+    queued = await web._store.queue_messages(FINANCE_OWNER, conversation)
     assert [m.content for m in queued or ()] == ["and then?"]
     assert await waiting_in_for(web, FINANCE_OWNER) == (conversation,)
     assert [(d.type, d.key) for d in told] == [
@@ -833,7 +836,7 @@ async def test_a_goals_next_round_the_rules_refuse_is_dropped_and_its_goal_waits
     conversation, person_run = await finance_turn(
         first, world.store, workspaces=("finance", "legal")
     )
-    seed = await first._store.submission_seed(FINANCE_OWNER, conversation, attachment_limit=0)  # noqa: SLF001
+    seed = await first._store.submission_seed(FINANCE_OWNER, conversation, attachment_limit=0)
     assert seed is not None
     async with world.pool.acquire() as conn:
         await ensure_agent_session(
@@ -847,7 +850,7 @@ async def test_a_goals_next_round_the_rules_refuse_is_dropped_and_its_goal_waits
         objective="finish the model", max_rounds=4,
     )  # fmt: skip
     content = '<goal_round>Objective: "finish the model"</goal_round>'
-    assert await first._store.enqueue_goal_round(  # noqa: SLF001
+    assert await first._store.enqueue_goal_round(
         FINANCE_OWNER, conversation, request_id=str(uuid.uuid7()), content=content,
         prompt_digest=hashlib.sha256(content.encode()).hexdigest(), goal_id=goal.id,
         goal_revision=goal.revision + 1, goal_round=1,
@@ -857,7 +860,7 @@ async def test_a_goals_next_round_the_rules_refuse_is_dropped_and_its_goal_waits
     await driver.resume_after_restart()
 
     assert await next_run_of(web, FINANCE_OWNER, conversation) == person_run
-    assert await web._store.pending_goal_round(FINANCE_OWNER, conversation) is None  # noqa: SLF001
+    assert await web._store.pending_goal_round(FINANCE_OWNER, conversation) is None
     blocked = await world.goals.get(owner_id=FINANCE_OWNER, session_id=seed.head.agent_session_id)
     assert blocked is not None
     assert blocked.phase is GoalPhase.BLOCKED and blocked.blocked_reason == ACCESS_LOST_REASON
@@ -877,6 +880,9 @@ class Told:
 
     async def raise_notice(self, draft: Any) -> None:
         self.drafts.append(draft)
+
+    async def resolve_target(self, audience: Any, kind: Any, refs: Any = None) -> None:
+        del audience, kind, refs
 
 
 async def confirmed_at_of(pool: Any, run_id: str) -> str:
@@ -950,7 +956,7 @@ async def test_a_goal_round_nobody_has_confirmed_in_too_long_blocks_its_goal_and
     rules = rules_of(("finance", ("finance",)), clock=clock, age=world.policies.standing_age)
     first, _ = serve(world, access=rules)
     conversation, person_run = await finance_turn(first, world.store, workspaces=("finance",))
-    seed = await first._store.submission_seed(FINANCE_OWNER, conversation, attachment_limit=0)  # noqa: SLF001
+    seed = await first._store.submission_seed(FINANCE_OWNER, conversation, attachment_limit=0)
     assert seed is not None
     async with world.pool.acquire() as conn:
         await ensure_agent_session(
@@ -964,7 +970,7 @@ async def test_a_goal_round_nobody_has_confirmed_in_too_long_blocks_its_goal_and
         objective="finish the model", max_rounds=4,
     )  # fmt: skip
     content = '<goal_round>Objective: "finish the model"</goal_round>'
-    assert await first._store.enqueue_goal_round(  # noqa: SLF001
+    assert await first._store.enqueue_goal_round(
         FINANCE_OWNER, conversation, request_id=str(uuid.uuid7()), content=content,
         prompt_digest=hashlib.sha256(content.encode()).hexdigest(), goal_id=goal.id,
         goal_revision=goal.revision + 1, goal_round=1,
@@ -975,7 +981,7 @@ async def test_a_goal_round_nobody_has_confirmed_in_too_long_blocks_its_goal_and
     await driver.resume_after_restart()
 
     assert await next_run_of(web, FINANCE_OWNER, conversation) == person_run
-    assert await web._store.pending_goal_round(FINANCE_OWNER, conversation) is None  # noqa: SLF001
+    assert await web._store.pending_goal_round(FINANCE_OWNER, conversation) is None
     blocked = await world.goals.get(owner_id=FINANCE_OWNER, session_id=seed.head.agent_session_id)
     assert blocked is not None and blocked.phase is GoalPhase.BLOCKED
     assert blocked.blocked_reason == STANDING_EXPIRED_REASON.format(days=30)
@@ -1033,7 +1039,7 @@ async def test_a_goal_blocked_for_the_age_names_the_age_as_it_is_set_now(
     rules = rules_of(("finance", ("finance",)), clock=clock, age=world.policies.standing_age)
     first, _ = serve(world, access=rules)
     conversation, person_run = await finance_turn(first, world.store, workspaces=("finance",))
-    seed = await first._store.submission_seed(FINANCE_OWNER, conversation, attachment_limit=0)  # noqa: SLF001
+    seed = await first._store.submission_seed(FINANCE_OWNER, conversation, attachment_limit=0)
     assert seed is not None
     async with world.pool.acquire() as conn:
         await ensure_agent_session(
@@ -1047,7 +1053,7 @@ async def test_a_goal_blocked_for_the_age_names_the_age_as_it_is_set_now(
         objective="finish the model", max_rounds=4,
     )  # fmt: skip
     content = '<goal_round>Objective: "finish the model"</goal_round>'
-    assert await first._store.enqueue_goal_round(  # noqa: SLF001
+    assert await first._store.enqueue_goal_round(
         FINANCE_OWNER, conversation, request_id=str(uuid.uuid7()), content=content,
         prompt_digest=hashlib.sha256(content.encode()).hexdigest(), goal_id=goal.id,
         goal_revision=goal.revision + 1, goal_round=1,

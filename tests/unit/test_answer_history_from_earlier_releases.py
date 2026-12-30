@@ -51,11 +51,11 @@ from dlightrag.engine.evidence.codec import item_to_json, passage_from_json
 from dlightrag.engine.evidence.ledger import EvidenceLedger
 from dlightrag.engine.evidence.model import CORPUS, PassageItem, SourceRef, VisualRef
 from dlightrag.engine.runtime.blob_chunks import blob_digest
-from dlightrag.engine.runtime.coordinator import RunSession
 from dlightrag.engine.runtime.settlements import EffectHostUpdate, OpaqueEvidenceWrite
 from tests.support.answer_driver import SESSION_ID, ScriptedRetrieval, answer_world
 from tests.support.evidence import add_rows
 from tests.support.reader_gate import reader_of
+from tests.support.run_session import run_session
 from tests.unit.test_agent_session_runtime import (  # pyright: ignore[reportPrivateUsage]
     _Effects,
     _plan,
@@ -312,10 +312,8 @@ async def test_an_operation_of_an_earlier_releases_plan_is_read_and_closed_witho
     assert accepted_operation_keys(snapshot) == {"before-the-upgrade"}
 
     store = MagicMock(get_run=AsyncMock(return_value=SimpleNamespace(terminal=True)))
-    session = MagicMock(owner_id="owner", run_id="run-after-the-upgrade")
-    session.execution.session_repository = repository
-    session.execution.fencing_epoch = 1
-    taken = await reclaim_lane(cast(Any, store), cast(RunSession, session), snapshot, LaneId.main())
+    session = run_session(run_id="run-after-the-upgrade", session_repository=repository)
+    taken = await reclaim_lane(cast(Any, store), session, snapshot, LaneId.main())
 
     lane = taken.tree.lane(LaneId.main()).state.value
     assert isinstance(lane, LaneState) and lane.holder is None

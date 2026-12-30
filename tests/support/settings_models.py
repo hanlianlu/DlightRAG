@@ -37,7 +37,7 @@ def _is_mapping(annotation: Any) -> bool:
 
 
 def names_a_config_field(name: str) -> bool:
-    """Whether ``DLIGHTRAG_A__B__C`` reaches a configuration field or a mapping entry."""
+    """Whether ``DLIGHTRAG_<SECTION>__<FIELD>`` reaches a configuration field or a mapping entry."""
     model: type[BaseModel] = DlightragConfig
     parts = name.removeprefix("DLIGHTRAG_").lower().split("__")
     for index, part in enumerate(parts):

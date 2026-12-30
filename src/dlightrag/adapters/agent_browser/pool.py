@@ -138,7 +138,7 @@ class PooledBrowserProvider:
             if endpoint is not None:
                 try:
                     browser = await self._connect(endpoint, headed=headed)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - try the next endpoint
                     await self._give_back(holder, endpoint)
                     excluded.append(endpoint)
                     logger.error(

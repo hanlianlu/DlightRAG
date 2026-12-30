@@ -36,15 +36,15 @@ def language_codes_for_detection(supported_languages: tuple[str, ...]) -> tuple[
 def _lingua_language_for_code(code: str) -> Any | None:
     try:
         from lingua import IsoCode639_1, Language
-    except Exception:
+    except ImportError:
         return None
     try:
         iso_code = IsoCode639_1.from_str(code.upper())
         return Language.from_iso_code_639_1(iso_code)
-    except Exception:
+    except ValueError:
         try:
             return Language.from_str(code)
-        except Exception:
+        except ValueError:
             return None
 
 
@@ -52,7 +52,7 @@ def _lingua_language_for_code(code: str) -> Any | None:
 def _lingua_detector(language_codes: tuple[str, ...]) -> tuple[Any | None, dict[str, str]]:
     try:
         from lingua import LanguageDetectorBuilder
-    except Exception:
+    except ImportError:
         return None, {}
 
     lingua_languages: list[Any] = []
@@ -97,7 +97,7 @@ class BM25LanguageClassifier:
         if detector is not None:
             try:
                 detected = detector.detect_language_of(value)
-            except Exception:
+            except Exception:  # noqa: BLE001 - lingua's own code; unknown takes the fallback
                 detected = None
             if detected:
                 code = code_by_lingua_name.get(detected.name)

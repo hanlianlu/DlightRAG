@@ -336,10 +336,10 @@ class TestPlanWithLLM:
 
     async def test_lightrag_prompt_style_callable_is_not_planner_contract(self):
         async def llm(
-            prompt: str,  # noqa: ARG001
+            prompt: str,
             *,
-            system_prompt: str,  # noqa: ARG001
-            structured_output: StructuredOutput,  # noqa: ARG001
+            system_prompt: str,
+            structured_output: StructuredOutput,
         ) -> str:
             return json.dumps({"standalone_query": "legacy prompt style", "filters": {}})
 

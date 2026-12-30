@@ -251,8 +251,8 @@ async def test_a_subscription_is_judged_by_the_age_as_it_is_set_at_that_moment(
 
     async def judged() -> bool:
         # What a look does: it reads the age once, and judges each subscription by it.
-        age = await service._standing_age()  # noqa: SLF001
-        return await service._can_receive_deployment(subscription, later(10), age)  # noqa: SLF001
+        age = await service._standing_age()
+        return await service._can_receive_deployment(subscription, later(10), age)
 
     assert await judged()
 
@@ -275,5 +275,5 @@ async def test_a_subscription_the_policy_cannot_be_read_for_receives_no_deployme
 
     # The look reads the age once and finds it unreadable: no subscription is judged trusted by it.
     with pytest.raises(PolicyUnreadableError):
-        await service._standing_age()  # noqa: SLF001
-    assert not await service._can_receive_deployment(a_subscription(CONFIRMED), later(1), None)  # noqa: SLF001
+        await service._standing_age()
+    assert not await service._can_receive_deployment(a_subscription(CONFIRMED), later(1), None)

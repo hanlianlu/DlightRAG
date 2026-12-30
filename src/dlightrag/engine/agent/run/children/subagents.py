@@ -591,45 +591,65 @@ class SubagentHost:
         rows = await self.store.list_child_statuses(owner_id=self.owner_id, run_id=self.run_id)
         return any(_is_running_work(self, row) for row in rows or () if isinstance(row, Mapping))
 
-    async def stop(self, *, cancel: bool) -> None:
-        """Join local tasks, preserving durable work on process detach."""
-        child_ids = set(self.tasks)
-        if self.store is not None:
-            rows = await self.store.list_child_statuses(owner_id=self.owner_id, run_id=self.run_id)
-            child_ids.update(
-                str(row.get("child_session_id") or "")
-                for row in rows or ()
-                if isinstance(row, Mapping) and str(row.get("status")) == "running"
-            )
-        if cancel:
-            for child_id in sorted(child_ids - {""}):
-                await _request_child_cancel(self, child_id)
-        else:
-            self._detaching = True
+    async def _cancel_and_clear_local_tasks(self, *, propagate: bool) -> None:
         tasks = tuple(task for task in self.tasks.values() if not task.done())
         for task in tasks:
             task.cancel()
-        if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException) and not isinstance(
-                    result, asyncio.CancelledError
-                ):
-                    raise result
-        if cancel and await self.has_running_children():
+        try:
+            if tasks:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                if propagate:
+                    for result in results:
+                        if isinstance(result, BaseException) and not isinstance(
+                            result, asyncio.CancelledError
+                        ):
+                            raise result
+        finally:
+            self.tasks.clear()
+
+    async def stop(self, *, cancel: bool, lease_lost: bool = False) -> None:
+        """Join local tasks, preserving durable work on process detach."""
+        try:
+            if cancel and not lease_lost:
+                child_ids = {child_id for child_id, task in self.tasks.items() if not task.done()}
+                if self.store is not None:
+                    rows = await self.store.list_child_statuses(
+                        owner_id=self.owner_id, run_id=self.run_id
+                    )
+                    child_ids.update(
+                        str(row.get("child_session_id") or "")
+                        for row in rows or ()
+                        if isinstance(row, Mapping) and str(row.get("status")) == "running"
+                    )
+                for child_id in sorted(child_ids - {""}):
+                    await _request_child_cancel(self, child_id)
+            else:
+                self._detaching = True
+        except BaseException:
+            # Detach cleanly before unwinding so no local Child task survives
+            # teardown or writes durable cancellation against a lost lease.
+            self._detaching = True
+            await self._cancel_and_clear_local_tasks(propagate=False)
+            raise
+        await self._cancel_and_clear_local_tasks(propagate=True)
+        if cancel and not lease_lost and await self.has_running_children():
             # A task cancelled before entering its coroutine did not get a
             # chance to close the durable Agent Operation. Reconstruct it with
             # the persisted cancellation request and drive that closure now.
+            try:
+                await self.restore_pending()
+                closing = tuple(task for task in self.tasks.values() if not task.done())
+                if closing:
+                    await asyncio.gather(*closing)
+            except BaseException:
+                self._detaching = True
+                await self._cancel_and_clear_local_tasks(propagate=False)
+                raise
             self.tasks.clear()
-            await self.restore_pending()
-            closing = tuple(task for task in self.tasks.values() if not task.done())
-            if closing:
-                await asyncio.gather(*closing)
             if await self.has_running_children():
                 raise RuntimeError("cancelled Child Session did not settle")
-        if not cancel and self.store is not None:
+        if not cancel and not lease_lost and self.store is not None:
             await self.store.release_children(owner_id=self.owner_id, run_id=self.run_id)
-        self.tasks.clear()
 
 
 #: What ``spawn_agent`` says before the sentence about what a child may not hold, which the
@@ -1286,6 +1306,7 @@ async def _request_child_cancel(host: SubagentHost, child_id: str) -> None:
             from dlightrag.engine.runtime.coordinator import LeaseLostError
 
             raise LeaseLostError
+        host.outcomes[child_id] = persisted
 
 
 async def _cancel_child(host: SubagentHost, child_id: str) -> ChildOutcome:

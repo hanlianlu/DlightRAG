@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from dlightrag.engine.agent.run.agentspace import RunAgentspace
-from dlightrag.engine.agent.run.children.persistence import InMemoryChildStore
+from dlightrag.engine.agent.run.children.persistence import FencedChildStore
 from dlightrag.engine.agent.run.children.runner import (
     _child_agent_plan,
     durable_child_usage,
@@ -38,6 +38,7 @@ from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.ai.messages import AssistantTurn, ToolCall
 from dlightrag.engine.ai.telemetry import NOOP_TELEMETRY
 from dlightrag.engine.runtime.settlements import EffectHostUpdate
+from tests.support.child_store import InMemoryChildStore
 from tests.support.modules import subagent_tools_of
 from tests.support.tool_helpers import tool_runtime
 from tests.unit.test_subagents import _child_orchestrator, _context_snapshot, _FakeSession
@@ -413,3 +414,228 @@ async def test_wait_reads_durable_terminal_before_waiting_on_stale_task() -> Non
     finally:
         old_task.cancel()
         await asyncio.gather(old_task, return_exceptions=True)
+
+
+async def test_stop_cancel_skips_already_finished_children_without_lease_lost_error() -> None:
+    """When a Run fails after a Child already succeeded, settling local tasks must not issue
+    a durable cancel for the finished Child or raise LeaseLostError through FencedChildStore."""
+    child = SessionId.new()
+    outcome = ChildOutcome(
+        status="succeeded",
+        summary="done earlier",
+        child_session_id=child.value,
+        operation_id=OperationId.new().value,
+    )
+    finished_task = asyncio.create_task(asyncio.sleep(0, result=outcome))
+    await finished_task
+
+    row = {
+        "child_session_id": child.value,
+        "status": "succeeded",
+        "operation_id": outcome.operation_id,
+        "host_state": {"terminal_outcome": outcome.durable_payload()},
+    }
+    raw_store = SimpleNamespace(
+        list_child_statuses=AsyncMock(return_value=(row,)),
+        load_child_status=AsyncMock(return_value=row),
+        request_child_cancellation=AsyncMock(return_value=False),
+        release_child_sessions=AsyncMock(return_value=True),
+    )
+    fenced_store = FencedChildStore(
+        store=raw_store,  # type: ignore[arg-type]
+        worker_id="w1",
+        fencing_epoch=1,
+    )
+    host = SubagentHost(
+        owner_id="owner",
+        run_id="run-1",
+        tasks={child.value: finished_task},
+        store=fenced_store,
+    )
+
+    await host.stop(cancel=True)
+
+    raw_store.request_child_cancellation.assert_not_awaited()
+    assert host.tasks == {}
+
+
+async def test_fenced_child_store_request_cancel_distinguishes_terminal_race_from_lease_loss() -> (
+    None
+):
+    """If request_child_cancellation returns False because the Child just finished, cancel
+    resolves cleanly to that terminal outcome; if the Child is still running, LeaseLostError
+    is raised."""
+    from dlightrag.engine.runtime.coordinator import LeaseLostError
+
+    child = SessionId.new()
+    outcome = ChildOutcome(
+        status="succeeded",
+        summary="raced to finish",
+        child_session_id=child.value,
+        operation_id=OperationId.new().value,
+    )
+    terminal_row = {
+        "child_session_id": child.value,
+        "status": "succeeded",
+        "operation_id": outcome.operation_id,
+        "host_state": {"terminal_outcome": outcome.durable_payload()},
+    }
+    raced_raw_store = SimpleNamespace(
+        list_child_statuses=AsyncMock(return_value=()),
+        load_child_status=AsyncMock(return_value=terminal_row),
+        request_child_cancellation=AsyncMock(return_value=False),
+        release_child_sessions=AsyncMock(return_value=True),
+    )
+    raced_host = SubagentHost(
+        owner_id="owner",
+        run_id="run-1",
+        tasks={child.value: asyncio.create_task(asyncio.sleep(60, result=outcome))},
+        store=FencedChildStore(
+            store=raced_raw_store,  # type: ignore[arg-type]
+            worker_id="w1",
+            fencing_epoch=1,
+        ),
+    )
+    await raced_host.stop(cancel=True)
+    raced_raw_store.request_child_cancellation.assert_awaited_once()
+    assert raced_host.outcomes[child.value].status == "succeeded"
+
+    running_row = {
+        "child_session_id": child.value,
+        "status": "running",
+        "operation_id": outcome.operation_id,
+    }
+    lost_raw_store = SimpleNamespace(
+        list_child_statuses=AsyncMock(return_value=(running_row,)),
+        load_child_status=AsyncMock(return_value=running_row),
+        request_child_cancellation=AsyncMock(return_value=False),
+        release_child_sessions=AsyncMock(return_value=True),
+    )
+    lost_task = asyncio.create_task(asyncio.sleep(60, result=outcome))
+    lost_host = SubagentHost(
+        owner_id="owner",
+        run_id="run-1",
+        tasks={child.value: lost_task},
+        store=FencedChildStore(
+            store=lost_raw_store,  # type: ignore[arg-type]
+            worker_id="w1",
+            fencing_epoch=1,
+        ),
+    )
+    with pytest.raises(LeaseLostError):
+        await lost_host.stop(cancel=True)
+    # Unwinding on LeaseLostError must still cancel and clear local Child tasks cleanly.
+    assert lost_task.cancelled()
+    assert lost_host.tasks == {}
+
+
+async def test_stop_with_lease_lost_detaches_local_tasks_without_releasing_store_leases() -> None:
+    child = SessionId.new()
+    outcome = ChildOutcome(status="running", summary="", child_session_id=child.value)
+    running_task = asyncio.create_task(asyncio.sleep(60, result=outcome))
+    raw_store = SimpleNamespace(
+        list_child_statuses=AsyncMock(return_value=()),
+        request_child_cancellation=AsyncMock(return_value=False),
+        release_child_sessions=AsyncMock(return_value=False),
+    )
+    host = SubagentHost(
+        owner_id="owner",
+        run_id="run-1",
+        tasks={child.value: running_task},
+        store=FencedChildStore(
+            store=raw_store,  # type: ignore[arg-type]
+            worker_id="w1",
+            fencing_epoch=1,
+        ),
+    )
+
+    await host.stop(cancel=False, lease_lost=True)
+
+    raw_store.list_child_statuses.assert_not_awaited()
+    raw_store.request_child_cancellation.assert_not_awaited()
+    raw_store.release_child_sessions.assert_not_awaited()
+    assert running_task.cancelled()
+    assert host.tasks == {}
+
+
+async def test_stop_without_cancel_skips_list_child_statuses_round_trip() -> None:
+    raw_store = SimpleNamespace(
+        list_child_statuses=AsyncMock(return_value=()),
+        request_child_cancellation=AsyncMock(return_value=True),
+        release_child_sessions=AsyncMock(return_value=True),
+    )
+    host = SubagentHost(
+        owner_id="owner",
+        run_id="run-1",
+        store=FencedChildStore(
+            store=raw_store,  # type: ignore[arg-type]
+            worker_id="w1",
+            fencing_epoch=1,
+        ),
+    )
+
+    await host.stop(cancel=False)
+
+    raw_store.list_child_statuses.assert_not_awaited()
+    raw_store.release_child_sessions.assert_awaited_once()
+
+
+async def test_child_session_summary_surfaces_sanitized_provider_rejection_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Child Session that ends on a deterministic provider rejection carries its safe
+    verdict + HTTP status in ``ChildOutcome.summary``; unexpected internal detail stays generic."""
+    from dlightrag.engine.agent.run import effects as run_effects
+    from dlightrag.engine.agent.session.runtime import ProviderAttemptFailed
+
+    class _PaymentRequired(Exception):
+        status_code = 402
+
+    async def _reject_402(**_kwargs: Any) -> AssistantTurn:
+        raise _PaymentRequired("billing quota exhausted for secret-project")
+
+    parent_402 = SessionId.new()
+    outcome_402 = await run_child_session(
+        telemetry=NOOP_TELEMETRY,
+        orchestrator=_child_orchestrator(_reject_402),
+        repository=MemoryAgentSessionRepository[EffectHostUpdate](),
+        session=cast(Any, _FakeSession(run_id=parent_402.value)),
+        fetched_buffer=FetchedResourceBuffer(),
+        child_id=SessionId.new(),
+        request=ChildRequest(objective="verify 402 rejection summary"),
+        parent_call_id="call-1",
+        parent_session_id=parent_402,
+        context_snapshot=_context_snapshot(parent_402),
+        persist_child_runtime=AsyncMock(),
+        claim_child=AsyncMock(return_value=1),
+    )
+    assert outcome_402.status == "failed"
+    assert (
+        outcome_402.summary
+        == "Child session failed: Model provider rejected the request (HTTP 402)"
+    )
+
+    monkeypatch.setattr(
+        run_effects,
+        "provider_failure",
+        lambda _exc: ProviderAttemptFailed(
+            "Model provider request failed: KeyError", retryable=False
+        ),
+    )
+    parent_internal = SessionId.new()
+    outcome_internal = await run_child_session(
+        telemetry=NOOP_TELEMETRY,
+        orchestrator=_child_orchestrator(_reject_402),
+        repository=MemoryAgentSessionRepository[EffectHostUpdate](),
+        session=cast(Any, _FakeSession(run_id=parent_internal.value)),
+        fetched_buffer=FetchedResourceBuffer(),
+        child_id=SessionId.new(),
+        request=ChildRequest(objective="verify internal detail stays hidden"),
+        parent_call_id="call-2",
+        parent_session_id=parent_internal,
+        context_snapshot=_context_snapshot(parent_internal),
+        persist_child_runtime=AsyncMock(),
+        claim_child=AsyncMock(return_value=1),
+    )
+    assert outcome_internal.status == "failed"
+    assert outcome_internal.summary == "Child session failed."

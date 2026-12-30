@@ -1168,7 +1168,8 @@ product vocabulary. The mechanics of `packages/memory` use these internal terms:
   budget, filtered by active Skill scopes), not a rendered prompt fragment.
 - **Memory Operation**: one host-bound, owner-scoped `remember`, `forget`, `undo`, `fuse`,
   `recall`, `lookup`, `browse` or `clear` request with an idempotency key and trusted provenance;
-  tool names prefix it with `memory_`.
+  the tools that ask for one are
+  `memory_remember`, `memory_forget`, `memory_undo` and `memory_lookup`.
 - **Memory Fusion**: one atomic operation superseding 2–10 active records with one sentence (from
   the Session Memory Pass, Settings or MCP, never an Agent tool).
 - **Memory Undo Addressing**: compensating one change (by `change_id` over REST/MCP, or by active
@@ -1240,6 +1241,7 @@ caller with `deployment_notices.read`.
 | `GET /web/api/notices/summary` | `{unread: {action, alert, info}}` for open Notices; the sidebar badge counts `action + alert`. |
 | `POST /web/api/notices/{notice_id}/read` | Mark read for this reader (204); 404 if unseen. |
 | `POST /web/api/notices/read` | Mark read every open Notice opened at or before `{up_to_opened_seq}` (204). |
+| `POST /web/api/notices/read-target` | Mark read every open Notice targeting `{kind, ref}` (resolving `ends_when_read` types) and answer `{unread: {action, alert, info}}`. |
 | `POST /web/api/notices/{notice_id}/done` | Resolve a `reader`-resolved Notice for its whole audience (204); 409 for a `producer`-resolved one; 404 if unseen. |
 | `PUT /web/api/push/subscription` | Register or renew `{endpoint, keys: {p256dh, auth}, locale}` (CSRF) and answer `{subscription_id}`. An endpoint belongs to one owner: registering removes it from any other. 422 outside `notices.push.endpoint_hosts`, 503 when Web Push is disabled. |
 | `DELETE /web/api/push/subscription` | Delete the caller's `{endpoint}` subscription (204, CSRF). |
@@ -1530,7 +1532,7 @@ own envelope.
 
 ### Error kinds
 
-Stable answer error kinds, and every other kind, are `lower_snake_case` strings that clients
+Stable answer error kinds, and every other kind, are lower_snake_case strings that clients
 compare exactly (the same spelling is `dlightrag.error.kind` in telemetry); a shipped kind does
 not change. An input rejection at
 acceptance stores nothing and answers HTTP 422 with `error_kind` on REST, `kind:
@@ -1549,6 +1551,7 @@ that ends an accepted Run is its `error_kind` in `GET /runs/{run_id}` and MCP `g
 | `session_busy` | The Run lost its Session's one agent lane before beginning; send again (queued while the other runs). The Web answers a held Session slot, and an Agentspace reset while a Run is live, with this kind as 409 `submission_conflict` |
 | `fork_point_missing`, `fork_point_stale`, `agent_session_conflict` | A fork or follow-up's recorded Fork Point or Agent Lane is gone; fork from a Run whose head is present |
 | `model_connection_revoked` | The Run's Model Connection was revoked (Answer or Retrieval); an administrator re-enters the key and the question is asked again |
+| `provider_request_rejected` | The model provider deterministically rejected a request (for example HTTP 400, 401, 402 or 403, or an unsupported reasoning control); the message carries the sanitized verdict and HTTP status with no raw provider or prompt text |
 | `no_model_configured` | Acceptance refusal with no readable Bindings: 503 `no model is configured; an administrator sets one in Settings` (REST `detail`, Web envelope adds `error_kind`, no Retry) for Answer, Retrieval, ingest, replace, retry and delete. Keyed replays still work; `reset` and `delete_workspace` are accepted |
 | `answer_stream_failed` | An Answer failure no other kind names |
 | `active_run_limit` | Acceptance refusal only (429 on REST and Web, MCP `Error [active_run_limit]: …`): the caller is at its [`active_answer_runs`](#runtime-policies) limit |

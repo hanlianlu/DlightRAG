@@ -137,7 +137,7 @@ def summarize_mail(raw: bytes, passwords: FilledPasswords) -> MailSummary:
             text = passwords.redact(" ".join(collector.text))
         else:
             found, text = _text_links(content), content
-    except Exception:
+    except Exception:  # noqa: BLE001 - a stranger's mail breaks the parser any way; it says so
         return MailSummary(readable=False)
     links: list[str] = []
     omitted = 0

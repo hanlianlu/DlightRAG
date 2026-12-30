@@ -407,7 +407,7 @@ async def test_sidecar_provenance_index_loading_runs_off_the_event_loop(
     load_threads: list[int] = []
     real_to_thread = asyncio.to_thread
 
-    async def to_thread(func, *args, **kwargs):  # noqa: ANN001, ANN202
+    async def to_thread(func, *args, **kwargs):
         def observed():
             if getattr(func, "__name__", "") == "_load_sidecar_artifact_index":
                 load_threads.append(threading.get_ident())

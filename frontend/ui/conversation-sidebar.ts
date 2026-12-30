@@ -195,6 +195,7 @@ export class DlConversationSidebar extends LightElement {
         });
       } else {
         this.routes?.afterDeleting();
+        this.handles.notices.onTargetDeleted('conversation');
         if (alsoClearMemory) {
           try {
             await clearMemory(signal);
@@ -381,13 +382,16 @@ export class DlConversationSidebar extends LightElement {
             id: 'conversationSidebar.deleteFailed',
           }),
         });
-      } else if (wasActive) {
-        this.routes?.afterDeleting();
-        const fallback = this.handles.conversations.fallbackConversationId;
-        await webRouter.navigate(
-          fallback ? conversationRoute(fallback) : newChatRoute(),
-          {replace: true, bypassGuard: true},
-        );
+      } else {
+        this.handles.notices.onTargetDeleted('conversation', [conversationId]);
+        if (wasActive) {
+          this.routes?.afterDeleting();
+          const fallback = this.handles.conversations.fallbackConversationId;
+          await webRouter.navigate(
+            fallback ? conversationRoute(fallback) : newChatRoute(),
+            {replace: true, bypassGuard: true},
+          );
+        }
       }
     } finally {
       this.#holdNavigation(false);
@@ -499,6 +503,7 @@ export class DlConversationSidebar extends LightElement {
       if (signal.aborted) return;
       deletedCount = deletedIds.length;
       failedCount = failedIds.length;
+      if (deletedCount > 0) this.handles.notices.onTargetDeleted('conversation', deletedIds);
       activeDeleted = currentActiveId !== null && deletedIds.includes(currentActiveId);
       if (activeDeleted) {
         this.routes?.afterDeleting();
