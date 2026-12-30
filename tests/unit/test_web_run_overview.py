@@ -35,7 +35,7 @@ _KIND_ZERO = {
     "instruction": 0,
     "delivery": 0,
 }
-_MARK_ZERO = {"failed": 0, "degraded": 0, "repeated": 0, "redirect": 0}
+_MARK_ZERO = {"failed": 0, "degraded": 0, "repeated": 0, "redirect": 0, "review": 0}
 
 
 def _at(seconds: float) -> str:
@@ -223,7 +223,7 @@ async def test_overview_states_the_whole_run_in_one_payload(
                 "delivery": 3,
             },
             "decisions": 12,
-            "marks": {"failed": 3, "degraded": 2, "repeated": 5, "redirect": 2},
+            "marks": {"failed": 3, "degraded": 2, "repeated": 5, "redirect": 2, "review": 0},
             "tool_time_ms": 412_345,
         },
         "agents": [
@@ -233,7 +233,7 @@ async def test_overview_states_the_whole_run_in_one_payload(
                 "order": 0,
                 "steps": 120,
                 "tool_calls": 40,
-                "marks": {"failed": 1, "degraded": 0, "repeated": 2, "redirect": 1},
+                "marks": {"failed": 1, "degraded": 0, "repeated": 2, "redirect": 1, "review": 0},
                 "tool_time_ms": 12_345,
                 "first_at": _at(0),
                 "last_at": _at(9),
@@ -244,7 +244,7 @@ async def test_overview_states_the_whole_run_in_one_payload(
                 "order": 1,
                 "steps": 0,
                 "tool_calls": 0,
-                "marks": {"failed": 0, "degraded": 0, "repeated": 0, "redirect": 0},
+                "marks": {"failed": 0, "degraded": 0, "repeated": 0, "redirect": 0, "review": 0},
                 "tool_time_ms": 0,
                 "first_at": None,
                 "last_at": None,

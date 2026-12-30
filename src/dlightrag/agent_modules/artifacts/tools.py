@@ -432,7 +432,7 @@ def attach_artifact_tool(
                 )
                 effects = _with_written(effects, reading.written)
                 if reading.refusal:
-                    return ToolResult.text(reading.refusal, is_error=True, effects=effects)
+                    return _review_return(reading.refusal, effects)
                 read_note = reading.note
         for relative, digest in attachment.files.items():
             resource_id, skill = artifact_resource_id(relative), attested.get(relative)
@@ -496,6 +496,11 @@ def attach_artifact_tool(
         )
 
     return attach_artifact_declaration().bind(execute)
+
+
+def _review_return(message: str, effects: ToolEffects) -> ToolResult:
+    """Return a structured reader rejection so trace views classify it as ``review``, not failure."""
+    return ToolResult.text(message, is_error=True, effects=effects, facts={"review_returned": True})
 
 
 def _with_written(effects: ToolEffects, written: tuple[AgentspacePathFact, ...]) -> ToolEffects:

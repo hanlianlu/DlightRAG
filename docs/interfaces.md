@@ -780,7 +780,7 @@ All of these are owner-scoped: an unknown or foreign Run is 404.
   `name`/`subject`/`outcome`/`duration_ms`, `sequence`, `excerpt` and `marks`.
   `Cache-Control: private, no-store`; 422 for a cursor the route did not give.
 - **Overview.** `GET .../overview`: `{run_id, totals: {steps, kinds: {thinking, tool, say,
-  answer, instruction, delivery}, decisions, marks: {failed, degraded, repeated, redirect},
+  answer, instruction, delivery}, decisions, marks: {failed, degraded, repeated, redirect, review},
   tool_time_ms}, agents: [{agent, label, order, steps, tool_calls, marks, tool_time_ms, first_at,
   last_at}], findings: [{agent, sequence, kind, at, name, subject, outcome, marks, excerpt}],
   findings_total, usage}`. Counts cover the whole Run. `findings` are the marked and delivery

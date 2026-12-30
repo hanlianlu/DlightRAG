@@ -67,6 +67,63 @@ def test_a_failed_degraded_repeated_call_and_a_redirect_are_the_four_decisions()
     assert marks[(steps[5].agent, steps[5].sequence)] == ("redirect",)
 
 
+def test_review_returned_marks_step_as_review_instead_of_failed() -> None:
+    first_review = RunTimelineStep(
+        agent="main",
+        agent_label="main",
+        agent_order=0,
+        session_id="main",
+        sequence=10,
+        instant=_step(second=0).instant,
+        at=_step(second=0).at,
+        kind="tool",
+        name="attach_artifact",
+        subject="report.html",
+        call_fingerprint="fp-attach-report",
+        outcome="failed",
+        failed=True,
+        review_returned=True,
+    )
+    second_review = RunTimelineStep(
+        agent="main",
+        agent_label="main",
+        agent_order=0,
+        session_id="main",
+        sequence=11,
+        instant=_step(second=1).instant,
+        at=_step(second=1).at,
+        kind="tool",
+        name="attach_artifact",
+        subject="report.html",
+        call_fingerprint="fp-attach-report",
+        outcome="failed",
+        failed=True,
+        review_returned=True,
+    )
+    final_attach = RunTimelineStep(
+        agent="main",
+        agent_label="main",
+        agent_order=0,
+        session_id="main",
+        sequence=12,
+        instant=_step(second=2).instant,
+        at=_step(second=2).at,
+        kind="tool",
+        name="attach_artifact",
+        subject="report.html",
+        call_fingerprint="fp-attach-report",
+        outcome="succeeded",
+        failed=False,
+        review_returned=False,
+    )
+
+    marks = decision_marks([first_review, second_review, final_attach])
+
+    assert marks[("main", 10)] == ("review",)
+    assert marks[("main", 11)] == ("review",)
+    assert ("main", 12) not in marks
+
+
 def test_one_step_can_carry_more_than_one_decision_in_a_stated_order() -> None:
     steps = [
         _step(second=0, name="search_web", subject="query", degraded=True),

@@ -632,13 +632,25 @@ def _check_chart(report: _Report, chart: _Chart) -> None:
     spec = chart.spec
     unknown = sorted(
         set(spec)
-        - {"option", "filters", "unfiltered", "aspect", "minHeight", "orient", "tips", "digits"}
+        - {
+            "option",
+            "filters",
+            "unfiltered",
+            "aspect",
+            "minHeight",
+            "orient",
+            "tips",
+            "digits",
+            "allPoints",
+        }
     )
     if unknown:
         report.warn(
             f"{name}: unknown key {', '.join(map(repr, unknown))}; the block takes option, "
-            "filters, unfiltered, aspect, minHeight, orient, tips and digits"
+            "filters, unfiltered, aspect, minHeight, orient, tips, digits and allPoints"
         )
+    if "allPoints" in spec and not isinstance(spec["allPoints"], bool):
+        report.error(f'{name}: "allPoints" must be a boolean')
     filters = spec.get("filters", [])
     if not isinstance(filters, list) or not all(isinstance(f, str) for f in filters):
         report.error(f'{name}: "filters" must be a list of slicer ids')

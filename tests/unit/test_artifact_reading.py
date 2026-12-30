@@ -129,6 +129,7 @@ async def test_the_first_attach_of_a_sealed_page_is_stopped_by_what_a_second_rea
     )
 
     assert result.is_error and result.details is None
+    assert result.facts == {"review_returned": True}
     assert not any(update.details for update in updates)  # no file is recorded as attached
     for words in (*_QUOTING.values(), "The price is too high. Sell.", "reads it once more"):
         assert words in result.text_content

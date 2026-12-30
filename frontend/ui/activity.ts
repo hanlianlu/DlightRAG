@@ -895,7 +895,11 @@ export class DlActivity extends LightElement {
     }
     const state = step.state === 'running'
       ? msg('Running', {id: 'agentSession.state.running'})
-      : step.state === 'failed' ? msg('Failed', {id: 'agentSession.state.failed'}) : '';
+      : step.state === 'review'
+        ? msg('Review', {id: 'tracesPanel.markReview'})
+        : step.state === 'failed'
+          ? msg('Failed', {id: 'agentSession.state.failed'})
+          : '';
     const runningSince = step.state === 'running' ? projection.runningToolStarts.get(step.key) : undefined;
     const duration = runningSince !== undefined ? '' : toolTime(step.durationMs, step.state === 'running');
     const ratio = waterfallRatio(step.durationMs, maxDuration);
@@ -927,7 +931,13 @@ export class DlActivity extends LightElement {
       </span>
       ${step.excerpt ? html`<span class="dl-note ${styles.excerpt}">${step.excerpt}</span>` : nothing}
     `;
-    const tone = step.state === 'running' ? styles.stepRunning : step.state === 'failed' ? styles.stepFailed : '';
+    const tone = step.state === 'running'
+      ? styles.stepRunning
+      : step.state === 'review'
+        ? styles.stepReview
+        : step.state === 'failed'
+          ? styles.stepFailed
+          : '';
     const callId = step.key.startsWith('tool:') && !/^\d+\.\d+$/.test(step.key.slice(5))
       ? step.key.slice(5)
       : undefined;

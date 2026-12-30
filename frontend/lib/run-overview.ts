@@ -46,8 +46,8 @@ export const KIND_ORDER: readonly TimelineKind[] = [
 ];
 
 /** The marks in the order the attention list ranks them: what failed first, then what degraded, then
- *  what the Run had to correct, then the calls it repeated. Lower ranks sort first. */
-export const SEVERITY_ORDER: readonly DecisionMark[] = ['failed', 'degraded', 'redirect', 'repeated'];
+ *  an independent review return, then what the Run had to correct, then the calls it repeated. Lower ranks sort first. */
+export const SEVERITY_ORDER: readonly DecisionMark[] = ['failed', 'degraded', 'review', 'redirect', 'repeated'];
 
 /** The rank a finding sorts by; a delivery step holds no mark and ranks after every marked step. */
 export function severityRank(finding: Pick<RunFinding, 'marks'>): number {
@@ -209,7 +209,7 @@ export interface RunLedgerRow {
   readonly order: number;
 }
 
-const ZERO_MARKS: RunMarkCounts = {failed: 0, degraded: 0, repeated: 0, redirect: 0};
+const ZERO_MARKS: RunMarkCounts = {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0};
 
 /** The roster row that stands for an agent, if the roster page holds it. */
 function rosterRowFor(
@@ -343,7 +343,7 @@ function rosterOnlyRow(
 
 /** How many marks a mark-count set holds. */
 function markTotal(marks: RunMarkCounts): number {
-  return marks.failed + marks.degraded + marks.repeated + marks.redirect;
+  return marks.failed + marks.degraded + marks.repeated + marks.redirect + marks.review;
 }
 
 /** One decision dot of a lane: where on the lane, and which mark it states. */
@@ -388,8 +388,9 @@ export function laneGeometry(row: RunLedgerRow, range: TimeRange | null): LaneGe
 }
 
 /** The findings in the order the attention list reads them: severity first (failed, degraded,
- *  redirected, repeated, then a delivery step), then the moment they happened. A finding with no
- *  instant sorts last within its rank; the sort is stable, so the wire's merge order survives a tie. */
+ *  review, redirected, repeated, then a delivery step), then the moment they happened. A finding
+ *  with no instant sorts last within its rank; the sort is stable, so the wire's merge order
+ *  survives a tie. */
 export function findingsForDisplay(overview: RunOverview | null): readonly RunFinding[] {
   if (overview === null) return [];
   return [...overview.findings].sort((one, other) => {
@@ -405,6 +406,7 @@ export function findingsForDisplay(overview: RunOverview | null): readonly RunFi
 interface AttentionCounts {
   readonly failed: number;
   readonly degraded: number;
+  readonly review: number;
   readonly redirect: number;
   readonly repeated: number;
   /** How many delivery checks the Run stated, from the Run's own kind totals. */
@@ -421,7 +423,7 @@ export interface AttentionSummary {
 }
 
 const NO_ATTENTION: AttentionSummary = {
-  counts: {failed: 0, degraded: 0, redirect: 0, repeated: 0, delivery: 0},
+  counts: {failed: 0, degraded: 0, review: 0, redirect: 0, repeated: 0, delivery: 0},
   findings: [],
   total: 0,
   truncated: 0,
@@ -438,6 +440,7 @@ export function attentionSummary(overview: RunOverview | null): AttentionSummary
     counts: {
       failed: marks.failed,
       degraded: marks.degraded,
+      review: marks.review,
       redirect: marks.redirect,
       repeated: marks.repeated,
       delivery: overview.totals.kinds.delivery,

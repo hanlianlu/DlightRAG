@@ -5271,3 +5271,87 @@ async def test_same_turn_guard_still_refuses_verbatim_replay_reversed_order_and_
         if isinstance(e, ToolResultMessageEntry) and e.result.outcome == "repeated_call"
     ]
     assert refused_ids == ["b-2", "b-3", "b-5", "s-2", "b-7", "b-8"]
+
+
+async def test_loop_guard_allows_reattach_after_structured_review_return_without_mutation() -> None:
+    """A reader review return (`facts.review_returned=True`) must not block the follow-up attach."""
+
+    class _Args(BaseModel):
+        path: str
+
+    async def _attach(args: BaseModel, ctx: Any) -> ToolResult:
+        del args, ctx
+        return ToolResult.text("published")
+
+    attach_tool = AgentTool(
+        name="attach_artifact",
+        description="attach",
+        input_model=_Args,
+        execute=_attach,
+        read_only=False,
+        repeat_guard="failed_until_mutation",
+    )
+
+    class _ReviewThenPublishEffects(_Effects):
+        def __init__(self, turns: list[Any]) -> None:
+            super().__init__(turns)
+            self.calls = 0
+
+        async def execute_tool(
+            self,
+            context: RuntimeContext,
+            item: Any,
+            arguments: Mapping[str, Any],
+            attempt_id: AttemptId,
+            emit_ephemeral: Any,
+            in_source_order: SourceOrder,
+        ) -> ToolEffectResult[dict[str, Any]]:
+            del context, arguments, attempt_id, emit_ephemeral, in_source_order
+            self.calls += 1
+            if self.calls == 1:
+                return ToolEffectResult(
+                    result=ToolResultEntry.text(
+                        tool_name=item.tool_name,
+                        call_id=item.call_id,
+                        outcome="failed",
+                        text="attach_artifact published nothing. Readers found issues.",
+                        facts={"review_returned": True},
+                    ),
+                    host_delta=None,
+                )
+            return ToolEffectResult(
+                result=ToolResultEntry.text(
+                    tool_name=item.tool_name,
+                    call_id=item.call_id,
+                    outcome="succeeded",
+                    text="attached",
+                ),
+                host_delta=None,
+            )
+
+    turns = [
+        _assistant(ToolCall("a-1", "attach_artifact", {"path": "report.html"})),
+        _assistant(ToolCall("a-2", "attach_artifact", {"path": "report.html"})),
+        _assistant(text="published"),
+    ]
+    effects = _ReviewThenPublishEffects(turns)
+    store = MemoryAgentSessionRepository[dict[str, Any]]()
+    runtime = _runtime(store, effects, attach_tool)
+    session_id = SessionId.new()
+    accepted = await runtime.accept(
+        session_id=session_id,
+        lane_id=LaneId.main(),
+        idempotency_key="review-return-reattach",
+        content="publish",
+        plan=_plan(attach_tool),
+    )
+
+    final = await runtime.drive(session_id=session_id, operation_id=accepted.operation_id)
+    assert isinstance(final.state, OperationCompleted)
+    assert effects.calls == 2
+    outcomes = [
+        (e.result.call_id, e.result.outcome)
+        for e in (await store.load(session_id)).entries
+        if isinstance(e, ToolResultMessageEntry)
+    ]
+    assert outcomes == [("a-1", "failed"), ("a-2", "succeeded")]

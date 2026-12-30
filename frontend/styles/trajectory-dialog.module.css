@@ -221,6 +221,10 @@
     background: var(--color-danger);
   }
 
+  .stepDot[data-state='review'] {
+    background: var(--color-accent-indicator);
+  }
+
   .stepDot[data-state='compaction'],
   .stepDot[data-state='brief'] {
     background: var(--color-accent-text);

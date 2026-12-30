@@ -788,7 +788,7 @@ export class DlRunOverview extends LightElement {
           </span>
           <span>${clean
             ? msg(QUALITY_CLEAN.source, {id: QUALITY_CLEAN.id})
-            : msg(str`${total} details were recorded during the Run (retries, degraded searches, or delivery notes).`, {id: 'runOverview.qualityNoted'})}</span>
+            : msg(str`${total} details were recorded during the Run (retries, reviews, degraded searches, or delivery notes).`, {id: 'runOverview.qualityNoted'})}</span>
         </p>
         ${clean ? nothing : html`
           ${hasCounts ? html`

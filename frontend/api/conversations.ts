@@ -396,6 +396,7 @@ const activityMessage = v.pipe(
     tool_call_id: v.optional(v.string()),
     name: v.optional(v.string()),
     is_error: v.optional(v.boolean()),
+    facts: v.optional(v.nullable(v.record(v.string(), v.unknown()))),
     /** Which agent of the Run the message came from, when a search spanned more than one. The wire
      *  says this three ways; `ActivityMessage` states it as one value, decided in the mapper. */
     agent: v.optional(v.nullable(v.string())),
@@ -429,6 +430,7 @@ const activityMessage = v.pipe(
     toolCallId: w.tool_call_id ?? '',
     name: w.name ?? '',
     isError: w.is_error ?? false,
+    ...(w.facts?.review_returned === true ? {reviewReturned: true} : {}),
     at: w.at ?? null,
     reasoning: w.reasoning ?? '',
     ...(w.usage ? {usage: w.usage} : {}),
@@ -473,15 +475,15 @@ export type ActivityPage = Omit<v.InferOutput<typeof activityPage>, 'messages' |
   counts?: ActivityPageCounts | null;
 };
 /** One mechanical decision the Run states about a step, as the server judges it. */
-const decisionMark = v.picklist(['failed', 'degraded', 'repeated', 'redirect']);
+const decisionMark = v.picklist(['failed', 'degraded', 'repeated', 'redirect', 'review']);
 export type DecisionMark = v.InferOutput<typeof decisionMark>;
 
 /** The kinds a Run-timeline step can be; a page and the step-detail read state the same set. */
 const TIMELINE_KINDS = ['thinking', 'say', 'tool', 'answer', 'instruction', 'delivery'] as const;
 export type TimelineKind = (typeof TIMELINE_KINDS)[number];
 
-/** How many steps of a Run state each mechanical decision, keyed by the four marks. The keys are
- *  always present, because a Run that states no mark states four zeroes rather than a narrower
+/** How many steps of a Run state each mechanical decision, keyed by the five marks. The keys are
+ *  always present, because a Run that states no mark states five zeroes rather than a narrower
  *  object a row would have to guess at. */
 const runMarkCounts = v.pipe(
   v.object({
@@ -489,12 +491,14 @@ const runMarkCounts = v.pipe(
     degraded: v.optional(v.number(), 0),
     repeated: v.optional(v.number(), 0),
     redirect: v.optional(v.number(), 0),
+    review: v.optional(v.number(), 0),
   }),
   v.transform((w) => ({
     failed: w.failed,
     degraded: w.degraded,
     repeated: w.repeated,
     redirect: w.redirect,
+    review: w.review,
   })),
 );
 export type RunMarkCounts = v.InferOutput<typeof runMarkCounts>;
@@ -555,7 +559,7 @@ const runAgentRollup = v.pipe(
     order: w.order,
     steps: w.steps,
     toolCalls: w.tool_calls,
-    marks: w.marks ?? {failed: 0, degraded: 0, repeated: 0, redirect: 0},
+    marks: w.marks ?? {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0},
     toolTimeMs: w.tool_time_ms,
     firstAt: w.first_at,
     lastAt: w.last_at,
@@ -617,7 +621,7 @@ const runOverview = v.pipe(
       steps: w.totals.steps,
       kinds: w.totals.kinds ?? {thinking: 0, tool: 0, say: 0, answer: 0, instruction: 0, delivery: 0},
       decisions: w.totals.decisions,
-      marks: w.totals.marks ?? {failed: 0, degraded: 0, repeated: 0, redirect: 0},
+      marks: w.totals.marks ?? {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0},
       toolTimeMs: w.totals.tool_time_ms,
     },
     agents: w.agents,

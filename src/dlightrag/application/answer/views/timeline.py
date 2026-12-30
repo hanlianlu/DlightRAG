@@ -165,6 +165,7 @@ class RunTimelineStep:
     duration_ms: int | None = None
     failed: bool = False
     degraded: bool = False
+    review_returned: bool = False
     content: str = ""
     call_fingerprint: str | None = None
 
@@ -349,6 +350,7 @@ def merge_steps(
                     duration_ms=duration_ms if tool else None,
                     failed=bool(row.get("failed")) if tool else False,
                     degraded=bool(row.get("degraded")) if tool else False,
+                    review_returned=bool(row.get("review_returned")) if tool else False,
                     call_fingerprint=call_fingerprint if tool else None,
                 )
             )
@@ -466,14 +468,15 @@ def decision_marks(
 ) -> dict[tuple[str, int], tuple[str, ...]]:
     """What the whole Run's steps state about its mechanical decisions, keyed by ``(agent, sequence)``.
 
-    A step may carry more than one mark: a failed call that also repeats one is both. The four
+    A step may carry more than one mark: a failed call that also repeats one is both. The five
     signals are the ones that are mechanical — nothing here guesses at intent:
 
-    ① ``failed``: the call's outcome is failed.
-    ② ``degraded``: the facts say the search degraded, or name an empty provider.
-    ③ ``repeated``: the same agent invokes the same tool with identical arguments again without an
+    ① ``failed``: the call's outcome is failed (excluding structured reader review returns).
+    ② ``review``: an independent artifact reader returned the draft for revision before publication.
+    ③ ``degraded``: the facts say the search degraded, or name an empty provider.
+    ④ ``repeated``: the same agent invokes the same tool with identical arguments again without an
        intervening workspace mutation (only the 2nd and subsequent calls carry the mark).
-    ④ ``redirect``: after a Child answered, the main agent's next call looks at something it has
+    ⑤ ``redirect``: after a Child answered, the main agent's next call looks at something it has
        not looked at before. Only steps the main agent has already acted on can be redirected
        from, so the first main call after a Child's answer never marks one.
     """
@@ -492,7 +495,9 @@ def decision_marks(
         # here without stating or clearing anything, and no mark is ever keyed to it.
         if step.kind == "thinking":
             continue
-        if step.kind == "tool" and step.failed:
+        if step.kind == "tool" and step.review_returned:
+            mark(step, "review")
+        elif step.kind == "tool" and step.failed:
             mark(step, "failed")
         if step.kind == "tool" and step.degraded:
             mark(step, "degraded")
@@ -501,7 +506,7 @@ def decision_marks(
         if step.kind == "tool":
             agent_seen = seen_by_agent.setdefault(step.agent, set())
             is_repeat = identity is not None and identity in agent_seen
-            if is_repeat:
+            if is_repeat and not step.review_returned:
                 mark(step, "repeated")
             tool_name = (step.name or "").lower()
             if tool_name in _STATE_MUTATING_TOOLS or (
@@ -511,7 +516,13 @@ def decision_marks(
                 # reads or verification re-runs operate on new state rather than repeating old work.
                 agent_seen.clear()
             if identity is not None:
-                agent_seen.add(identity)
+                if step.review_returned:
+                    # A reader review return invites a follow-up publication attempt on the same
+                    # artifact path (including a subsequent reader pass after read-only checks), so
+                    # it never causes the next call to be flagged as a mechanical repeat.
+                    agent_seen.discard(identity)
+                else:
+                    agent_seen.add(identity)
 
         if step.kind == "answer" and step.agent != MAIN_AGENT:
             # A Child's conclusion is what the main agent may react to; the main agent's own answer

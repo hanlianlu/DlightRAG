@@ -489,6 +489,9 @@ SELECT e.session_id,
             THEN coalesce(e.payload_json->'facts'->'degraded' = 'true'::jsonb, FALSE)
                  OR coalesce(e.payload_json->'facts'->>'provider' = '', FALSE)
             ELSE FALSE END AS degraded,
+       CASE WHEN jsonb_typeof(e.payload_json->'facts') = 'object'
+            THEN coalesce(e.payload_json->'facts'->'review_returned' = 'true'::jsonb, FALSE)
+            ELSE FALSE END AS review_returned,
        -- The ids an Assistant entry names, which is how a Tool result finds the clock its call
        -- started at, plus a canonical argument digest per call so repeat detection compares true
        -- invocation identity rather than truncated display labels (no raw argument text travels).
@@ -594,6 +597,10 @@ SELECT coalesce(sum(
        count(*) FILTER (
            WHERE entry_type = 'tool_result'
              AND coalesce(payload_json->>'outcome', 'failed') <> 'succeeded'
+             AND NOT (
+                 jsonb_typeof(payload_json->'facts') = 'object'
+                 AND coalesce(payload_json->'facts'->'review_returned' = 'true'::jsonb, FALSE)
+             )
        ) AS failed_results,
        count(*) FILTER (WHERE entry_type = 'tool_result') AS tool_results,
        count(*) FILTER (WHERE entry_type = 'compaction') AS compaction,
@@ -655,6 +662,10 @@ FROM dlightrag_agent_session_entries
 WHERE owner_id = $1 AND run_id = $2 AND session_id = $3
   AND entry_type = 'tool_result'
   AND coalesce(payload_json->>'outcome', 'failed') <> 'succeeded'
+  AND NOT (
+      jsonb_typeof(payload_json->'facts') = 'object'
+      AND coalesce(payload_json->'facts'->'review_returned' = 'true'::jsonb, FALSE)
+  )
   AND ($4::bigint IS NULL OR sequence < $4)
   AND ($5::bigint IS NULL OR sequence > $5)
 ORDER BY CASE WHEN $5::bigint IS NULL THEN sequence ELSE -sequence END DESC

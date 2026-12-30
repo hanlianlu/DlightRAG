@@ -880,12 +880,14 @@ export class DlTrajectoryDialog extends LightElement {
           <div class=${styles.detailBadges}>
             ${entry.meta?.turn ? html`<span class="dl-tag ${styles.monoTag}">${msg(str`Turn ${entry.meta.turn}`, {id: 'activity.turn'})}</span>` : nothing}
             ${entry.meta?.toolName ? html`<span class="dl-tag ${styles.monoTag}">${entry.meta.toolName}</span>` : nothing}
-            <span class="dl-tag" data-tone=${step.state === 'failed' ? 'alert' : step.state === 'running' ? 'action' : 'active'}>
+            <span class="dl-tag" data-tone=${step.state === 'failed' ? 'alert' : step.state === 'running' || step.state === 'review' ? 'action' : 'active'}>
               ${step.state === 'failed'
                 ? msg('Failed', {id: 'agentSession.state.failed'})
-                : step.state === 'running'
-                  ? msg('Running', {id: 'agentSession.state.running'})
-                  : msg('Done', {id: 'agentSession.state.done'})}
+                : step.state === 'review'
+                  ? msg('Review', {id: 'tracesPanel.markReview'})
+                  : step.state === 'running'
+                    ? msg('Running', {id: 'agentSession.state.running'})
+                    : msg('Done', {id: 'agentSession.state.done'})}
             </span>
             ${runningSince !== undefined
               ? html`<span class="dl-tag ${styles.monoTag}"><dl-live-elapsed mode="tool" .since=${runningSince} .live=${true}></dl-live-elapsed></span>`

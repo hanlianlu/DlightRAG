@@ -32,6 +32,7 @@ import time
 import zipfile
 from collections.abc import Container
 from dataclasses import dataclass, replace
+from html.parser import HTMLParser
 from importlib.metadata import PackageNotFoundError, version
 from itertools import groupby
 from pathlib import Path
@@ -39,6 +40,7 @@ from threading import Event
 from types import ModuleType
 
 import openpyxl
+from bs4 import UnicodeDammit
 from markdown_it import MarkdownIt
 from openpyxl.utils import get_column_letter
 
@@ -72,6 +74,19 @@ _REPORT_CHART = re.compile(
 )
 #: The rows a chart is told in at the most: of a longer one, a price a week for years, one in so many and the last.
 _CHART_ROWS = 24
+#: Complete partitions (such as a probability distribution histogram) keep every bin up to this cap.
+_CHART_ALL_ROWS = 100
+#: HTML void elements that carry no closing tag, for stripping interactive-only `data-ui-chrome` blocks.
+_HTML_VOID_TAGS = frozenset(
+    "area base br col embed hr img input link meta param source track wbr".split()
+)
+#: HTML5 block tags whose start tag implicitly closes an open `<p>`.
+_HTML_P_CLOSING_TAGS = frozenset(
+    (
+        "address article aside blockquote details dialog dd div dl dt fieldset figcaption figure "
+        "footer form h1 h2 h3 h4 h5 h6 header hgroup hr li main nav ol p pre section table ul"
+    ).split()
+)
 #: One conversion's budget, shared across preflight, candidate and (at most one)
 #: fallback. It is an adoption/start-work deadline, not a native thread kill.
 MAX_CONVERSION_SECONDS = 120.0
@@ -268,11 +283,117 @@ def _convert_sync(
         return _convert_anydoc(content, route, budget, charset)
     if route.mimetype == "text/html":
         content = _INLINE_XBRL_HEADER.sub(b"", content)
+        content, charset = _strip_ui_chrome(content, charset)
         content = _REPORT_CHART.sub(_chart_table, content)
     budget.check()
     result = _convert_markitdown(content, route, charset)
     budget.check()
     return result
+
+
+class _UiChromeStripper(HTMLParser):
+    """Remove elements marked `data-ui-chrome` (interactive click hints) from HTML text extraction."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: list[str] = []
+        self.stripped = False
+        self._skip_stack: list[str] = []
+
+    def _unwind_implicit_p(self, tag_lower: str) -> None:
+        if self._skip_stack and self._skip_stack[-1] == "p" and tag_lower in _HTML_P_CLOSING_TAGS:
+            self._skip_stack.pop()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        self._unwind_implicit_p(tag_lower)
+        if self._skip_stack:
+            if tag_lower not in _HTML_VOID_TAGS:
+                self._skip_stack.append(tag_lower)
+            return
+        if any(name.lower() == "data-ui-chrome" for name, _ in attrs):
+            self.stripped = True
+            if tag_lower not in _HTML_VOID_TAGS:
+                self._skip_stack.append(tag_lower)
+            return
+        raw = self.get_starttag_text()
+        if raw is not None:
+            self.parts.append(raw)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        self._unwind_implicit_p(tag_lower)
+        if self._skip_stack:
+            return
+        if any(name.lower() == "data-ui-chrome" for name, _ in attrs):
+            self.stripped = True
+            return
+        raw = self.get_starttag_text()
+        if raw is not None:
+            self.parts.append(raw)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if self._skip_stack:
+            for depth in range(len(self._skip_stack) - 1, -1, -1):
+                if self._skip_stack[depth] == tag_lower:
+                    del self._skip_stack[depth:]
+                    return
+            return
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_stack:
+            self.parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if not self._skip_stack:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self._skip_stack:
+            self.parts.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        if not self._skip_stack:
+            self.parts.append(f"<!--{data}-->")
+
+    def handle_decl(self, decl: str) -> None:
+        if not self._skip_stack:
+            self.parts.append(f"<!{decl}>")
+
+    def handle_pi(self, data: str) -> None:
+        if not self._skip_stack:
+            self.parts.append(f"<?{data}>")
+
+    def unknown_decl(self, data: str) -> None:
+        if not self._skip_stack:
+            head = data.lstrip().split("[", 1)[0].split(None, 1)[0].lower() if data.strip() else ""
+            close = "]>" if head in {"if", "else", "endif"} else "]]>"
+            self.parts.append(f"<![{data}{close}")
+
+
+def _decode_html_markup(content: bytes, charset: str | None) -> str:
+    if charset is not None:
+        return content.decode(charset, errors="replace")
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        return UnicodeDammit(content, is_html=True).unicode_markup or content.decode(
+            "utf-8", errors="replace"
+        )
+
+
+def _strip_ui_chrome(content: bytes, charset: str | None) -> tuple[bytes, str | None]:
+    """Drop interactive-only `data-ui-chrome` elements before HTML-to-Markdown conversion."""
+    if b"data-ui-chrome" not in content.lower():
+        return content, charset
+    stripper = _UiChromeStripper()
+    stripper.feed(_decode_html_markup(content, charset))
+    stripper.close()
+    if not stripper.stripped:
+        return content, charset
+    return "".join(stripper.parts).encode("utf-8"), "utf-8"
 
 
 def _chart_table(chart: re.Match[bytes]) -> bytes:
@@ -284,7 +405,8 @@ def _chart_table(chart: re.Match[bytes]) -> bytes:
         points = [(str(at), dict(shown)) for at, *shown in data.get("tips") or ()]
     except KeyError, TypeError, ValueError, AttributeError:
         return b""
-    step = -(-len(points) // _CHART_ROWS) or 1
+    limit = _CHART_ALL_ROWS if data.get("allPoints") is True else _CHART_ROWS
+    step = -(-len(points) // limit) or 1
     kept = points[::-step][::-1]
     names = list(dict.fromkeys(name for _, shown in kept for name in shown))
     rows = [["", *names], *([at, *(shown.get(name, "") for name in names)] for at, shown in kept)]

@@ -581,7 +581,7 @@ it('orders findings failed, degraded, redirected, repeated, delivery — and rai
   const quality = element.querySelector<HTMLElement>('[data-quality]')!;
   expect(quality.getAttribute('data-quality-state')).to.equal('noted');
   expect(text(quality.querySelector<HTMLElement>('[data-quality-line]')!)).to.equal(
-    '5 details were recorded during the Run (retries, degraded searches, or delivery notes).',
+    '5 details were recorded during the Run (retries, reviews, degraded searches, or delivery notes).',
   );
 
   expect(findingRows(element).map((row) => `${row.dataset.agent}:${row.dataset.sequence}`)).to.deep.equal([
@@ -700,7 +700,7 @@ it('draws its copy in the language showing, placeholders included', async () => 
     const qualityWords = text(element);
     expect(qualityWords).to.contain('失败 1');
     const line = text(element.querySelector<HTMLElement>('[data-quality-line]')!);
-    expect(line).to.equal('运行期间记录了 1 条细节（重试、降级或交付提示）。');
+    expect(line).to.equal('运行期间记录了 1 条细节（重试、复审打回、降级或交付提示）。');
 
     await openTab(element, 'summary');
     const summaryWords = text(element);
@@ -764,4 +764,41 @@ it('draws an empty Run without inventing numbers', async () => {
   await openTab(element, 'summary');
   expect(element.querySelectorAll('[data-bar-segment]').length).to.equal(0);
   expect(text(element.querySelector<HTMLElement>('[data-composition-empty]')!)).to.equal('No steps yet.');
+});
+
+it('renders independent reader review returns as Review without alert failure tone', async () => {
+  const wire = overviewWire({
+    totals: {
+      steps: 4,
+      kinds: {thinking: 0, tool: 3, say: 0, answer: 1, instruction: 0, delivery: 0},
+      decisions: 2,
+      marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 2},
+      tool_time_ms: 0,
+    },
+    findings: [
+      {
+        agent: 'main', sequence: 10, kind: 'tool', at: '2026-10-05T12:00:10Z', name: 'attach_artifact',
+        subject: 'report.html', outcome: 'failed', marks: ['review'],
+        excerpt: 'attach_artifact published nothing. Readers who had no part in this work read the page.',
+      },
+      {
+        agent: 'main', sequence: 14, kind: 'tool', at: '2026-10-05T12:00:20Z', name: 'attach_artifact',
+        subject: 'report.html', outcome: 'failed', marks: ['review'],
+        excerpt: 'attach_artifact published nothing. This is the last reading.',
+      },
+    ],
+    findings_total: 2,
+  });
+  const element = await mount(await readOverview(wire), {
+    run: run(),
+    lead: listed('main', {status: 'succeeded'}),
+    entries: [],
+  });
+  const countPill = element.querySelector<HTMLElement>('[data-quality-count]')!;
+  expect(countPill.textContent!.trim()).to.equal('2');
+  expect(countPill.getAttribute('data-tone'), 'review returns do not raise red failure alert').to.equal(null);
+  await openTab(element, 'quality');
+  expect(element.querySelector('[data-count-mark="review"]')?.textContent?.trim()).to.equal('Review 2');
+  expect(element.querySelector('[data-count-mark="failed"]') === null).to.equal(true);
+  expect(element.querySelector('[data-run-mark="review"]')?.textContent?.trim()).to.equal('Review');
 });

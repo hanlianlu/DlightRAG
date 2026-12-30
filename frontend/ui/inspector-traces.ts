@@ -138,7 +138,8 @@ function stepToSearchMessage(step: RunStep): ActivityMessage {
     toolCalls: [],
     toolCallId: '',
     name: step.name ?? '',
-    isError: step.outcome === 'failed' || step.marks.includes('failed'),
+    isError: (step.outcome === 'failed' || step.marks.includes('failed')) && !step.marks.includes('review'),
+    reviewReturned: step.marks.includes('review'),
     at: step.at,
     reasoning: '',
   };

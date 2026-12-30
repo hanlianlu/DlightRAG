@@ -1011,7 +1011,8 @@ export class DlChatMessageList extends LightElement {
         <span class=${chatStyles.toolState}>
           ${row.state === 'running' ? html`<span class=${chatStyles.toolSpinner}></span>`
             : row.state === 'failed' ? icon('close', {size: 'xs', className: 'tool-state-icon tool-state-icon--failed'})
-              : icon('check', {size: 'xs', className: 'tool-state-icon tool-state-icon--done'})}
+              : row.state === 'review' ? icon('info', {size: 'xs', className: 'tool-state-icon tool-state-icon--review'})
+                : icon('check', {size: 'xs', className: 'tool-state-icon tool-state-icon--done'})}
         </span>
         <span class=${chatStyles.toolLabel}>${toolRowText(row)}</span>
         ${rowDuration

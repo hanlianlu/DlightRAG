@@ -109,6 +109,10 @@
     background: var(--color-danger);
   }
 
+  .stepReview::before {
+    background: var(--color-accent-indicator);
+  }
+
   .stepSummary {
     align-items: flex-start;
     border-radius: var(--radius-control);
@@ -207,6 +211,10 @@
 
   .stepFailed .excerpt {
     color: var(--color-danger);
+  }
+
+  .stepReview .excerpt {
+    color: var(--color-accent-text);
   }
 
   .full {

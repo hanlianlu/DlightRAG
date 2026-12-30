@@ -1138,6 +1138,16 @@ def test_warnings_do_not_fail_the_build_and_are_counted_in_the_summary(build) ->
     assert "2 warnings" in result.out
 
 
+def test_chart_all_points_flag_is_accepted_when_boolean_and_refused_otherwise(build) -> None:
+    ok = build(report(chart(allPoints=True)))
+    assert ok.code == 0, ok.err
+    assert ok.warnings == []
+
+    bad = build(report(chart(allPoints="yes")))
+    assert bad.code == 1
+    assert any("allPoints" in line for line in bad.errors), bad.err
+
+
 @pytest.mark.parametrize("name", sorted(examples()))
 def test_each_golden_example_builds_without_a_warning_and_stays_small_enough_to_read(
     build, name: str

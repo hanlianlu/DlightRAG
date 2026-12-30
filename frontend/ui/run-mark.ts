@@ -36,6 +36,10 @@ const MARK_TEXT: Record<DecisionMark, MarkCopy> = {
     label: {source: 'Redirected', id: 'tracesPanel.markRedirect'},
     aria: {source: 'The main agent changed what it looks at after a child answered.', id: 'tracesPanel.markRedirectAria'},
   },
+  review: {
+    label: {source: 'Review', id: 'tracesPanel.markReview'},
+    aria: {source: 'Independent readers returned this draft for revision.', id: 'tracesPanel.markReviewAria'},
+  },
 };
 
 /** The word a mark is called by, for a row that names it in passing rather than wearing its badge. */

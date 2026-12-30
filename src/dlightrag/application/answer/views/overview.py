@@ -20,10 +20,10 @@ from typing import Any
 
 from .timeline import TIMELINE_KINDS, AgentIdentity, RunTimelineStep
 
-MARK_KINDS: tuple[str, ...] = ("failed", "degraded", "repeated", "redirect")
+MARK_KINDS: tuple[str, ...] = ("failed", "degraded", "repeated", "redirect", "review")
 """The mechanical decisions a Run states, in the order the overview counts them.
 
-The four are the ones the merged index marks (see :func:`~.timeline.decision_marks`), and a count
+The five are the ones the merged index marks (see :func:`~.timeline.decision_marks`), and a count
 is a number of steps, never a guess at intent. The order is fixed so a mark total and the wire
 shape that carries it cannot disagree about which marks exist.
 """
@@ -132,7 +132,7 @@ def mark_counts(marks: Mapping[tuple[str, int], Sequence[str]]) -> dict[str, int
 
     ``marks`` is the merged index's ``(agent, sequence)`` mapping; a step may carry more than one
     mark, so the counts add up to more than ``decisions`` when they do. Every stated mark is
-    counted even when no mark is there, so a wire shape can state all four without inventing one.
+    counted even when no mark is there, so a wire shape can state all five without inventing one.
     """
     counts = dict.fromkeys(MARK_KINDS, 0)
     for held in marks.values():
@@ -228,11 +228,13 @@ def _finding_severity_rank(finding: RunFinding) -> int:
         return 0
     if "degraded" in marks:
         return 1
-    if finding.kind == "delivery":
+    if "review" in marks:
         return 2
-    if "redirect" in marks:
+    if finding.kind == "delivery":
         return 3
-    return 4
+    if "redirect" in marks:
+        return 4
+    return 5
 
 
 def findings_of(
@@ -246,8 +248,9 @@ def findings_of(
     warning the Run states about its own delivery, which is a finding even when nothing marks it.
     Thinking steps never appear: reasoning is how a turn was reached, not an action the Run took,
     and the Run panel does not ship reasoning to a list. When a Run exceeds ``limit``, higher
-    severity findings (failed, degraded, delivery, redirect) are retained ahead of lower-severity
-    ones while preserving merge order in the returned list; ``findings_total`` remains uncapped.
+    severity findings (failed, degraded, review, delivery, redirect) are retained ahead of
+    lower-severity ones while preserving merge order in the returned list; ``findings_total``
+    remains uncapped.
     """
     selected: list[RunFinding] = []
     for step in steps:

@@ -68,6 +68,7 @@ _STAGNATION_WINDOW_TURNS = 16
 _STAGNATION_MAX_DISTINCT_RATIO = 0.35
 
 type RefusalReason = Literal["returned", "failed", "stagnated", "cycle"]
+type _EffectiveOutcome = ToolResultOutcome | Literal["review_returned"]
 type _Signature = tuple[str, str]
 #: What one executed call was observed to return: its outcome and content.
 type _Observation = tuple[object, ...]
@@ -95,7 +96,7 @@ class _Turn:
     """One earlier Assistant turn of the operation, with what its own calls came to."""
 
     calls: tuple[ToolCall, ...]
-    outcomes: tuple[ToolResultOutcome | None, ...]
+    outcomes: tuple[_EffectiveOutcome | None, ...]
     observations: tuple[_Observation | None, ...]
     #: How long its Tools ran.
     seconds: float
@@ -196,12 +197,24 @@ def _operation_turns(ancestry: Sequence[SessionEntry]) -> list[_Turn]:
     return [_turn(assistant, results) for assistant, results in settled]
 
 
+def _effective_outcome(entry: ToolResultMessageEntry | None) -> _EffectiveOutcome | None:
+    if entry is None:
+        return None
+    if (
+        entry.result.outcome == "failed"
+        and isinstance(entry.result.facts, Mapping)
+        and entry.result.facts.get("review_returned") is True
+    ):
+        return "review_returned"
+    return entry.result.outcome
+
+
 def _turn(assistant: AssistantMessageEntry, results: Mapping[str, ToolResultMessageEntry]) -> _Turn:
     own = [results.get(call.id) for call in assistant.tool_calls]
     finished = [entry.timestamp for entry in own if entry is not None]
     return _Turn(
         calls=assistant.tool_calls,
-        outcomes=tuple(None if entry is None else entry.result.outcome for entry in own),
+        outcomes=tuple(_effective_outcome(entry) for entry in own),
         observations=tuple(None if entry is None else _observation(entry) for entry in own),
         seconds=(max(finished) - assistant.timestamp).total_seconds() if finished else 0.0,
     )
@@ -312,7 +325,7 @@ def _identical_reason(
         moved_on = False
         for prior, outcome in zip(reversed(turn.calls), reversed(turn.outcomes), strict=True):
             if _signature(prior) == signature:
-                if outcome == "repeated_call" or (
+                if outcome in ("repeated_call", "review_returned") or (
                     outcome != "failed" and guard == "failed_until_mutation"
                 ):
                     continue

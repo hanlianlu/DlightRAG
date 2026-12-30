@@ -91,19 +91,19 @@ function overview(extra: Partial<RunOverview> = {}): RunOverview {
       steps: 6,
       kinds: {thinking: 1, tool: 2, say: 1, answer: 1, instruction: 0, delivery: 1},
       decisions: 2,
-      marks: {failed: 1, degraded: 1, repeated: 1, redirect: 0},
+      marks: {failed: 1, degraded: 1, repeated: 1, redirect: 0, review: 0},
       toolTimeMs: 1200,
     },
     agents: [
       {
         agent: 'main', label: 'main', order: 0, steps: 3, toolCalls: 1,
-        marks: {failed: 1, degraded: 0, repeated: 1, redirect: 0},
+        marks: {failed: 1, degraded: 0, repeated: 1, redirect: 0, review: 0},
         toolTimeMs: 800,
         firstAt: '2026-10-05T12:00:00Z', lastAt: '2026-10-05T12:00:30Z',
       },
       {
         agent: 'child-1', label: 'Read the filing', order: 1, steps: 3, toolCalls: 1,
-        marks: {failed: 0, degraded: 1, repeated: 0, redirect: 0},
+        marks: {failed: 0, degraded: 1, repeated: 0, redirect: 0, review: 0},
         toolTimeMs: 400,
         firstAt: '2026-10-05T12:00:10Z', lastAt: '2026-10-05T12:00:50Z',
       },
@@ -145,7 +145,7 @@ test('the agent bar holds main first, then roster order, and leaves a zero-step 
       { ...overview().agents[0]!, order: 0 },
       {
         agent: 'child-2', label: 'Still starting', order: 2, steps: 0, toolCalls: 0,
-        marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0}, toolTimeMs: 0,
+        marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0}, toolTimeMs: 0,
         firstAt: null, lastAt: null,
       },
     ],
@@ -159,7 +159,7 @@ test('a Run with no steps draws no bar, in either dimension', () => {
     totals: {
       steps: 0,
       kinds: {thinking: 0, tool: 0, say: 0, answer: 0, instruction: 0, delivery: 0},
-      decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0}, toolTimeMs: 0,
+      decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0}, toolTimeMs: 0,
     },
     agents: [],
     findings: [],
@@ -209,7 +209,7 @@ test('the Run clock prefers the roster row, otherwise every agent\'s steps, and 
     totals: {
       steps: 0,
       kinds: {thinking: 0, tool: 0, say: 0, answer: 0, instruction: 0, delivery: 0},
-      decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0}, toolTimeMs: 0,
+      decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0}, toolTimeMs: 0,
     },
     agents: [], findings: [], findingsTotal: 0, usage: null,
   });
@@ -258,7 +258,7 @@ test('an agent\'s span is placed on the Run\'s clock as percentages of it', () =
   const starting = ledgerRows(overview({
     agents: [{
       agent: 'child-2', label: 'Still starting', order: 1, steps: 0, toolCalls: 0,
-      marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0}, toolTimeMs: 0,
+      marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0}, toolTimeMs: 0,
       firstAt: null, lastAt: null,
     }],
     findings: [],
@@ -285,7 +285,7 @@ test('the ledger fuses rollups with the roster: status, clock, tokens, and the r
   assert.equal(main.tokens, 1000);
   assert.equal(main.steps, 3);
   assert.equal(main.toolCalls, 1);
-  assert.deepEqual(main.marks, {failed: 1, degraded: 0, repeated: 1, redirect: 0});
+  assert.deepEqual(main.marks, {failed: 1, degraded: 0, repeated: 1, redirect: 0, review: 0});
   assert.equal(main.markTotal, 2);
   // It is still going: its span starts at its first step and ends at the render's clock.
   assert.equal(main.durationMs, NOW - Date.parse('2026-10-05T12:00:00Z'));
@@ -319,11 +319,11 @@ test('a Run with no overview still draws its main agent row from the lead, and n
   assert.deepEqual(rows.map((row) => row.agent), ['main']);
   assert.equal(rows[0]!.steps, 0);
   assert.equal(rows[0]!.status, 'running');
-  assert.deepEqual(rows[0]!.marks, {failed: 0, degraded: 0, repeated: 0, redirect: 0});
+  assert.deepEqual(rows[0]!.marks, {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0});
   assert.deepEqual(ledgerRows(null, [], null, null, NOW), []);
 });
 
-test('findings sort failed, degraded, redirected, repeated, then delivery, oldest first inside a rank', () => {
+test('findings sort failed, degraded, review, redirected, repeated, then delivery, oldest first inside a rank', () => {
   const ordered = findingsForDisplay(overview({
     findings: [
       finding({agent: 'child-1', sequence: 7, at: '2026-10-05T12:00:40Z', marks: ['repeated']}),
@@ -331,14 +331,15 @@ test('findings sort failed, degraded, redirected, repeated, then delivery, oldes
       finding({agent: 'main', sequence: 2, at: '2026-10-05T12:00:15Z', marks: ['failed']}),
       finding({agent: 'main', sequence: 3, at: '2026-10-05T12:00:05Z', marks: ['failed']}),
       finding({agent: 'main', sequence: 4, at: '2026-10-05T12:00:20Z', marks: ['degraded']}),
+      finding({agent: 'main', sequence: 6, at: '2026-10-05T12:00:22Z', marks: ['review']}),
       finding({agent: 'main', sequence: 5, at: '2026-10-05T12:00:25Z', marks: ['redirect']}),
     ],
   }));
-  assert.deepEqual(ordered.map((found) => found.sequence), [3, 2, 4, 5, 7, 5]);
-  assert.deepEqual(ordered.map(severityRank), [0, 0, 1, 2, 3, 4]);
+  assert.deepEqual(ordered.map((found) => found.sequence), [3, 2, 4, 6, 5, 7, 5]);
+  assert.deepEqual(ordered.map(severityRank), [0, 0, 1, 2, 3, 4, 5]);
   assert.deepEqual(
     ordered.map((found) => found.kind),
-    ['tool', 'tool', 'tool', 'tool', 'tool', 'delivery'],
+    ['tool', 'tool', 'tool', 'tool', 'tool', 'tool', 'delivery'],
   );
   // No instant sorts last inside its rank, and the wire order survives an equal instant.
   const undated = findingsForDisplay(overview({
@@ -353,7 +354,7 @@ test('findings sort failed, degraded, redirected, repeated, then delivery, oldes
 
 test('the attention counts are the Run\'s exact mark counts, and a capped list states its total', () => {
   const full = attentionSummary(overview());
-  assert.deepEqual(full.counts, {failed: 1, degraded: 1, repeated: 1, redirect: 0, delivery: 1});
+  assert.deepEqual(full.counts, {failed: 1, degraded: 1, review: 0, repeated: 1, redirect: 0, delivery: 1});
   assert.equal(full.findings.length, 3);
   assert.equal(full.total, 3);
   assert.equal(full.truncated, 0);
@@ -370,12 +371,12 @@ test('the attention counts are the Run\'s exact mark counts, and a capped list s
     totals: {
       steps: 0,
       kinds: {thinking: 0, tool: 0, say: 0, answer: 0, instruction: 0, delivery: 0},
-      decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0}, toolTimeMs: 0,
+      decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0}, toolTimeMs: 0,
     },
     findings: [], findingsTotal: 0,
   }));
   assert.deepEqual(empty.findings, []);
-  assert.deepEqual(empty.counts, {failed: 0, degraded: 0, repeated: 0, redirect: 0, delivery: 0});
+  assert.deepEqual(empty.counts, {failed: 0, degraded: 0, review: 0, repeated: 0, redirect: 0, delivery: 0});
   assert.deepEqual(attentionSummary(null), empty);
 });
 

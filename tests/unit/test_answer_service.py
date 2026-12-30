@@ -2890,7 +2890,13 @@ async def test_run_overview_states_the_whole_run_agents_and_findings() -> None:
         "delivery": 1,
     }
     assert overview.totals.decisions == 2
-    assert overview.totals.marks == {"failed": 1, "degraded": 0, "repeated": 1, "redirect": 0}
+    assert overview.totals.marks == {
+        "failed": 1,
+        "degraded": 0,
+        "repeated": 1,
+        "redirect": 0,
+        "review": 0,
+    }
     assert overview.totals.tool_time_ms == 3_000
     main, child = overview.agents
     assert (main.agent, main.label, main.order) == ("main", "main", 0)
@@ -2900,7 +2906,13 @@ async def test_run_overview_states_the_whole_run_agents_and_findings() -> None:
     # The roster names the child but the Run holds no step for it: an empty row, not a missing one.
     assert (child.agent, child.label, child.order) == (_CHILD_SESSION, "Look up filings", 1)
     assert (child.steps, child.tool_calls, child.tool_time_ms) == (0, 0, 0)
-    assert child.marks == {"failed": 0, "degraded": 0, "repeated": 0, "redirect": 0}
+    assert child.marks == {
+        "failed": 0,
+        "degraded": 0,
+        "repeated": 0,
+        "redirect": 0,
+        "review": 0,
+    }
     assert (child.first_at, child.last_at) == (None, None)
     # Two marked Tool steps and the delivery warning; the thinking step never appears.
     assert overview.findings_total == 3

@@ -149,7 +149,7 @@ test('a settlement without a measured duration shows none', () => {
   assert.equal(rowDurationMs(rows[0], 9999), null);
 });
 
-test('every non-succeeded outcome fails the row', () => {
+test('every non-succeeded outcome fails the row except structured review returns', () => {
   for (const outcome of ['failed', 'invalid_arguments', 'tool_contract_changed', 'outcome_unknown']) {
     const rows = applyToolEvent(
       applyToolEvent([], 'tool_start', {tool_name: 'read', call_id: 'c1'}, 1000),
@@ -159,6 +159,13 @@ test('every non-succeeded outcome fails the row', () => {
     );
     assert.equal(rows[0].state, 'failed', outcome);
   }
+  const reviewed = applyToolEvent(
+    applyToolEvent([], 'tool_start', {tool_name: 'attach_artifact', call_id: 'c2'}, 1000),
+    'tool_end',
+    {call_id: 'c2', outcome: 'failed', facts: {review_returned: true}},
+    1000,
+  );
+  assert.equal(reviewed[0].state, 'review');
 });
 
 test('a label arriving later fills a row that started unnamed', () => {

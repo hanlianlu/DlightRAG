@@ -39,6 +39,7 @@ def _row(
     call_id: str | None = None,
     tool_name: str | None = None,
     failed: bool = False,
+    review_returned: bool = False,
     degraded: bool = False,
     tool_call_ids: tuple[str, ...] = (),
     tool_call_fingerprints: Mapping[str, str] | None = None,
@@ -55,6 +56,7 @@ def _row(
         "call_id": call_id,
         "tool_name": tool_name,
         "failed": failed,
+        "review_returned": review_returned,
         "degraded": degraded,
         "tool_call_ids": tool_call_ids,
         "tool_call_fingerprints": dict(tool_call_fingerprints or {}),
@@ -377,3 +379,72 @@ async def test_from_rows_caps_to_token_upper_bound_and_apply_delta_rejects_dupli
 
     # Duplicate step within delta_rows itself returns None -> forces full rebuild.
     assert index_v1.apply_delta(token=token_v2, delta_rows=(row2, row2), delta_subjects={}) is None
+
+
+async def test_incremental_delta_marks_review_returned_without_repeating_follow_up() -> None:
+    """Delta updates project review_returned as ``review`` and never flag the follow-up attach."""
+    agents = agent_identities(())
+    rows_v1 = (
+        _row(
+            sequence=1,
+            second=1.0,
+            entry_type="assistant_message",
+            tool_calls=1,
+            tool_call_ids=("c1",),
+            tool_call_fingerprints={"c1": "fp-attach"},
+        ),
+        _row(
+            sequence=2,
+            second=2.0,
+            entry_type="tool_result",
+            call_id="c1",
+            tool_name="attach_artifact",
+            failed=True,
+            review_returned=True,
+        ),
+    )
+    subjects_v1 = {"c1": "report.html"}
+    token_v1 = RunTimelineToken(
+        run_version=1,
+        status="running",
+        roster=(),
+        last_sequences=((_MAIN, 2),),
+    )
+    index_v1 = TimelineIndex.from_rows(
+        token=token_v1, agents=agents, rows=rows_v1, subjects=subjects_v1
+    )
+    assert index_v1.marks == {("main", 2): ("review",)}
+
+    delta_rows = (
+        _row(
+            sequence=3,
+            second=3.0,
+            entry_type="assistant_message",
+            tool_calls=1,
+            tool_call_ids=("c2",),
+            tool_call_fingerprints={"c2": "fp-attach"},
+        ),
+        _row(
+            sequence=4,
+            second=4.0,
+            entry_type="tool_result",
+            call_id="c2",
+            tool_name="attach_artifact",
+            failed=False,
+            review_returned=False,
+        ),
+    )
+    token_v2 = RunTimelineToken(
+        run_version=2,
+        status="succeeded",
+        roster=(),
+        last_sequences=((_MAIN, 4),),
+    )
+    index_v2 = index_v1.apply_delta(
+        token=token_v2, delta_rows=delta_rows, delta_subjects={"c2": "report.html"}
+    )
+    assert index_v2 is not None
+    _assert_matches_full_rebuild(
+        index_v2, rows=(*rows_v1, *delta_rows), subjects={**subjects_v1, "c2": "report.html"}
+    )
+    assert index_v2.marks == {("main", 2): ("review",)}

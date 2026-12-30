@@ -21,7 +21,7 @@ export interface ToolRow {
   readonly verb: string;
   readonly verbId: string | null;
   readonly object: string;
-  readonly state: 'running' | 'done' | 'failed';
+  readonly state: 'running' | 'done' | 'review' | 'failed';
   /** Monotonic milliseconds when this viewer saw the call start, while running. */
   readonly startedAt: number | null;
   /** Server-measured wall time, present only once the call settled. */
@@ -41,6 +41,7 @@ export interface ToolEventPayload {
   object_label?: string;
   tool_label?: string;
   outcome?: string;
+  facts?: Record<string, unknown>;
   duration_ms?: number;
   /** Server-measured running time of a replayed start, when it arrived late. */
   elapsed_ms?: number;
@@ -105,7 +106,11 @@ export function applyToolEvent(
         ? {
             ...row,
             label: label ?? row.label,
-            state: payload.outcome === 'succeeded' ? 'done' : 'failed',
+            state: payload.outcome === 'succeeded'
+              ? 'done'
+              : payload.facts?.review_returned === true
+                ? 'review'
+                : 'failed',
             startedAt: null,
             durationMs,
           }

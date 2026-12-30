@@ -363,7 +363,9 @@ class FakeRunStore:
                     counts["assistant_steps"] += 1
             elif role == "tool":
                 counts["tool_results"] += 1
-                if row.get("is_error"):
+                facts = row.get("facts")
+                is_review = isinstance(facts, Mapping) and facts.get("review_returned") is True
+                if row.get("is_error") and not is_review:
                     counts["failed_results"] += 1
             elif role == "compaction":
                 counts["compaction"] += 1
@@ -438,7 +440,16 @@ class FakeRunStore:
             return ordered, next_before
         if activity_filter == "failed":
             failed = _window(
-                [r for r in all_rows if r.get("role") == "tool" and bool(r.get("is_error"))]
+                [
+                    r
+                    for r in all_rows
+                    if r.get("role") == "tool"
+                    and bool(r.get("is_error"))
+                    and not (
+                        isinstance(r.get("facts"), Mapping)
+                        and r["facts"].get("review_returned") is True
+                    )
+                ]
             )
             shortened = len(failed) > limit
             kept = failed[:limit] if delta else failed[-limit:]

@@ -82,7 +82,7 @@ def test_mark_counts_state_every_mark_in_its_stated_order() -> None:
     counts = mark_counts(marks)
 
     assert list(counts) == list(MARK_KINDS)
-    assert counts == {"failed": 2, "degraded": 0, "repeated": 1, "redirect": 1}
+    assert counts == {"failed": 2, "degraded": 0, "repeated": 1, "redirect": 1, "review": 0}
 
 
 def test_totals_count_the_whole_run_by_kind_and_its_tool_time() -> None:
@@ -114,7 +114,7 @@ def test_totals_count_the_whole_run_by_kind_and_its_tool_time() -> None:
     }
     # A thought is a step but never a decision: the count is the marked steps, not the marks.
     assert totals.decisions == 2
-    assert totals.marks == {"failed": 2, "degraded": 0, "repeated": 1, "redirect": 0}
+    assert totals.marks == {"failed": 2, "degraded": 0, "repeated": 1, "redirect": 0, "review": 0}
     assert totals.tool_time_ms == 500
 
 
@@ -150,12 +150,12 @@ def test_agent_rollups_cover_each_named_agent_in_roster_order() -> None:
     main, child, empty = rollups
     assert main.steps == 2
     assert main.tool_calls == 1
-    assert main.marks == {"failed": 2, "degraded": 0, "repeated": 1, "redirect": 0}
+    assert main.marks == {"failed": 2, "degraded": 0, "repeated": 1, "redirect": 0, "review": 0}
     assert main.tool_time_ms == 1500
     assert (main.first_at, main.last_at) == (_at(1), _at(2))
     assert child.steps == 1
     assert child.tool_calls == 0
-    assert child.marks == {"failed": 0, "degraded": 0, "repeated": 0, "redirect": 0}
+    assert child.marks == {"failed": 0, "degraded": 0, "repeated": 0, "redirect": 0, "review": 0}
     assert child.tool_time_ms == 0
     assert (child.first_at, child.last_at) == (_at(3), _at(3))
     # An agent the roster names but the Run holds no step for still gets its row, stated as empty.

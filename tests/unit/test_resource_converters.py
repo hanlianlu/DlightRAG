@@ -137,12 +137,91 @@ async def test_a_chart_of_a_built_report_is_read_as_the_figures_it_draws() -> No
     text = (await convert_resource(_chart(weeks), filename="report.html", declared_mime=None)).text
     assert "(261 points, one in 11)" in text and "| w260 | 260 |" in text
     assert text.count("| w") == 24
+    # a complete partition (such as a distribution histogram) keeps every bin so totals sum to 100%
+    bins = [[f"b{n}", ["Share", "2.5%"]] for n in range(40)]
+    full_chart = _chart(bins).replace(b'"tips":', b'"allPoints": true, "tips":')
+    text = (await convert_resource(full_chart, filename="report.html", declared_mime=None)).text
+    assert "(40 points" not in text
+    assert text.count("| b") == 40
+    # non-boolean allPoints is ignored rather than disabling downsampling
+    bad_flag_chart = _chart(bins).replace(b'"tips":', b'"allPoints": "yes", "tips":')
+    bad_text = (
+        await convert_resource(bad_flag_chart, filename="report.html", declared_mime=None)
+    ).text
+    assert "(40 points, one in 2)" in bad_text
     # data that is not the builder's is no table and no failure
     broken = _chart(points).replace(b'"option"', b'"other"')
     assert (
         "Close"
         not in (await convert_resource(broken, filename="report.html", declared_mime=None)).text
     )
+
+
+async def test_html_conversion_strips_interactive_ui_chrome_elements() -> None:
+    page = (
+        "<html><body>"
+        '<p class="note" data-ui-chrome>点击标题展开正文、图表和来源<span>（嵌套提示）</span></p>'
+        "<h3>3 个分项问题与结论 <small data-ui-chrome>点击展开论证与证据</small></h3>"
+        "<p>正文结论保留完整。</p>"
+        "</body></html>"
+    ).encode()
+    converted = await convert_resource(page, filename="report.html", declared_mime="text/html")
+    assert "点击标题展开" not in converted.text
+    assert "嵌套提示" not in converted.text
+    assert "点击展开论证与证据" not in converted.text
+    assert "3 个分项问题与结论" in converted.text
+    assert "正文结论保留完整。" in converted.text
+
+
+async def test_ui_chrome_stripper_handles_html5_optional_end_tags_case_cdata_and_encodings() -> (
+    None
+):
+    from dlightrag.engine.documents.converters import _strip_ui_chrome
+
+    # HTML5 unclosed <p> inside/before sibling <p>, stray end tag, and uppercase attribute
+    page = (
+        b"<html><body>"
+        b"<p data-ui-chrome>unclosed hint<p>SURVIVED-AFTER-P"
+        b"<div DATA-UI-CHROME><p>nested a<p>nested b</span></div>"
+        b"<p>SURVIVED-AFTER-DIV</p>"
+        b"</body></html>"
+    )
+    converted = await convert_resource(page, filename="report.html", declared_mime="text/html")
+    assert "unclosed hint" not in converted.text
+    assert "nested a" not in converted.text
+    assert "nested b" not in converted.text
+    assert "SURVIVED-AFTER-P" in converted.text
+    assert "SURVIVED-AFTER-DIV" in converted.text
+
+    # CDATA sections outside stripped elements survive intact
+    cdata_doc = b"<svg><small data-ui-chrome>drop</small><text><![CDATA[keep & 1]]></text></svg>"
+    stripped_cdata, _ = _strip_ui_chrome(cdata_doc, charset=None)
+    assert b"drop" not in stripped_cdata
+    assert b"<![CDATA[keep & 1]]>" in stripped_cdata
+
+    # Non-UTF-8 HTML (GBK) with data-ui-chrome decodes and strips cleanly without replacement chars
+    gbk_with_chrome = (
+        '<html><head><meta charset="gbk"></head><body>'
+        "<small data-ui-chrome>点击展开</small><p>中文财报数据完整保留</p>"
+        "</body></html>"
+    ).encode("gbk")
+    gbk_converted = await convert_resource(
+        gbk_with_chrome, filename="gbk.html", declared_mime="text/html; charset=gbk"
+    )
+    assert "点击展开" not in gbk_converted.text
+    assert "中文财报数据完整保留" in gbk_converted.text
+
+    # Plain prose mentioning "data-ui-chrome" without the attribute passes raw bytes through intact
+    latin1_no_attr = (
+        '<html><head><meta charset="iso-8859-1"></head><body><p>café data-ui-chrome note</p></body></html>'
+    ).encode("iso-8859-1")
+    raw_out, raw_charset = _strip_ui_chrome(latin1_no_attr, charset="iso-8859-1")
+    assert raw_out == latin1_no_attr
+    assert raw_charset == "iso-8859-1"
+    latin1_converted = await convert_resource(
+        latin1_no_attr, filename="latin1.html", declared_mime="text/html; charset=iso-8859-1"
+    )
+    assert "café data-ui-chrome note" in latin1_converted.text
 
 
 async def test_csv_conversion_yields_table_rows() -> None:

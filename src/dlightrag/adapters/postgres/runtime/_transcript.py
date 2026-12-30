@@ -96,6 +96,9 @@ SELECT e.session_id,
             THEN coalesce(e.payload_json->'facts'->'degraded' = 'true'::jsonb, FALSE)
                  OR coalesce(e.payload_json->'facts'->>'provider' = '', FALSE)
             ELSE FALSE END AS degraded,
+       CASE WHEN jsonb_typeof(e.payload_json->'facts') = 'object'
+            THEN coalesce(e.payload_json->'facts'->'review_returned' = 'true'::jsonb, FALSE)
+            ELSE FALSE END AS review_returned,
        CASE WHEN e.entry_type = 'assistant_message'
              AND jsonb_typeof(e.payload_json->'tool_calls') = 'array'
             THEN coalesce((
@@ -167,6 +170,7 @@ def _project_timeline_step_rows(rows: Sequence[Any]) -> tuple[dict[str, Any], ..
                 "tool_name": str(row["tool_name"]) if row["tool_name"] else None,
                 "failed": bool(row["failed"]),
                 "degraded": bool(row["degraded"]),
+                "review_returned": bool(row["review_returned"]),
                 "tool_call_ids": call_ids,
                 "tool_call_fingerprints": call_fingerprints,
             }

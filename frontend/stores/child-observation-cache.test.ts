@@ -351,7 +351,7 @@ test('KeptTraces caches entryDetail, overview, roster page, and live SWR activit
       overviewReads += 1;
       return {
         runId: 'run-swr',
-        totals: {steps: overviewReads, kinds: {}, decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0}, toolTimeMs: 0},
+        totals: {steps: overviewReads, kinds: {}, decisions: 0, marks: {failed: 0, degraded: 0, repeated: 0, redirect: 0, review: 0}, toolTimeMs: 0},
         agents: [],
         findings: [],
         findingsTotal: 0,

@@ -616,7 +616,8 @@
   }
 
   .laneDot[data-mark='degraded'],
-  .laneDot[data-mark='redirect'] {
+  .laneDot[data-mark='redirect'],
+  .laneDot[data-mark='review'] {
     background: var(--color-accent-indicator);
   }
 
@@ -728,7 +729,8 @@
   }
 
   .countChip[data-count-mark='degraded'],
-  .countChip[data-count-mark='redirect'] {
+  .countChip[data-count-mark='redirect'],
+  .countChip[data-count-mark='review'] {
     border-color: var(--color-accent-border-soft);
     color: var(--color-accent-text);
   }
@@ -830,7 +832,8 @@
   }
 
   .mark[data-run-mark='degraded'],
-  .mark[data-run-mark='redirect'] {
+  .mark[data-run-mark='redirect'],
+  .mark[data-run-mark='review'] {
     border-color: var(--color-accent-border-soft);
     color: var(--color-accent-text);
   }

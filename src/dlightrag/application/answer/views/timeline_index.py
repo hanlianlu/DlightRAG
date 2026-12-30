@@ -205,6 +205,7 @@ def _build_delta_steps(
                     duration_ms=duration_ms if tool else None,
                     failed=bool(row.get("failed")) if tool else False,
                     degraded=bool(row.get("degraded")) if tool else False,
+                    review_returned=bool(row.get("review_returned")) if tool else False,
                     call_fingerprint=call_fingerprint if tool else None,
                 )
             )
@@ -244,7 +245,9 @@ def _advance_decision_marks(
     for step in steps:
         if step.kind == "thinking":
             continue
-        if step.kind == "tool" and step.failed:
+        if step.kind == "tool" and step.review_returned:
+            mark(step, "review")
+        elif step.kind == "tool" and step.failed:
             mark(step, "failed")
         if step.kind == "tool" and step.degraded:
             mark(step, "degraded")
@@ -253,14 +256,17 @@ def _advance_decision_marks(
         if step.kind == "tool":
             agent_seen = mutable_seen.setdefault(step.agent, set())
             is_repeat = identity is not None and identity in agent_seen
-            if is_repeat:
+            if is_repeat and not step.review_returned:
                 mark(step, "repeated")
             tool_name = (step.name or "").lower()
             if tool_name in _STATE_MUTATING_TOOLS or (
                 tool_name in _EXECUTION_TOOLS and not is_repeat
             ):
                 agent_seen.clear()
-            if identity is not None:
+            if step.review_returned:
+                if identity is not None:
+                    agent_seen.discard(identity)
+            elif identity is not None:
                 agent_seen.add(identity)
 
         if step.kind == "answer" and step.agent != MAIN_AGENT:

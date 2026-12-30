@@ -238,8 +238,10 @@ def _step(message: Mapping[str, Any], *, pointers: Mapping[str, str], reader: Re
     when = f" - {_stamped(message['at'])}" if message.get("at") else ""
     lines = [f"## Step {message.get('sequence', '?')} - {role}{named}{when}"]
     if role == "tool":
-        failed = " (error)" if message.get("is_error") else ""
-        lines.append(f"\nCall {message.get('tool_call_id') or '?'}{failed}")
+        facts = message.get("facts")
+        is_review = isinstance(facts, Mapping) and facts.get("review_returned") is True
+        suffix = " (review)" if is_review else (" (error)" if message.get("is_error") else "")
+        lines.append(f"\nCall {message.get('tool_call_id') or '?'}{suffix}")
     if content := str(message.get("content") or "").strip():
         lines.append(f"\n{content}")
     if reasoning := str(message.get("reasoning") or "").strip():

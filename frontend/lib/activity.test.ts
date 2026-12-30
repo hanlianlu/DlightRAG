@@ -404,3 +404,20 @@ test('mergeActivityMessages deduplicates by sequence with second winning and sor
     [[1, 'older-1'], [2, 'new-2'], [3, 'keep-3'], [4, 'newer-4']],
   );
 });
+
+test('reviewReturned tool results project as review state and stay out of failed counts', () => {
+  const messages = numbered(1, [
+    assistant('', ['a', 'attach_artifact'], ['b', 'bash']),
+    {...result('a', 'attach_artifact', 'Readers returned the draft.', true), reviewReturned: true},
+    result('b', 'bash', 'exit 1', true),
+  ]);
+
+  const steps = projectActivity(messages, settled);
+  const byKey = new Map(steps.map((step) => [step.key, step]));
+  const stepA = byKey.get('tool:a');
+  const stepB = byKey.get('tool:b');
+  assert.equal(stepA?.kind === 'tool' ? stepA.state : null, 'review');
+  assert.equal(stepB?.kind === 'tool' ? stepB.state : null, 'failed');
+  assert.deepEqual(summarizeActivitySteps(steps), {all: 2, tools: 2, thinking: 0, failed: 1, compaction: 0});
+  assert.deepEqual(filterActivitySteps(steps, 'failed').map((step) => step.key), ['tool:b']);
+});

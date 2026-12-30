@@ -50,7 +50,7 @@ export type ActivityStep =
       kind: 'tool';
       key: string;
       verb: string;
-      state: 'running' | 'done' | 'failed';
+      state: 'running' | 'done' | 'review' | 'failed';
       /** The bounded, tool-reported subject of the call; empty when the wire carried none. */
       subject: string;
       /** The result's first non-empty line, shortened; empty while the call runs or when it left no result. */
@@ -212,7 +212,8 @@ export function projectActivity(
           });
         } else {
           steps.push({
-            kind: 'tool', key, verb, state: result.isError ? 'failed' : 'done',
+            kind: 'tool', key, verb,
+            state: result.reviewReturned ? 'review' : result.isError ? 'failed' : 'done',
             subject: call.subject, excerpt: excerptOf(result.content), full: result.content, durationMs,
           });
         }
