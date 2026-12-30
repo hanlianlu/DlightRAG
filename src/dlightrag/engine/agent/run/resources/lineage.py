@@ -25,7 +25,11 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from dlightrag.engine.agent.run.resources.models import ResourceInput
-from dlightrag.engine.agent.run.resources.registry import ResourceEffectOwner, ResourceRegistry
+from dlightrag.engine.agent.run.resources.registry import (
+    EXTRACT_ACQUISITIONS,
+    ResourceEffectOwner,
+    ResourceRegistry,
+)
 from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
 from dlightrag.engine.agent.tools.contracts import ResourceAttachmentBytes
 from dlightrag.engine.sources import DeclaredSource
@@ -90,6 +94,20 @@ def declared_sources_attribute(
     )
 
 
+def extract_acquisition(capabilities: Mapping[str, object]) -> str | None:
+    """Return the hosted-extract acquisition when a row's bytes are already extracted text."""
+    raw = capabilities.get("acquisition")
+    if isinstance(raw, str) and raw in EXTRACT_ACQUISITIONS:
+        return raw
+    return None
+
+
+def _extract_acquisition_attribute(acquisition: str | None) -> tuple[tuple[str, str], ...]:
+    if acquisition in EXTRACT_ACQUISITIONS:
+        return (("acquisition", acquisition),)
+    return ()
+
+
 SNAPSHOT_KIND = "conversion_snapshot"
 ASSET_KIND = "conversion_asset"
 
@@ -117,6 +135,10 @@ class LineageResourceBytes:
     #: published with declared sources. Adopting a deliverable adopts its provenance too, so
     #: the Run that reopens a report or a workbook can re-run what produced it (ADR 0038).
     sources: tuple[DeclaredSource, ...] = ()
+    #: Set when the earlier Run obtained extracted text bytes directly from a hosted extract
+    #: provider (e.g. ``exa_extract``), so adoption decodes them as text instead of treating
+    #: the URL's original extension as an unconverted binary document.
+    acquisition: str | None = None
 
     def __post_init__(self) -> None:
         if not self.resource_id.strip():
@@ -169,7 +191,10 @@ def adopted_resource(loaded: LineageResourceBytes, resource_id: str) -> Resource
         content=loaded.content,
         resource_kind=LINEAGE_ADOPTION_KIND,
         aliases=(loaded.resource_id,),
-        attributes=declared_sources_attribute(loaded.sources),
+        attributes=(
+            *declared_sources_attribute(loaded.sources),
+            *_extract_acquisition_attribute(loaded.acquisition),
+        ),
     )
 
 
@@ -219,6 +244,7 @@ async def adopt_lineage_resource(
         record=durable,
         needs_text=needs_text,
         sources=loaded.sources,
+        acquisition=loaded.acquisition,
     )
 
 
@@ -249,4 +275,5 @@ __all__ = [
     "LineageSnapshotError",
     "adopt_lineage_resource",
     "adopted_resource",
+    "extract_acquisition",
 ]

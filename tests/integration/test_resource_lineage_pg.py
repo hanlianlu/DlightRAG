@@ -182,7 +182,7 @@ def _loader(
     )
 
 
-def _tools(registry: ResourceRegistry, lineage: RetainedResourceLoader):
+def _tools(registry: ResourceRegistry, lineage: RetainedResourceLoader | None):
     access = AccessScheduler()
     return (
         read_resource_tool(
@@ -1101,3 +1101,103 @@ async def test_one_publication_writes_every_blob_in_one_order_and_its_views_at_o
         assert view_digests <= set(written)
         # The three view rows of both products, written in one call.
         assert view_writes == [3]
+
+
+async def test_hosted_extract_pdf_survives_adoption_alias_merge_restore_and_third_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hosted-extract provenance survives PG ON CONFLICT alias merges, recovery, and Turn 3."""
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("hosted extract bytes must never be sent to convert_resource")
+
+    monkeypatch.setattr("dlightrag.engine.agent.run.resources.registry.convert_resource", forbidden)
+    markdown = b"# FY 2025 Results\n\nRevenue 58,739.\n"
+    digest = hashlib.sha256(markdown).hexdigest()
+    filename = "Full-year-Q4-2025-results-announcement.pdf"
+    mime = "text/markdown; charset=utf-8"
+
+    async with isolated_run_runtime("resource_lineage_hosted_extract") as (_, db):
+        store = await _store(db)
+        session_id = str(uuid.uuid4())
+        accepted = await store.accept_run(
+            envelope=run_envelope("answer", key=f"exa-{uuid.uuid4().hex[:8]}", owner=OWNER),
+            run_id=str(uuid.uuid7()),
+            connection_bindings=(),
+        )
+        origin_run = uuid.UUID(str(accepted.run.run_id))
+        async with db.acquire() as conn, conn.transaction():
+            await write_blob_content(conn, owner_id=OWNER, digest=digest, content=markdown)
+            for rid, caps, url in (
+                (
+                    "res-exa-pdf",
+                    {
+                        "resource_kind": "web",
+                        "admission_origin": "search",
+                        "acquisition": "exa_extract",
+                    },
+                    b"https://issuer.example/fy2025.pdf",
+                ),
+                (
+                    "res-legacy-copy",
+                    {"resource_kind": "tool_attachment"},
+                    b"res-legacy-copy",
+                ),
+            ):
+                await conn.execute(
+                    """
+                    INSERT INTO dlightrag_answer_resources (
+                        owner_id, run_id, resource_id, kind, safe_name, media_type, capabilities,
+                        ordinal, blob_digest, locator_digest, source_locator, session_id, intent_id
+                    ) VALUES ($1,$2,$3,'fetched_blob',$4,$5,$6::jsonb,0,$7,$8,$9,$10,$11)
+                    """,
+                    OWNER,
+                    origin_run,
+                    rid,
+                    filename,
+                    mime,
+                    json.dumps(caps),
+                    digest,
+                    hashlib.sha256(url).hexdigest(),
+                    url,
+                    uuid.UUID(session_id),
+                    uuid.uuid7(),
+                )
+
+        # Turn 2 adopts the hosted-extract handle, then merges a second handle with identical bytes
+        # whose origin row carries no acquisition: ON CONFLICT DO UPDATE must keep acquisition.
+        claim2 = await _claimed_run(store)
+        async with ResourceRegistry() as registry2:
+            read2, _ = _tools(registry2, _loader(store, db, session_id, claim2))
+            first = await _call(read2, session_id, resource_id="res-exa-pdf")
+            assert first.is_error is False, first.text_content
+            assert "Revenue 58,739." in first.text_content
+            canonical = printed_handle(first)
+
+            merged = await _call(read2, session_id, resource_id="res-legacy-copy")
+            assert merged.is_error is False, merged.text_content
+            assert printed_handle(merged) == canonical
+
+        rows2 = await _run_rows(db, claim2.run_id)
+        assert len(rows2) == 1
+        caps2 = json.loads(rows2[0]["capabilities"])
+        assert caps2["acquisition"] == "exa_extract"
+        assert caps2["resource_aliases"] == ["res-exa-pdf", "res-legacy-copy"]
+
+        # Crash recovery of Turn 2 restores acquisition from PG and stays readable without conversion.
+        async with ResourceRegistry() as resumed2:
+            await restore_registry_fetches(
+                store, PGRunBlobStore(pool=db), resumed2, owner_id=OWNER, run_id=claim2.run_id
+            )
+            read_resumed, _ = _tools(resumed2, None)
+            reopened = await _call(read_resumed, session_id, resource_id="res-exa-pdf")
+            assert reopened.is_error is False, reopened.text_content
+            assert "Revenue 58,739." in reopened.text_content
+
+        # Turn 3 adopts Turn 2's canonical handle and still reads it without a conversion snapshot.
+        claim3 = await _claimed_run(store)
+        async with ResourceRegistry() as registry3:
+            read3, _ = _tools(registry3, _loader(store, db, session_id, claim3))
+            third = await _call(read3, session_id, resource_id=canonical)
+            assert third.is_error is False, third.text_content
+            assert "Revenue 58,739." in third.text_content

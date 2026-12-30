@@ -52,6 +52,7 @@ from dlightrag.engine.agent.run.resources.models import (
     ResourceConversionError,
     ResourceConversionRefusedError,
     ResourceCursorError,
+    ResourceDecodeError,
     ResourceFindResult,
     ResourceInput,
     ResourceManifestEntry,
@@ -126,7 +127,9 @@ def _product_user_agent() -> str:
 _PDF_MIME = "application/pdf"
 _CURSOR_VERSION = 2
 _CURSOR_SIGNATURE_BYTES = 8
-_EXTRACT_ACQUISITIONS = frozenset({"exa_extract", "tavily_extract", "deepseek_extract"})
+#: Hosted extraction acquisitions whose stored bytes are already UTF-8 Markdown text, never
+#: raw binary bytes of the URL's original extension.
+EXTRACT_ACQUISITIONS = frozenset({"exa_extract", "tavily_extract", "deepseek_extract"})
 #: What an Agent Session's page yields beside a Rendered Read: the page as it stands, and a
 #: file it downloaded. Each is its own Resource, never a representation of a URL's snapshot.
 BROWSER_CAPTURE = "browser_capture"
@@ -559,6 +562,7 @@ class ResourceRegistry:
         record: Callable[[str, ConversionSnapshot | None], Awaitable[None]],
         needs_text: bool = False,
         sources: tuple[DeclaredSource, ...] = (),
+        acquisition: str | None = None,
     ) -> str:
         """Hold another Run's bytes under ``alias`` once ``record`` made them durable.
 
@@ -569,7 +573,8 @@ class ResourceRegistry:
         here or were adopted without one: bytes this Run can convert itself keep
         their own conversion. A caller that ``needs_text`` is refused before
         anything is admitted when the Resource would read text only through a view
-        it does not have.
+        it does not have; hosted-extract bytes are already extracted text and need
+        no conversion view.
 
         Nothing a later call can reach, the alias or the view, exists before
         ``record`` returns. The bytes themselves are admitted first, because
@@ -585,9 +590,13 @@ class ResourceRegistry:
             has_view = held is not None and held.resource_id in self._snapshots
             converts_here = held is not None and not held.stored_view_only
             takes_view = view is not None and not has_view and not converts_here
+            extracted_acquisition = acquisition if acquisition in EXTRACT_ACQUISITIONS else None
+            extracted_text = extracted_acquisition is not None or (
+                held is not None and held.acquisition in EXTRACT_ACQUISITIONS
+            )
             if (
                 needs_text
-                and not (takes_view or has_view or converts_here)
+                and not (takes_view or has_view or converts_here or extracted_text)
                 and is_convertible(resource.filename, resource.declared_mime)
             ):
                 raise ResourceNotConvertedError(resource.filename or alias, resource.declared_mime)
@@ -608,6 +617,8 @@ class ResourceRegistry:
                 if held is None:
                     self._withdraw(canonical, resource)
                 raise
+            if extracted_acquisition is not None and self._resources[canonical].acquisition is None:
+                self._resources[canonical].acquisition = extracted_acquisition
             if binds:
                 self._aliases[alias] = canonical
             if adopted is not None:
@@ -637,6 +648,7 @@ class ResourceRegistry:
         content: bytes,
         aliases: tuple[str, ...] = (),
         sources: tuple[DeclaredSource, ...] = (),
+        acquisition: str | None = None,
     ) -> None:
         """Hydrate one recorded adoption under the handle it was recorded with.
 
@@ -647,6 +659,7 @@ class ResourceRegistry:
         their Resource and state, and gain the recorded handles as aliases.
         """
         self._ensure_open()
+        extracted_acquisition = acquisition if acquisition in EXTRACT_ACQUISITIONS else None
         resource = ResourceInput(filename=filename, declared_mime=mime_type, content=content)
         held = self._held_bytes(resource)
         if held is None:
@@ -661,12 +674,15 @@ class ResourceRegistry:
                 content=content,
                 url=None,
                 byte_size=len(content),
+                acquisition=extracted_acquisition,
                 stored_view_only=True,
             )
             self._ids_by_dedup[key] = resource_id
             self._caller_dedup.add(key)
             self._total_bytes += len(content)
         canonical = resource_id if held is None else held.resource_id
+        if extracted_acquisition is not None and self._resources[canonical].acquisition is None:
+            self._resources[canonical].acquisition = extracted_acquisition
         if sources and not self._resources[canonical].sources:
             self._resources[canonical].sources = sources
         for alias in (resource_id, *aliases):
@@ -906,7 +922,7 @@ class ResourceRegistry:
         source_uri = resource.url if resource.source == "web" and resource.url else resource_id
         acquisition = resource.acquisition or ""
         snapshot = self._snapshots.get(resource.resource_id)
-        if text and snapshot is not None and snapshot.converter in _EXTRACT_ACQUISITIONS:
+        if text and snapshot is not None and snapshot.converter in EXTRACT_ACQUISITIONS:
             acquisition = snapshot.converter
         if rendered:
             acquisition = BROWSER_RENDER
@@ -1087,6 +1103,7 @@ class ResourceRegistry:
         resource = self._require(resource_id)
         if (
             not is_rendered
+            and resource.acquisition not in EXTRACT_ACQUISITIONS
             and _is_pdf(resource.filename, resource.declared_mime)
             and resource_id not in self._pdf_counts
         ):
@@ -1320,8 +1337,12 @@ class ResourceRegistry:
                 extraction_status="image",
                 note=f"Image ({image_media}, {len(content)} bytes). Use view(resource_id={resource.resource_id!r}).",
             )
-        elif resource.acquisition in _EXTRACT_ACQUISITIONS:
-            view = _ConvertedResource(text=content.decode("utf-8"), handles=())
+        elif resource.acquisition in EXTRACT_ACQUISITIONS:
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ResourceDecodeError("extracted resource bytes are not valid utf-8") from exc
+            view = _ConvertedResource(text=text, handles=())
         elif is_convertible(resource.filename, resource.declared_mime):
             view = await self._ensure_converted(resource, content)
         else:
@@ -1868,18 +1889,21 @@ class ResourceRegistry:
             notes.append(
                 f"Only {len(view.text)} characters of text, in a page that carries scripts: where they build the page, rendered=true reads it as they leave it."
             )
-        if _is_pdf(resource.filename, resource.declared_mime) and not _is_rendered(representation):
-            count = self._pdf_counts.get(resource.resource_id)
-            if count is not None:
-                notes.append(f"Physical PDF page count: {count}.")
-            unmapped = "" if view.paged else "; physical pages are not mapped to text lines"
-            notes.append(
-                f"Extracted text view{unmapped}. Use view(resource_id={resource.resource_id!r}) for a bounded page overview, or locator='1' for page detail."
-            )
-        elif is_convertible(representation.filename, representation.declared_mime):
-            notes.append(
-                f"Extracted text view; coverage is unverified. Use view(resource_id={resource.resource_id!r}, locator=<handle>) for an embedded image, not a whole-page screenshot."
-            )
+        if resource.acquisition not in EXTRACT_ACQUISITIONS:
+            if _is_pdf(resource.filename, resource.declared_mime) and not _is_rendered(
+                representation
+            ):
+                count = self._pdf_counts.get(resource.resource_id)
+                if count is not None:
+                    notes.append(f"Physical PDF page count: {count}.")
+                unmapped = "" if view.paged else "; physical pages are not mapped to text lines"
+                notes.append(
+                    f"Extracted text view{unmapped}. Use view(resource_id={resource.resource_id!r}) for a bounded page overview, or locator='1' for page detail."
+                )
+            elif is_convertible(representation.filename, representation.declared_mime):
+                notes.append(
+                    f"Extracted text view; coverage is unverified. Use view(resource_id={resource.resource_id!r}, locator=<handle>) for an embedded image, not a whole-page screenshot."
+                )
         if start > len(view.handles):
             raise ResourceCursorError("visual inventory cursor is out of range")
         # Keep discovery within a fraction of the current text allowance.
@@ -1917,7 +1941,7 @@ class ResourceRegistry:
         content = await self._materialize_bytes(resource, effect_owner=effect_owner)
         resource = self._require(resource_id)
         resource_id = resource.resource_id
-        if resource.acquisition in _EXTRACT_ACQUISITIONS:
+        if resource.acquisition in EXTRACT_ACQUISITIONS:
             return VisualTarget(resource_id, "opaque", content, resource.declared_mime)
         try:
             media = verify_web_image_bytes(content)
@@ -1943,7 +1967,9 @@ class ResourceRegistry:
         if held is not None:
             return held[0]
         resource = self._require(resource_id)
-        if is_convertible(resource.filename, resource.declared_mime):
+        if resource.acquisition not in EXTRACT_ACQUISITIONS and is_convertible(
+            resource.filename, resource.declared_mime
+        ):
             await self._ensure_converted(resource, effect_owner=effect_owner)
         asset = self._visual_assets.get((resource.resource_id, handle_id))
         if asset is None:
@@ -2892,6 +2918,7 @@ __all__ = [
     "BROWSER_CAPTURE",
     "BROWSER_DOWNLOAD",
     "BROWSER_RENDER",
+    "EXTRACT_ACQUISITIONS",
     "RENDERED_REPRESENTATION_SUFFIX",
     "AgentBrowserRender",
     "BrowserResourceInput",

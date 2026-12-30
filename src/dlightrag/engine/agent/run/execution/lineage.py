@@ -24,6 +24,7 @@ from dlightrag.engine.agent.run.resources.lineage import (
     SNAPSHOT_KIND,
     LineageResourceBytes,
     declared_sources,
+    extract_acquisition,
 )
 from dlightrag.engine.agent.tools.contracts import (
     ResourceAttachmentBytes,
@@ -187,6 +188,7 @@ class RetainedResourceLoader:
             # What the product was built from, when it was published with declared sources:
             # reopening a deliverable reopens its provenance (ADR 0038).
             sources=declared_sources(source.capabilities),
+            acquisition=extract_acquisition(source.capabilities),
         )
 
     async def _read(self, digest: str) -> bytes | None:

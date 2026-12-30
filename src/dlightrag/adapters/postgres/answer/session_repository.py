@@ -616,7 +616,9 @@ INSERT INTO dlightrag_answer_resources (
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14)
 ON CONFLICT (owner_id, run_id, resource_id) DO UPDATE
-SET capabilities = EXCLUDED.capabilities || jsonb_build_object(
+SET capabilities = EXCLUDED.capabilities
+    || dlightrag_answer_resources.capabilities
+    || jsonb_build_object(
     'resource_aliases',
     to_jsonb(ARRAY(
         SELECT DISTINCT alias

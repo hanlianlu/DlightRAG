@@ -19,6 +19,7 @@ from dlightrag.agent_modules.resources.tools import (
 )
 from dlightrag.application.answer.context import _resource_manifest_context
 from dlightrag.engine.agent.environment.access import AccessScheduler
+from dlightrag.engine.agent.run.execution.lineage import RetainedResourceLoader
 from dlightrag.engine.agent.run.execution.restore import restore_registry_fetches
 from dlightrag.engine.agent.run.resources.lineage import (
     ASSET_KIND,
@@ -29,15 +30,18 @@ from dlightrag.engine.agent.run.resources.lineage import (
     declared_sources,
     declared_sources_attribute,
     declared_sources_capability,
+    extract_acquisition,
 )
 from dlightrag.engine.agent.run.resources.models import (
     ResourceAdmissionError,
+    ResourceDecodeError,
     ResourceInput,
     ResourceManifestEntry,
     ResourceNotFoundError,
 )
 from dlightrag.engine.agent.run.resources.registry import ResourceEffectOwner, ResourceRegistry
 from dlightrag.engine.agent.run.resources.snapshots import ConversionSnapshot
+from dlightrag.engine.agent.run.resources.visual import ResourceViewError
 from dlightrag.engine.agent.session.ids import IntentId
 from dlightrag.engine.agent.tool_content import decode_tool_content, encode_tool_content
 from dlightrag.engine.agent.tools.contracts import ResourceAttachmentBytes, ToolResult
@@ -413,6 +417,7 @@ async def test_an_unauthorized_handle_keeps_the_typed_refusal(tmp_path, with_lin
             assert "res-foreign" in result.text_content
             assert "neither holds that handle nor can adopt it" in result.text_content
             assert "cannot be read, viewed, or copied here" in result.text_content
+            assert "pass its url directly" in result.text_content
             assert "Re-attach the document" in result.text_content
     assert not (tmp_path / "tmp").exists()
     if lineage is not None:
@@ -660,6 +665,14 @@ def durable_rows(
             aliases = sorted(
                 {*effect.aliases, *(earlier.capabilities["resource_aliases"] if earlier else ())}
             )
+            merged_caps = {
+                **dict(effect.attributes),
+                **(earlier.capabilities if earlier else {}),
+                "resource_kind": (
+                    earlier.capabilities["resource_kind"] if earlier else effect.resource_kind
+                ),
+                "resource_aliases": aliases,
+            }
             rows[effect.resource_id] = RunFetchedResource(
                 resource_id=effect.resource_id,
                 ordinal=0,
@@ -667,7 +680,7 @@ def durable_rows(
                 filename=effect.filename,
                 mime_type=effect.mime_type,
                 source_locator=locator,
-                capabilities={"resource_kind": effect.resource_kind, "resource_aliases": aliases},
+                capabilities=merged_caps,
             )
     return tuple(rows.values()), blobs
 
@@ -1238,3 +1251,150 @@ def test_declared_sources_round_trip_through_both_shapes() -> None:
     assert declared_sources({"sources": declared_sources_capability(declared)}) == declared
     assert declared_sources(dict(declared_sources_attribute(declared))) == declared
     assert declared_sources_attribute(()) == ()
+
+
+@pytest.mark.parametrize("acquisition", ["exa_extract", "tavily_extract", "deepseek_extract"])
+async def test_hosted_extract_pdf_is_adoptable_readable_materializable_and_restorable(
+    monkeypatch, tmp_path, acquisition: str
+) -> None:
+    """Hosted extract stores UTF-8 Markdown under the URL's original ``.pdf`` filename.
+
+    Adopting that handle in a later turn (and restoring or re-adopting it after that) must keep
+    reading and materializing its extracted text without requiring a conversion snapshot, and must
+    never treat its Markdown bytes as PDF pages.
+    """
+    forbid_conversion(monkeypatch)
+    monkeypatch.setattr(
+        "dlightrag.engine.agent.run.resources.registry.pdf_page_count",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("hosted extract text must never invoke pdf_page_count")
+        ),
+    )
+    markdown = b"# FY 2025 Results\n\nTotal Revenue $58,739m.\n"
+    loaded = LineageResourceBytes(
+        resource_id=EARLIER_HANDLE,
+        origin_run_id="01a0a737-e1d3-7421-8e25-27ca8abd3dad",
+        filename="Full-year-Q4-2025-results-announcement.pdf",
+        media_type="text/markdown; charset=utf-8",
+        content=markdown,
+        resource_kind="web",
+        conversion_snapshot=None,
+        acquisition=acquisition,
+    )
+    lineage = Loader(loaded)
+    async with ResourceRegistry() as registry:
+        read, view = tools(registry, lineage=lineage)
+        copy = materializing(registry, tmp_path, lineage=lineage)
+
+        copied = await call(
+            copy,
+            resource_id=EARLIER_HANDLE,
+            path="documents/fy2025.md",
+            format="markdown",
+        )
+        assert copied.is_error is False, copied.text_content
+        assert (tmp_path / "documents/fy2025.md").read_bytes() == markdown
+
+        opened = await call(read, resource_id=EARLIER_HANDLE)
+        assert opened.is_error is False, opened.text_content
+        assert "Total Revenue $58,739m." in opened.text_content
+        assert "bounded page overview" not in opened.text_content
+        (source,) = opened.effects.evidence_sources
+        assert dict(source.attributes)["acquisition"] == acquisition
+
+        viewed = await call(view, resource_id=EARLIER_HANDLE)
+        assert viewed.is_error is True
+        assert "hosted extraction text cannot be rendered" in viewed.text_content.lower()
+
+        with pytest.raises(ResourceViewError, match="unknown visual handle"):
+            await registry.visual_asset(EARLIER_HANDLE, "vis-1")
+
+    (recorded,) = lineage.recorded
+    assert [row.resource_kind for row in recorded] == [LINEAGE_ADOPTION_KIND]
+    assert dict(recorded[0].attributes)["acquisition"] == acquisition
+
+    # Recovery from durable rows preserves extracted-text provenance and readability.
+    resumed = await resumed_from(recorded)
+    async with resumed:
+        read_resumed, _ = tools(resumed, lineage=None)
+        copy_resumed = materializing(resumed, tmp_path, lineage=None)
+        assert (await call(read_resumed, resource_id=EARLIER_HANDLE)).is_error is False
+        again = await call(
+            copy_resumed,
+            resource_id=EARLIER_HANDLE,
+            path="documents/fy2025-resumed.md",
+            format="markdown",
+        )
+        assert again.is_error is False, again.text_content
+        assert (tmp_path / "documents/fy2025-resumed.md").read_bytes() == markdown
+
+    # A third turn loading Turn 2's adoption row via RetainedResourceLoader keeps acquisition too.
+    rows, blobs = durable_rows(recorded)
+    adopted_id = recorded[0].resource_id
+
+    class _LineageStore:
+        async def lineage_resource_rows(self, *, owner_id: str, session_id: str, resource_id: str):
+            del owner_id, session_id
+            return tuple(row for row in rows if row.resource_id == resource_id)
+
+        async def record_lineage_adoption(self, **_kwargs) -> None:
+            raise AssertionError("not called in load test")
+
+    _store, blob_reader = resuming_ports(rows, blobs)
+    loader = RetainedResourceLoader(
+        store=_LineageStore(),
+        blobs=blob_reader,
+        owner_id="owner",
+        session_id="session",
+        run_id="run-3",
+        worker_id="worker",
+        fencing_epoch=1,
+    )
+    turn3 = await loader.load(adopted_id)
+    assert turn3 is not None
+    assert turn3.acquisition == acquisition
+
+
+async def test_corrupted_hosted_extract_bytes_surface_typed_decode_error(monkeypatch) -> None:
+    """Non-UTF-8 hosted-extract bytes raise ResourceDecodeError instead of leaking UnicodeDecodeError."""
+    forbid_conversion(monkeypatch)
+    loaded = LineageResourceBytes(
+        resource_id=EARLIER_HANDLE,
+        origin_run_id="01a0a737-e1d3-7421-8e25-27ca8abd3dad",
+        filename="corrupt.pdf",
+        media_type="text/markdown; charset=utf-8",
+        content=b"\xff\xfeinvalid-utf8",
+        resource_kind="web",
+        conversion_snapshot=None,
+        acquisition="exa_extract",
+    )
+    lineage = Loader(loaded)
+    async with ResourceRegistry() as registry:
+        read, _ = tools(registry, lineage=lineage)
+        failed = await call(read, resource_id=EARLIER_HANDLE)
+        assert failed.is_error is True
+        assert "not valid utf-8" in failed.text_content
+        with pytest.raises(ResourceDecodeError, match="not valid utf-8"):
+            await registry.read(EARLIER_HANDLE, max_window_tokens=1000)
+
+
+async def test_non_extract_unconverted_pdf_still_refuses_text_adoption(monkeypatch) -> None:
+    """Only hosted-extract acquisitions bypass the stored-view requirement; direct HTTP PDFs do not."""
+    forbid_conversion(monkeypatch)
+    loaded = replace(adopted_document(with_snapshot=False), acquisition="direct_http")
+    lineage = Loader(loaded)
+    async with ResourceRegistry() as registry:
+        read, _ = tools(registry, lineage=lineage)
+        refused = await call(read, resource_id=EARLIER_HANDLE)
+        assert refused.is_error is True
+        assert "never extracted text" in refused.text_content
+        assert lineage.recorded == []
+
+
+def test_extract_acquisition_accepts_only_hosted_extract_kinds() -> None:
+    assert extract_acquisition({"acquisition": "exa_extract"}) == "exa_extract"
+    assert extract_acquisition({"acquisition": "tavily_extract"}) == "tavily_extract"
+    assert extract_acquisition({"acquisition": "deepseek_extract"}) == "deepseek_extract"
+    assert extract_acquisition({"acquisition": "direct_http"}) is None
+    assert extract_acquisition({"acquisition": "browser_download"}) is None
+    assert extract_acquisition({}) is None

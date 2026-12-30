@@ -27,11 +27,13 @@ from dlightrag.engine.agent.run.resources.lineage import (
     LineageResourceLoader,
     adopted_resource,
     declared_sources,
+    extract_acquisition,
 )
 from dlightrag.engine.agent.run.resources.models import ResourceRegistryError
 from dlightrag.engine.agent.run.resources.registry import (
     BROWSER_ACQUISITIONS,
     BROWSER_RENDER,
+    EXTRACT_ACQUISITIONS,
     ResourceRegistry,
     ResourceStateMismatchError,
 )
@@ -277,6 +279,7 @@ async def restore_registry_fetches(
                 content=content,
                 aliases=raw_aliases,
                 sources=declared_sources(capabilities),
+                acquisition=extract_acquisition(capabilities),
             )
             continue
         origin = str(capabilities.get("admission_origin") or "")
@@ -314,12 +317,7 @@ async def restore_registry_fetches(
                     "A durable Web resource catalog entry is invalid.",
                 ) from exc
             continue
-        if acquisition not in {
-            "direct_http",
-            "exa_extract",
-            "tavily_extract",
-            "deepseek_extract",
-        }:
+        if acquisition not in {"direct_http", *EXTRACT_ACQUISITIONS}:
             raise RunExecutionError(
                 "run_execution_failed",
                 "A durable Web resource catalog entry is invalid.",

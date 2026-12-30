@@ -77,8 +77,10 @@ def _run_scoped_handle_refusal(exc: ResourceNotFoundError) -> str:
     """
     return (
         f"{exc}. This run neither holds that handle nor can adopt it from an earlier "
-        "turn of this conversation, so it cannot be read, viewed, or copied here. Re-attach the "
-        "document, or work from the images already replayed in this context."
+        "turn of this conversation, so it cannot be read, viewed, or copied here. "
+        "For an unopened web search result from an earlier turn, pass its url directly "
+        "(without resource_id). Re-attach the document, or work from the images already "
+        "replayed in this context."
     )
 
 
