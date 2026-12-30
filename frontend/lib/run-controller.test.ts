@@ -672,3 +672,92 @@ test('RunController parses and delivers human_wait and human_wait_resolved SSE e
   ]);
   controller.finish(runId);
 });
+
+test('RunController rejects concurrent follow() calls immediately instead of hanging', async () => {
+  const controller = new RunController({
+    fetch: (async (_input, init) => new Response(new ReadableStream<Uint8Array>({
+      start(stream): void {
+        init?.signal?.addEventListener('abort', () => {
+          try { stream.close(); } catch { /* already closed */ }
+        }, {once: true});
+      },
+    }), {status: 200, headers: {'Content-Type': 'text/event-stream'}})) as typeof fetch,
+  });
+  controller.beginFollow('run-1', false);
+  const first = controller.follow('run-1', 0, () => {});
+  const duplicateSame = await controller.follow('run-1', 0, () => {});
+  const duplicateOther = await controller.follow('run-2', 0, () => {});
+
+  assert.deepEqual(duplicateSame, {kind: 'aborted'});
+  assert.deepEqual(duplicateOther, {kind: 'aborted'});
+
+  controller.detach();
+  assert.deepEqual(await first, {kind: 'aborted'});
+});
+
+test('RunController stops delivering boundary events after re-entrant detach() inside onBatch', async () => {
+  const frames = new TestFrames();
+  const controller = new RunController({
+    scheduleFrame: frames.schedule,
+    cancelFrame: frames.cancel,
+    fetch: (async () => eventResponse([
+      'id: 1\nevent: token\ndata: "before"\n\n',
+      'id: 2\nevent: done\ndata: {"status":"succeeded","presentation":null}\n\n',
+    ].join(''))) as typeof fetch,
+  });
+  controller.beginFollow('run-reentrant-detach', false);
+  const batches: Array<readonly AnswerRunEvent[]> = [];
+
+  const result = await controller.follow('run-reentrant-detach', 0, (batch) => {
+    batches.push(batch);
+    controller.detach();
+  });
+
+  assert.deepEqual(result, {kind: 'aborted'});
+  assert.deepEqual(batches, [[{kind: 'token', text: 'before'}]]);
+});
+
+test('RunController supports re-entrant beginFollow() inside onStateChange and survives throwing onBatch', async () => {
+  const reattached: {signal: AbortSignal | null} = {signal: null};
+  let detachCount = 0;
+  const controller = new RunController({
+    onStateChange: () => {
+      if (!controller.active && detachCount === 0) {
+        detachCount += 1;
+        reattached.signal = controller.beginFollow('run-2', false);
+      }
+    },
+  });
+
+  controller.beginFollow('run-1', false);
+  controller.detach();
+
+  assert.ok(reattached.signal !== null && !reattached.signal.aborted);
+  assert.equal(controller.active, true);
+  assert.equal(controller.runId, 'run-2');
+  controller.detach();
+
+  // A throwing onBatch during detach still aborts, resolves follow(), and keeps the controller usable.
+  const frames = new TestFrames();
+  const encoder = new TextEncoder();
+  const faulty = new RunController({
+    scheduleFrame: frames.schedule,
+    cancelFrame: frames.cancel,
+    fetch: (async () => new Response(new ReadableStream<Uint8Array>({
+      start(stream): void {
+        stream.enqueue(encoder.encode('id: 1\nevent: token\ndata: "boom"\n\n'));
+      },
+    }), {status: 200, headers: {'Content-Type': 'text/event-stream'}})) as typeof fetch,
+  });
+  const sig = faulty.beginFollow('run-throw', false);
+  assert.ok(sig);
+  const following = faulty.follow('run-throw', 0, () => { throw new Error('sink failed'); });
+  while (frames.callbacks.size === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.throws(() => faulty.detach(), /sink failed/);
+  assert.equal(sig.aborted, true);
+  assert.deepEqual(await following, {kind: 'aborted'});
+  assert.equal(faulty.active, false);
+  assert.ok(faulty.beginFollow('run-recovered', false));
+  faulty.detach();
+});

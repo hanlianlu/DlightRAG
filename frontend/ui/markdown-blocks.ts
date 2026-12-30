@@ -46,6 +46,10 @@ function renderInlines(
         return html`<strong>${renderInlines(token.children, classes)}</strong>`;
       case 'em':
         return html`<em>${renderInlines(token.children, classes)}</em>`;
+      case 'del':
+        return html`<del>${renderInlines(token.children, classes)}</del>`;
+      case 'br':
+        return html`<br>`;
       case 'link':
         return html`<a href=${token.href} target="_blank" rel="noopener noreferrer">${token.label}</a>`;
       default:
@@ -89,11 +93,11 @@ export function renderMarkdownBlocks(
       case 'code':
         return html`<pre class=${classes.codeBlock ?? nothing}><code>${block.code}</code></pre>`;
       case 'blockquote':
-        return html`<blockquote class=${classes.blockquote ?? nothing}><p class=${classes.paragraph ?? nothing}>${renderLines(block.lines, classes)}</p></blockquote>`;
+        return html`<blockquote class=${classes.blockquote ?? nothing}>${renderMarkdownBlocks(block.blocks, classes)}</blockquote>`;
       case 'ul':
-        return html`<ul class=${classes.ul ?? nothing} role="list">${block.items.map((item) => html`<li>${renderInlines(item, classes)}</li>`)}</ul>`;
+        return html`<ul class=${classes.ul ?? nothing} role="list">${block.items.map((item) => html`<li>${renderInlines(item.inlines, classes)}${item.blocks ? renderMarkdownBlocks(item.blocks, classes) : nothing}</li>`)}</ul>`;
       case 'ol':
-        return html`<ol class=${classes.ol ?? nothing} role="list">${block.items.map((item) => html`<li>${renderInlines(item, classes)}</li>`)}</ol>`;
+        return html`<ol class=${classes.ol ?? nothing} start=${block.start ?? nothing} role="list">${block.items.map((item) => html`<li>${renderInlines(item.inlines, classes)}${item.blocks ? renderMarkdownBlocks(item.blocks, classes) : nothing}</li>`)}</ol>`;
       case 'table':
         return html`
           <div class=${classes.tableWrap ?? 'dl-scroll-x'} tabindex="0">

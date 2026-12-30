@@ -25,6 +25,7 @@ import {
 } from './activity.ts';
 import {KeysetPager} from './paged.ts';
 import {groupTrajectoryTurns, type TrajectoryTurn} from './trajectory.ts';
+import {TrajectoryFollowController} from './trajectory-follow-machine.ts';
 
 /** Resolve the matching tool call from an entry detail (by call id, then tool name, then first call). */
 export function findToolCall(
@@ -242,7 +243,7 @@ function inlineDetailOf(
 export class TrajectoryController implements ReactiveController {
   readonly #host: ReactiveControllerHost;
   readonly #options: TrajectoryControllerOptions;
-  readonly #followMs: number;
+  readonly #follow: TrajectoryFollowController;
 
   source: ActivityReader | null = null;
   agent: string | null = null;
@@ -262,10 +263,6 @@ export class TrajectoryController implements ReactiveController {
   readonly pager: KeysetPager<ActivityPage>;
 
   #connected = false;
-  #headAbort: AbortController | null = null;
-  #headQueued = false;
-  #followTimer: ReturnType<typeof setTimeout> | null = null;
-  #lastPoke = 0;
   #generation = 0;
   #anchorAbort: AbortController | null = null;
   #anchorAttemptedFor: number | null = null;
@@ -291,7 +288,18 @@ export class TrajectoryController implements ReactiveController {
   constructor(host: ReactiveControllerHost, options: TrajectoryControllerOptions = {}) {
     this.#host = host;
     this.#options = options;
-    this.#followMs = options.followIntervalMs ?? DEFAULT_FOLLOW_MS;
+    this.#follow = new TrajectoryFollowController({
+      followMs: options.followIntervalMs ?? DEFAULT_FOLLOW_MS,
+      shouldFollow: (forceActive) => {
+        const active = this.running || forceActive || (this.#options.isFollowActive?.() ?? false);
+        if (!active || !this.#canFollow() || this.source === null) return false;
+        if (this.hasNewer && !this.#options.onPoll) return false;
+        return true;
+      },
+      canPoll: () => this.source !== null,
+      canFollow: () => this.#canFollow() && this.source !== null,
+      poll: (forceTranscript, signal) => this.#executePoll(forceTranscript, signal),
+    });
     this.pager = new KeysetPager<ActivityPage>(
       (cursor, signal) => this.source === null
         ? Promise.reject(new Error('No activity source to read from'))
@@ -408,7 +416,6 @@ export class TrajectoryController implements ReactiveController {
     this.#focusWalks = 0;
     this.#focusTarget = null;
     this.#nextCursor = null;
-    this.#lastPoke = 0;
     this.pager.reset(null);
     this.messages = [];
     this.running = false;
@@ -465,7 +472,6 @@ export class TrajectoryController implements ReactiveController {
     this.#headReloadAttemptedFor = null;
     this.#focusWalks = 0;
     this.#focusTarget = null;
-    this.#lastPoke = 0;
     this.source = source;
     this.agent = agent;
     if (agentChanged || !options.keepCounts) this.serverCounts = null;
@@ -490,15 +496,15 @@ export class TrajectoryController implements ReactiveController {
       this.#headNewestSequence = this.#newestSequence();
       if (snapshot.counts) this.serverCounts = snapshot.counts;
       this.#rememberCommitted();
-      this.#lastPoke = performance.now();
+      this.#follow.markFresh();
       this.#options.onLoaded?.({initial: true, previousCount: 0, currentCount: snapshot.messages.length});
       this.#host.requestUpdate();
       if (snapshot.running && source) {
         // Stale-while-revalidate: immediately catch up via tiny `?since=` delta while keeping
         // the hydrated steps visible with zero loading flash.
-        await this.#pollOnce(source, true);
+        await this.#follow.pollNow(true);
       } else {
-        this.#scheduleFollow();
+        this.#follow.schedule();
       }
       return;
     }
@@ -575,7 +581,7 @@ export class TrajectoryController implements ReactiveController {
       this.loaded = true;
       this.filterLoading = false;
       this.#rememberCommitted();
-      this.#lastPoke = performance.now();
+      this.#follow.markFresh();
       this.#options.onLoaded?.({initial: true, previousCount, currentCount: page.messages.length});
     }, () => {
       if (this.#generation !== generation) return;
@@ -586,7 +592,7 @@ export class TrajectoryController implements ReactiveController {
     if (this.#generation === generation) {
       this.filterLoading = false;
       this.#host.requestUpdate();
-      this.#scheduleFollow();
+      this.#follow.schedule();
     }
   }
 
@@ -713,9 +719,9 @@ export class TrajectoryController implements ReactiveController {
       this.hasNewer = false;
       this.#headNewestSequence = Math.max(this.#headNewestSequence, this.#newestSequence());
       this.#rememberCommitted();
-      this.#lastPoke = performance.now();
+      this.#follow.markFresh();
       this.#host.requestUpdate();
-      this.#scheduleFollow();
+      this.#follow.schedule();
     } catch {
       // Leave current window intact on transient reload failure.
     } finally {
@@ -796,66 +802,31 @@ export class TrajectoryController implements ReactiveController {
 
   /** External liveness poke from a parent dock (accelerates polling without cancelling in-flight reads). */
   refresh(hasSearchOverlay = false): void {
-    if (!this.source) return;
-    this.#lastPoke = performance.now();
+    if (!this.source || !this.#canFollow()) return;
+    this.#follow.markFresh();
     if (!this.loaded && !hasSearchOverlay) {
       if (this.failed) void this.start();
       return;
     }
     if (hasSearchOverlay || this.hasNewer) return;
-    void this.#pollOnce(this.source, true);
+    void this.#follow.pollNow(true);
   }
 
   /** Start or continue periodic live follow polling while the agent (or host) is active. */
   scheduleFollow(forceActive = false): void {
-    this.#scheduleFollow(forceActive);
+    this.#follow.schedule(forceActive);
   }
 
   stopFollow(): void {
-    if (this.#followTimer !== null) {
-      clearTimeout(this.#followTimer);
-      this.#followTimer = null;
-    }
-    this.#headAbort?.abort();
-    this.#headAbort = null;
-    this.#headQueued = false;
+    this.#follow.stop();
   }
 
-  #scheduleFollow(forceActive = false): void {
-    if (this.#followTimer !== null) {
-      clearTimeout(this.#followTimer);
-      this.#followTimer = null;
-    }
-    const active = this.running || forceActive || (this.#options.isFollowActive?.() ?? false);
-    if (!active || !this.#canFollow() || this.source === null) return;
-    if (this.hasNewer && !this.#options.onPoll) return;
+  async #executePoll(forceTranscript: boolean, signal: AbortSignal): Promise<void> {
+    const source = this.source;
+    if (!source) return;
     const generation = this.#generation;
-    this.#followTimer = setTimeout(() => {
-      this.#followTimer = null;
-      const stillActive = this.running || forceActive || (this.#options.isFollowActive?.() ?? false);
-      if (this.#generation !== generation || !this.#canFollow() || this.source === null) return;
-      if (!stillActive) return;
-      if (this.hasNewer && !this.#options.onPoll) return;
-      if (performance.now() - this.#lastPoke >= this.#followMs / 2) {
-        this.#lastPoke = performance.now();
-        void this.#pollOnce(this.source);
-      } else {
-        this.#scheduleFollow(forceActive);
-      }
-    }, this.#followMs);
-  }
-
-  async #pollOnce(source: ActivityReader, forceTranscript = false): Promise<void> {
-    if (this.#headAbort !== null) {
-      this.#headQueued = true;
-      return;
-    }
-    const generation = this.#generation;
-    const controller = new AbortController();
-    this.#headAbort = controller;
-    this.#headQueued = false;
     try {
-      const extraPoll = this.#options.onPoll?.(source, controller.signal).catch(() => undefined);
+      const extraPoll = this.#options.onPoll?.(source, signal).catch(() => undefined);
       const previousCount = this.messages.length;
       const held = this.#newestSequence();
       const filterParam = this.fetchedFilter === 'all' ? undefined : this.fetchedFilter;
@@ -864,8 +835,8 @@ export class TrajectoryController implements ReactiveController {
       if (!this.hasNewer && (forceTranscript || this.running || !this.loaded || held === 0)) {
         if (held > 0 && source.since) {
           let cursorSeq = held;
-          let delta = await source.since(this.agent, cursorSeq, controller.signal, filterParam);
-          if (this.#headAbort !== controller || this.#generation !== generation) return;
+          let delta = await source.since(this.agent, cursorSeq, signal, filterParam);
+          if (signal.aborted || this.#generation !== generation) return;
           if (delta.counts) this.serverCounts = delta.counts;
           if (delta.messages.length > 0) {
             this.messages = mergeActivityMessages(this.messages, delta.messages);
@@ -879,16 +850,16 @@ export class TrajectoryController implements ReactiveController {
             if (nextSeq <= cursorSeq) break;
             cursorSeq = nextSeq;
             drains += 1;
-            delta = await source.since(this.agent, cursorSeq, controller.signal, filterParam);
-            if (this.#headAbort !== controller || this.#generation !== generation) return;
+            delta = await source.since(this.agent, cursorSeq, signal, filterParam);
+            if (signal.aborted || this.#generation !== generation) return;
             if (delta.counts) this.serverCounts = delta.counts;
             if (delta.messages.length > 0) {
               this.messages = mergeActivityMessages(this.messages, delta.messages);
             }
           }
           if (!delta.running && delta.messages.length >= SINCE_PAGE_FULL_THRESHOLD) {
-            const fresh = await source.activity(this.agent, null, controller.signal, filterParam);
-            if (this.#headAbort !== controller || this.#generation !== generation) return;
+            const fresh = await source.activity(this.agent, null, signal, filterParam);
+            if (signal.aborted || this.#generation !== generation) return;
             if (fresh.counts) this.serverCounts = fresh.counts;
             const joined = joinActivity(this.messages, fresh.messages);
             if (joined === null) {
@@ -904,8 +875,8 @@ export class TrajectoryController implements ReactiveController {
           this.#rememberCommitted();
         } else {
           const wasEmpty = this.messages.length === 0;
-          const page = await source.activity(this.agent, null, controller.signal, filterParam);
-          if (this.#headAbort !== controller || this.#generation !== generation) return;
+          const page = await source.activity(this.agent, null, signal, filterParam);
+          if (signal.aborted || this.#generation !== generation) return;
           if (page.counts) this.serverCounts = page.counts;
           const joined = joinActivity(this.messages, page.messages);
           if (wasEmpty || joined === null) {
@@ -924,20 +895,9 @@ export class TrajectoryController implements ReactiveController {
         });
       }
       await extraPoll;
-      if (this.#generation === generation) this.#host.requestUpdate();
+      if (!signal.aborted && this.#generation === generation) this.#host.requestUpdate();
     } catch {
       // Transient poll errors leave existing steps on screen until the next tick.
-    } finally {
-      if (this.#headAbort === controller) {
-        this.#headAbort = null;
-        this.#lastPoke = performance.now();
-        if (this.#headQueued && this.#generation === generation && this.#canFollow() && this.source === source) {
-          this.#headQueued = false;
-          void this.#pollOnce(source);
-        } else if (this.#generation === generation) {
-          this.#scheduleFollow();
-        }
-      }
     }
   }
 

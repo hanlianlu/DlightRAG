@@ -42,3 +42,48 @@ test('parseCsvPreview handles quoted commas, escaped quotes, and row caps', () =
   ]);
   assert.equal(parsed.truncated, true);
 });
+
+test('diffTextLines handles multi-thousand-line files with sparse edits via Myers without failing', () => {
+  const before = Array.from({length: 5_000}, (_, idx) => `row-${idx}`).join('\n');
+  const after = before
+    .replace('row-100', 'row-100-updated')
+    .replace('row-4900', 'row-4900-updated');
+  const result = diffTextLines(before, after);
+  assert.equal(result.tooLarge, false);
+  assert.equal(result.added, 2);
+  assert.equal(result.removed, 2);
+  assert.equal(result.lines.length, 5_002);
+});
+
+test('diffTextLines degrades cleanly to tooLarge when edit distance or timeout exceeds safety ceiling', () => {
+  const before = Array.from({length: 9_000}, (_, idx) => `old-${idx}`).join('\n');
+  const after = Array.from({length: 9_000}, (_, idx) => `new-${idx}`).join('\n');
+  const result = diffTextLines(before, after);
+  assert.equal(result.tooLarge, true);
+  assert.equal(result.lines.length, 0);
+  assert.equal(result.added, 9_000);
+  assert.equal(result.removed, 9_000);
+
+  // Adversarial shared-token reversed lines must bail out via timeout without freezing the main thread.
+  const reversedBefore = Array.from({length: 10_000}, (_, idx) => `line-${idx}`).join('\n');
+  const reversedAfter = Array.from({length: 10_000}, (_, idx) => `line-${9_999 - idx}`).join('\n');
+  const started = performance.now();
+  const reversed = diffTextLines(reversedBefore, reversedAfter);
+  const elapsedMs = performance.now() - started;
+  assert.equal(reversed.tooLarge, true);
+  assert.ok(elapsedMs < 350, `expected bounded diff runtime, got ${elapsedMs.toFixed(1)}ms`);
+});
+
+test('diffTextLines handles pure large insertions/deletions in O(N) and clamps negative hunk context', () => {
+  const added = Array.from({length: 9_000}, (_, idx) => `row-${idx}`).join('\n');
+  const insertOnly = diffTextLines('', added);
+  assert.equal(insertOnly.tooLarge, false);
+  assert.equal(insertOnly.added, 9_000);
+  assert.equal(insertOnly.removed, 0);
+
+  const small = diffTextLines('a\rb\rc', 'a\rb2\rc');
+  assert.equal(small.added, 1);
+  assert.equal(small.removed, 1);
+  const blocks = collapseDiffHunks(small.lines, -5);
+  assert.ok(blocks.some((block) => block.kind === 'line' && block.line.kind === 'add'));
+});

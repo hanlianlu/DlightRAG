@@ -86,7 +86,7 @@ test('parses GFM tables with alignments, inline formatting, and escaped pipes', 
       [
         [{kind: 'text', text: 'Margin'}],
         [{kind: 'em', children: [{kind: 'text', text: '24%'}]}],
-        [{kind: 'link', label: 'source', href: 'https://example.com'}],
+        [{kind: 'link', label: 'source', href: 'https://example.com/'}],
       ],
     ],
   });
@@ -125,10 +125,115 @@ test('admits http/https links and rejects unsafe schemes as plain text', () => {
   assert.deepEqual(
     parseStreamingInlines('[outer [inner]](https://example.com) and [a](https://example.com/a)'),
     [
-      {kind: 'text', text: '[outer [inner]](https://example.com) and '},
+      {kind: 'link', label: 'outer [inner]', href: 'https://example.com/'},
+      {kind: 'text', text: ' and '},
       {kind: 'link', label: 'a', href: 'https://example.com/a'},
     ],
   );
+  assert.deepEqual(
+    parseStreamingInlines('Raw <script>alert(1)</script> & ![img](https://evil.example/a.png)'),
+    [
+      {kind: 'text', text: 'Raw <script>alert(1)</script> & ![img](https://evil.example/a.png)'},
+    ],
+  );
+});
+
+test('supports GFM strikethrough, backslash escapes, nested lists, and bottom reference links across streaming prefixes', () => {
+  assert.deepEqual(
+    parseStreamingInlines('~~old~~ and \\*literal\\* and [**bold link**](https://example.com)'),
+    [
+      {kind: 'del', children: [{kind: 'text', text: 'old'}]},
+      {kind: 'text', text: ' and *literal* and '},
+      {kind: 'link', label: 'bold link', href: 'https://example.com/'},
+    ],
+  );
+
+  const nested = parseStreamingMarkdown('- Parent\n  - Child\n\n3. Third\n4. Fourth');
+  assert.equal(nested[0]?.kind, 'ul');
+  if (nested[0]?.kind === 'ul') {
+    assert.equal(nested[0].items[0]?.blocks?.[0]?.kind, 'ul');
+  }
+  assert.equal(nested[1]?.kind, 'ol');
+  if (nested[1]?.kind === 'ol') {
+    assert.equal(nested[1].start, 3);
+  }
+
+  // Reference link defined at the end of a long document retroactively resolves earlier links.
+  const refDoc = [
+    '# Heading',
+    '',
+    'See [spec][rfc] for details.',
+    '',
+    'Another paragraph.',
+    '',
+    '[rfc]: https://httpwg.org/specs/rfc9110.html',
+  ].join('\n');
+  const parser = new StreamingMarkdownParser();
+  for (let len = 1; len <= refDoc.length; len += 1) {
+    const prefix = refDoc.slice(0, len);
+    assert.deepEqual(parser.parse(prefix), parseStreamingMarkdown(prefix), `ref mismatch at ${len}`);
+  }
+});
+
+test('rejects scheme-relative URLs, preserves bare & beside numeric refs, handles task lists and inline br', () => {
+  // Scheme-relative URLs must never resolve to same-origin paths.
+  assert.deepEqual(
+    parseStreamingInlines('Bad [a](https:/api/reset) [b](https:../admin) [c](http:/x)'),
+    [{kind: 'text', text: 'Bad [a](https:/api/reset) [b](https:../admin) [c](http:/x)'}],
+  );
+
+  // Bare `&` alongside numeric character references must not be corrupted to `&amp;`.
+  assert.deepEqual(
+    parseStreamingInlines('A & B &#39;quoted&#39; &#x26; &#38;'),
+    [{kind: 'text', text: "A & B 'quoted' & &"}],
+  );
+
+  // Tight and loose task lists emit checkboxes once without stray paragraph blocks.
+  const tightTasks = parseStreamingMarkdown('- [x] done\n- [ ] todo');
+  assert.deepEqual(tightTasks, [
+    {
+      kind: 'ul',
+      items: [
+        {inlines: [{kind: 'text', text: '[x] done'}]},
+        {inlines: [{kind: 'text', text: '[ ] todo'}]},
+      ],
+    },
+  ]);
+  const looseTasks = parseStreamingMarkdown('- [x] done\n\n- [ ] todo');
+  assert.deepEqual(looseTasks, tightTasks);
+
+  // Line breaks inside strong spans and list items stay explicit `br` nodes.
+  assert.deepEqual(parseStreamingInlines('**bold\nline 2**'), [
+    {kind: 'strong', children: [{kind: 'text', text: 'bold'}, {kind: 'br'}, {kind: 'text', text: 'line 2'}]},
+  ]);
+
+  // Blockquote containing only a reference definition does not leak raw `[x]: url` prose.
+  assert.deepEqual(parseStreamingMarkdown('> [x]: https://example.com'), []);
+});
+
+test('StreamingMarkdownParser matches full parse across adversarial CommonMark edge cases', () => {
+  const cases = [
+    'Intro\n    Col A\n| --- |\n| val |\n',
+    'Intro\n<span>\n| --- |\n| val |\n',
+    '[a]: https://example.com\n    indented\n    line2\n',
+    '[a]: https://example.com\n2. second\n3. third\n',
+    'Line 1\nLine 2\n| - | -\n',
+    'Intro\nCol A | Col B\n| --- | --- | --- |\n',
+    'Para 1\n\n[a]:\nhttps://example.com extra\n\nSee [a].\n',
+    'See [spec][rfc].\n\nNext.\n\n> [rfc]: https://example.com\n',
+    'See [spec][rfc].\n\nNext.\n\n- [rfc]: https://example.com\n',
+  ];
+  for (const sample of cases) {
+    const parser = new StreamingMarkdownParser();
+    for (let len = 1; len <= sample.length; len += 1) {
+      const prefix = sample.slice(0, len);
+      assert.deepEqual(
+        parser.parse(prefix),
+        parseStreamingMarkdown(prefix),
+        `mismatch on ${JSON.stringify(sample)} at len=${len}`,
+      );
+    }
+  }
 });
 
 test('StreamingMarkdownParser produces identical ASTs across every character prefix and caches completed blocks', () => {

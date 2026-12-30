@@ -184,10 +184,11 @@ describe('the page of a child', () => {
     const dock = await mount(sourceFor().source, 420);
     await waitFor(() => rows(dock).length === 1);
     await openChild(dock, 'a');
-    await waitFor(() => shown(dock).includes('Step 39'));
+    await waitFor(() => session(dock).observation !== null && shown(dock).includes('Step 39'));
     // A settled child's activity opens directly on the newest step without an extra fold click.
     const box = pane(dock);
     await waitFor(() => box.scrollHeight > box.clientHeight + 100 && below(box) < 1);
+    await frames();
     const stood = box.scrollTop;
 
     steps = 46;

@@ -249,10 +249,10 @@ export class DlActivity extends LightElement {
     }
     if (pane !== prevScroller || this.#fitDirty) {
       this.#fitWindow(pane);
-    } else if (this.#room !== null) {
-      // Cheaply sync observed siblings/filter bar (pointer walks only, zero layout reads) so
-      // replaced agent headers, late child observations, or filter wrapping always refit.
-      this.#syncFitObservers(this.#room);
+    } else if (this.#room !== null && this.#syncFitObservers(this.#room)) {
+      // Siblings or the filter bar mounted/unmounted (e.g. a child observation replaced its
+      // loading note): refit synchronously in this update instead of lagging a frame behind.
+      this.#fitWindow(pane);
     }
     if (pane.clientHeight === 0) this.#placed = false;
     if (this.#anchor) {
@@ -334,7 +334,7 @@ export class DlActivity extends LightElement {
     });
   }
 
-  #syncFitObservers(scroller: HTMLElement): void {
+  #syncFitObservers(scroller: HTMLElement): boolean {
     if (this.#roomObserver === null) {
       this.#roomObserver = new ResizeObserver(() => {
         if (this.#scroller) this.#scheduleFit(this.#scroller);
@@ -362,7 +362,7 @@ export class DlActivity extends LightElement {
         changed = true;
       }
     }
-    if (changed && this.#scroller) this.#scheduleFit(this.#scroller);
+    return changed;
   }
 
   #fitWindow(pane: HTMLElement): void {

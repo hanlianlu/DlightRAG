@@ -38,16 +38,104 @@ function sourceFiles(): string[] {
   return files;
 }
 
+/** Extract balanced top-level argument slices for every `fnName(...)` call in TS source, skipping
+ *  string literals, template literals, and comments so regexes never bleed across adjacent calls. */
+function callArgumentLists(source: string, fnName: string): string[][] {
+  const results: string[][] = [];
+  const pattern = new RegExp(`\\b${fnName}\\s*\\(`, 'g');
+  for (const match of source.matchAll(pattern)) {
+    const start = match.index + match[0].length;
+    const args: string[] = [];
+    let argStart = start;
+    let depth = 1;
+    let i = start;
+    while (i < source.length && depth > 0) {
+      const ch = source[i];
+      const next = source[i + 1];
+      if (ch === '/' && next === '/') {
+        i += 2;
+        while (i < source.length && source[i] !== '\n') i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === '\'' || ch === '"') {
+        const quote = ch;
+        i += 1;
+        while (i < source.length && source[i] !== quote) {
+          i += source[i] === '\\' ? 2 : 1;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        i += 1;
+        while (i < source.length && source[i] !== '`') {
+          if (source[i] === '\\') {
+            i += 2;
+          } else if (source[i] === '$' && source[i + 1] === '{') {
+            i += 2;
+            let brace = 1;
+            while (i < source.length && brace > 0) {
+              if (source[i] === '{') brace += 1;
+              else if (source[i] === '}') brace -= 1;
+              i += 1;
+            }
+          } else {
+            i += 1;
+          }
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === '(' || ch === '[' || ch === '{') {
+        depth += 1;
+      } else if (ch === ')' || ch === ']' || ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          args.push(source.slice(argStart, i).trim());
+          break;
+        }
+      } else if (ch === ',' && depth === 1) {
+        args.push(source.slice(argStart, i).trim());
+        argStart = i + 1;
+      }
+      i += 1;
+    }
+    if (depth === 0) results.push(args);
+  }
+  return results;
+}
+
 function declaredIds(): Set<string> {
   const ids = new Set<string>();
   for (const file of sourceFiles()) {
     const source = readFileSync(file, 'utf8');
-    // Three ways to declare copy the client owns: a msg() option, a ToolRow verb,
-    // and the source-plus-id pair a view carries (`catalogText`).
-    for (const match of source.matchAll(/\b(?:id|verbId):\s*'([A-Za-z][\w.]*)'/g)) {
+    // 1. Explicit msg(..., { ..., id: '...' }) options objects — exact call-scoped scan catches
+    //    both dotted and accidentally unnamespaced ids, single or double quoted, in any key order.
+    for (const args of callArgumentLists(source, 'msg')) {
+      const optionsArg = args[1];
+      if (!optionsArg) continue;
+      const idMatch = optionsArg.match(/\bid:\s*['"]([A-Za-z][\w.]*)['"]/);
+      if (idMatch) ids.add(idMatch[1]);
+    }
+    // 2. catalogText(source, 'id') pairs.
+    for (const args of callArgumentLists(source, 'catalogText')) {
+      const idArg = args[1];
+      if (!idArg) continue;
+      const idMatch = idArg.match(/^['"]([A-Za-z][\w.]*)['"]$/);
+      if (idMatch) ids.add(idMatch[1]);
+    }
+    // 3. ToolRow verbIds and namespaced copy constants (`id: 'namespace.key'`, distinct from
+    //    non-dotted XState machine/actor ids such as `id: 'readStream'`).
+    for (const match of source.matchAll(/\bverbId:\s*['"]([A-Za-z][\w.]*)['"]/g)) {
       ids.add(match[1]);
     }
-    for (const match of source.matchAll(/\bcatalogText\([\s\S]*?,\s*'([A-Za-z][\w.]*)',?\s*\)/g)) {
+    for (const match of source.matchAll(/\bid:\s*['"]([A-Za-z]\w*\.[A-Za-z][\w.]*)['"]/g)) {
       ids.add(match[1]);
     }
   }
