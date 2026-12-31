@@ -65,10 +65,16 @@ The cost is one idle socket per client held longer, which a loopback sidecar
 with a single client does not notice.
 """
 
+from __future__ import annotations
+
+import importlib
+import math
 import os
 import sys
 import time
+from collections.abc import Callable, Mapping
 from functools import wraps
+from typing import Any
 
 import uvicorn.config
 from PIL import Image
@@ -77,18 +83,19 @@ Image.MAX_IMAGE_PIXELS = 250_000_000
 
 # docling-serve's own default; must exceed parser_sidecars.mineru.poll_interval_seconds.
 _KEEP_ALIVE_SECONDS = 60
-_uvicorn_config_init = uvicorn.config.Config.__init__
+_uvicorn_config_init: Callable[..., Any] = uvicorn.config.Config.__init__
 
 
 @wraps(_uvicorn_config_init)
-def _config_with_keep_alive(self, *args, **kwargs):
+def _config_with_keep_alive(self: Any, *args: Any, **kwargs: Any) -> None:
     kwargs.setdefault("timeout_keep_alive", _KEEP_ALIVE_SECONDS)
     _uvicorn_config_init(self, *args, **kwargs)
 
 
-uvicorn.config.Config.__init__ = _config_with_keep_alive
+_uvicorn_config_cls: Any = uvicorn.config.Config
+_uvicorn_config_cls.__init__ = _config_with_keep_alive
 
-import mineru.utils.llm_aided as _llm_aided  # noqa: E402  # type: ignore[import-not-found]
+_llm_aided: Any = importlib.import_module("mineru.utils.llm_aided")
 
 _PROMPT_INPUT_ANCHOR = "Input title list:"
 _STRICT_JSON_DIRECTIVE = (
@@ -97,9 +104,11 @@ _STRICT_JSON_DIRECTIVE = (
 )
 
 
-def _request_strict_json(builder):
+def _request_strict_json(
+    builder: Callable[[Mapping[Any, Any]], str],
+) -> Callable[[Mapping[Any, Any]], str]:
     @wraps(builder)
-    def build(title_dict):
+    def build(title_dict: Mapping[Any, Any]) -> str:
         prompt = builder(title_dict)
         return prompt.replace(
             _PROMPT_INPUT_ANCHOR, _STRICT_JSON_DIRECTIVE + _PROMPT_INPUT_ANCHOR, 1
@@ -112,21 +121,21 @@ for _name in ("_build_title_optimize_prompt", "_build_relative_title_optimize_pr
     setattr(_llm_aided, _name, _request_strict_json(getattr(_llm_aided, _name)))
 
 
-def _positive_float_env(name, default):
+def _positive_float_env(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     try:
         value = float(raw)
     except ValueError:
-        value = 0
-    if value > 0:
+        value = 0.0
+    if math.isfinite(value) and value > 0:
         return value
     print(f"dlightrag-mineru: ignoring invalid {name}", file=sys.stderr)
     return default
 
 
-def _positive_int_env(name, default):
+def _positive_int_env(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -140,7 +149,7 @@ def _positive_int_env(name, default):
     return default
 
 
-def _close_quietly(value):
+def _close_quietly(value: object) -> None:
     close = getattr(value, "close", None)
     if close is None:
         return
@@ -157,7 +166,7 @@ _TITLE_AIDED_MAX_ATTEMPTS = _positive_int_env("MINERU_TITLE_AIDED_MAX_ATTEMPTS",
 _TITLE_AIDED_READ_TIMEOUT_SECONDS = min(_TITLE_AIDED_ATTEMPT_TIMEOUT_SECONDS, 10.0)
 
 
-def _reasoning_fields(title_aided_config):
+def _reasoning_fields(title_aided_config: Mapping[str, Any]) -> dict[str, Any]:
     """The request fields that set the title model's reasoning, in its endpoint's dialect.
 
     Endpoints read different fields: DeepSeek ignores ``enable_thinking`` and keeps
@@ -167,19 +176,25 @@ def _reasoning_fields(title_aided_config):
     config keeps MinerU's own ``enable_thinking`` field.
     """
     if "extra_body" in title_aided_config:
-        return title_aided_config["extra_body"]
+        return dict(title_aided_config["extra_body"])
     if "enable_thinking" in title_aided_config:
         return {"enable_thinking": bool(title_aided_config["enable_thinking"])}
     return {}
 
 
-def _bounded_request_title_levels(title_aided_config, title_dict, prompt_builder=None):
+def _bounded_request_title_levels(
+    title_aided_config: Mapping[str, Any],
+    title_dict: Mapping[Any, Any],
+    prompt_builder: Callable[[Mapping[Any, Any]], str] | None = None,
+) -> dict[int, int] | None:
     if not title_dict:
         return {}
 
-    builder = prompt_builder or _llm_aided._build_title_optimize_prompt
+    builder: Callable[[Mapping[Any, Any]], str] = (
+        prompt_builder or _llm_aided._build_title_optimize_prompt
+    )
     prompt = builder(title_dict)
-    api_params = {
+    api_params: dict[str, Any] = {
         "model": title_aided_config["model"],
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.7,
@@ -190,7 +205,7 @@ def _bounded_request_title_levels(title_aided_config, title_dict, prompt_builder
         api_params["extra_body"] = extra_body
 
     try:
-        client = _llm_aided.OpenAI(
+        client: Any = _llm_aided.OpenAI(
             api_key=title_aided_config["api_key"],
             base_url=title_aided_config["base_url"],
             timeout=_TITLE_AIDED_READ_TIMEOUT_SECONDS,
@@ -203,11 +218,11 @@ def _bounded_request_title_levels(title_aided_config, title_dict, prompt_builder
     expected_keys = set(range(len(title_dict)))
     try:
         for attempt in range(1, _TITLE_AIDED_MAX_ATTEMPTS + 1):
-            completion = None
+            completion: Any = None
             started = time.monotonic()
             try:
                 completion = client.chat.completions.create(**api_params)
-                content_pieces = []
+                content_pieces: list[str] = []
                 for chunk in completion:
                     if time.monotonic() - started >= _TITLE_AIDED_ATTEMPT_TIMEOUT_SECONDS:
                         raise TimeoutError("title-aided wall-clock deadline exceeded")
@@ -217,7 +232,7 @@ def _bounded_request_title_levels(title_aided_config, title_dict, prompt_builder
                 content = "".join(content_pieces).strip()
                 if "</think>" in content:
                     content = content.split("</think>", 1)[1].strip()
-                parsed = _llm_aided.json_repair.loads(content)
+                parsed: Any = _llm_aided.json_repair.loads(content)
                 levels = {int(key): int(value) for key, value in parsed.items()}
                 if set(levels) == expected_keys:
                     return levels
@@ -243,7 +258,7 @@ def _bounded_request_title_levels(title_aided_config, title_dict, prompt_builder
 
 _llm_aided._request_title_levels = _bounded_request_title_levels
 
-import mineru.cli.backend_options as _backend_options  # noqa: E402  # type: ignore[import-not-found]
+_backend_options: Any = importlib.import_module("mineru.cli.backend_options")
 
 _effort = os.environ.get("MINERU_HYBRID_EFFORT", "").strip()
 if _effort in _backend_options.HYBRID_EFFORT_CHOICES:

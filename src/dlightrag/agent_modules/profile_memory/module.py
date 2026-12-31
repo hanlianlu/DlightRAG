@@ -133,6 +133,7 @@ class ProfileMemoryModule:
             enabled=True,
             epoch=pin.epoch,
             capability_current=self._capability_current,
+            protected_index=run.protected_index,
         )
         return Bound(
             {

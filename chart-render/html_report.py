@@ -25,12 +25,62 @@ import re
 import subprocess
 import sys
 import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict, cast
 
 import echarts_render
+
+
+class _NodeContext(TypedDict):
+    slicers: dict[str, dict[str, Any]]
+    lang: str
+
+
+class _ChartJob(TypedDict, total=False):
+    id: str
+    spec: dict[str, Any]
+    width: int
+    widths: list[int]
+    state: dict[str, Any]
+    mode: str
+    svg: bool
+    sweep: bool
+    render: bool
+    slicers: dict[str, dict[str, Any]]
+    lang: str
+
+
+class _ExploreCheckJob(TypedDict):
+    line: int
+    config: dict[str, Any]
+
+
+class _NodeRequest(TypedDict, total=False):
+    jobs: list[_ChartJob]
+    explores: list[_ExploreCheckJob]
+
+
+class _NodeResult(TypedDict, total=False):
+    kind: str
+    id: str
+    line: int
+    width: int
+    state: dict[str, Any]
+    height: int
+    empty: bool
+    svg: str
+    digest: str
+    error: str
+
+
+class _SourceBlock(TypedDict):
+    text: str
+    title: str | None
+    bytes: int
+
 
 _HERE = Path(__file__).resolve().parent
 _REPORT = _HERE / "report"
@@ -41,6 +91,9 @@ _MAX_ERRORS = 10
 _COLOUR_SERIES = 6
 # ECharts writes {a} {b} {c} {d} {e} and {value} in its own templates, so no slicer may be called so.
 _ECHARTS_PLACEHOLDERS = frozenset({"a", "b", "c", "d", "e", "value"})
+# Strict identifier grammar for data-chart and data-slicer IDs so preview filenames can never
+# traverse outside --preview or carry control characters.
+_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _SLICER_TYPES = ("filter", "metric", "slider")
 _TOKEN = re.compile(r"\{([^{}|]+)\}")
 _PREVIEW_WIDTHS = (360, 900)
@@ -54,9 +107,33 @@ _SOURCE_CODEC = "zlib+base64"
 
 # The series an option can draw from JSON alone (custom needs renderItem, map needs map data).
 _SERIES = echarts_render.SERIES
-_TIDY_SERIES = frozenset({"bar", "line", "scatter", "effectScatter", "pie", "funnel"})
+# Only Cartesian tidy series expand `seriesBy`; pie and funnel ignore it in core.js.
+_SERIES_BY_TYPES = frozenset({"bar", "line", "scatter", "effectScatter"})
 _VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 _HIDDEN_TEXT = frozenset({"script", "style", "title", "template", "noscript", "head"})
+# WHATWG HTML / MIME Sniffing Standard executable JavaScript MIME types (plus empty and module).
+_EXECUTABLE_SCRIPT_TYPES = frozenset(
+    {
+        "",
+        "module",
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    }
+)
 # Elements that end a line of text; an inline element, such as <b>, does not split a phrase.
 _BLOCKS = frozenset(
     "address article aside blockquote br dd details div dl dt figcaption figure footer h1 h2 h3 h4 h5 h6 "
@@ -181,6 +258,26 @@ class ReportError(Exception):
     """The fragment cannot become a report; the message says what to change."""
 
 
+def _as_dict(value: object) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return cast(dict[str, Any], value)
+    return None
+
+
+def _as_list(value: object) -> list[Any]:
+    if isinstance(value, list):
+        return cast(list[Any], value)
+    return [] if value is None else [value]
+
+
+def _as_dict_list(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [
+        cast(dict[str, Any], item) for item in cast(list[object], value) if isinstance(item, dict)
+    ]
+
+
 @dataclass
 class _Element:
     tag: str
@@ -200,18 +297,41 @@ class _Page:
 
 
 @dataclass
+class _InteractiveBlock:
+    kind: Literal["explore", "scenario"]
+    line: int
+    scripts: list[tuple[int, str]] = field(default_factory=list[tuple[int, str]])
+
+
+@dataclass
+class _WhatIfTable:
+    tag: str
+    line: int
+    base: str | None
+    head_cols: int = 0
+    body_rows: int = 0
+    in_thead: bool = False
+    in_tfoot: bool = False
+    head_row_seen: bool = False
+    in_head_row: bool = False
+    nested_tables: int = 0
+
+
+@dataclass
 class _Fragment:
     """What the parser found in the fragment, with the lines to point the author at."""
 
-    figures: list[_Element] = field(default_factory=list)
-    blocks: list[_Element] = field(default_factory=list)
-    block_text: dict[int, str] = field(default_factory=dict)
-    slicers: list[_Element] = field(default_factory=list)
-    pages: list[_Page] = field(default_factory=list)
-    scripts: list[tuple[str, int]] = field(default_factory=list)
-    styles: list[tuple[str, int]] = field(default_factory=list)
-    elements: list[_Element] = field(default_factory=list)
-    text: list[tuple[str, int]] = field(default_factory=list)
+    figures: list[_Element] = field(default_factory=list[_Element])
+    blocks: list[_Element] = field(default_factory=list[_Element])
+    block_text: dict[int, str] = field(default_factory=dict[int, str])
+    slicers: list[_Element] = field(default_factory=list[_Element])
+    pages: list[_Page] = field(default_factory=list[_Page])
+    interactive: list[_InteractiveBlock] = field(default_factory=list[_InteractiveBlock])
+    whatifs: list[_WhatIfTable] = field(default_factory=list[_WhatIfTable])
+    scripts: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+    styles: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+    elements: list[_Element] = field(default_factory=list[_Element])
+    text: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
     h1: str = ""
 
 
@@ -223,11 +343,19 @@ class _Parser(HTMLParser):
         self.found = _Fragment()
         self._stack: list[_Element] = []
         self._pages: list[tuple[int, _Page]] = []
+        self._interactive: list[tuple[int, _InteractiveBlock]] = []
+        self._whatifs: list[tuple[int, _WhatIfTable]] = []
         self._script: _Element | None = None
         self._script_text: list[str] = []
         self._style_line = 0
         self._style_text: list[str] = []
         self._h1_open = False
+
+    def _active_whatif(self) -> _WhatIfTable | None:
+        if not self._whatifs:
+            return None
+        current = self._whatifs[-1][1]
+        return current if current.nested_tables == 0 else None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         enclosing = self._pages[-1][1].id if self._pages else None
@@ -242,8 +370,39 @@ class _Parser(HTMLParser):
             self.found.figures.append(element)
             if self._pages:
                 self._pages[-1][1].charts += 1
-        if tag == "table" and self._pages:
-            self._pages[-1][1].tables += 1
+        if tag == "table":
+            if self._pages:
+                self._pages[-1][1].tables += 1
+            if self._whatifs:
+                self._whatifs[-1][1].nested_tables += 1
+        if "data-whatif" in attributes:
+            whatif = _WhatIfTable(tag=tag, line=element.line, base=attributes.get("data-base"))
+            self.found.whatifs.append(whatif)
+            if tag == "table" and tag not in _VOID:
+                self._whatifs.append((len(self._stack), whatif))
+        elif (active_whatif := self._active_whatif()) is not None:
+            if tag == "thead":
+                active_whatif.in_thead = True
+            elif tag == "tfoot":
+                active_whatif.in_tfoot = True
+            elif tag == "tr":
+                if active_whatif.in_thead and not active_whatif.head_row_seen:
+                    active_whatif.head_row_seen = True
+                    active_whatif.in_head_row = True
+                elif not active_whatif.in_thead and not active_whatif.in_tfoot:
+                    active_whatif.body_rows += 1
+            elif tag in ("th", "td") and active_whatif.in_head_row:
+                active_whatif.head_cols += 1
+        if "data-explore" in attributes:
+            block = _InteractiveBlock(kind="explore", line=element.line)
+            self.found.interactive.append(block)
+            if tag not in _VOID:
+                self._interactive.append((len(self._stack), block))
+        if "data-scenario" in attributes:
+            block = _InteractiveBlock(kind="scenario", line=element.line)
+            self.found.interactive.append(block)
+            if tag not in _VOID:
+                self._interactive.append((len(self._stack), block))
         if "data-slicer" in attributes:
             self.found.slicers.append(element)
         if "data-page" in attributes:
@@ -269,27 +428,46 @@ class _Parser(HTMLParser):
             self.found.styles.append(("".join(self._style_text), self._style_line))
         elif tag == "h1":
             self._h1_open = False
+        active_whatif = self._active_whatif()
+        if active_whatif is not None:
+            if tag == "tr":
+                active_whatif.in_head_row = False
+            elif tag == "thead":
+                active_whatif.in_thead = False
+            elif tag == "tfoot":
+                active_whatif.in_tfoot = False
         if tag in _BLOCKS:
             self.found.text.append(("\n", self.getpos()[0]))
         for depth in range(len(self._stack) - 1, -1, -1):
             if self._stack[depth].tag == tag:
+                closed = self._stack[depth:]
                 del self._stack[depth:]
+                if self._whatifs and self._whatifs[-1][0] < depth:
+                    for item in closed:
+                        if item.tag == "table" and self._whatifs[-1][1].nested_tables > 0:
+                            self._whatifs[-1][1].nested_tables -= 1
                 break
         while self._pages and self._pages[-1][0] >= len(self._stack):
             self._pages.pop()
+        while self._interactive and self._interactive[-1][0] >= len(self._stack):
+            self._interactive.pop()
+        while self._whatifs and self._whatifs[-1][0] >= len(self._stack):
+            self._whatifs.pop()
 
     def _close_script(self) -> None:
         script, text = self._script, "".join(self._script_text)
         self._script = None
         if script is None:
             return
-        kind = script.attrs.get("type", "").lower()
+        kind = script.attrs.get("type", "").split(";", 1)[0].strip().lower()
         if "src" in script.attrs:
             return
         if kind == "application/json":
             self.found.blocks.append(script)
             self.found.block_text[id(script)] = text
-        elif kind in ("", "text/javascript", "module", "application/javascript"):
+            if self._interactive:
+                self._interactive[-1][1].scripts.append((script.line, text))
+        elif kind in _EXECUTABLE_SCRIPT_TYPES:
             self.found.scripts.append((text, script.line))
 
     def handle_data(self, data: str) -> None:
@@ -331,38 +509,49 @@ class _Chart:
 
     @property
     def option(self) -> dict[str, Any]:
-        return self.spec["option"] if self.spec else {}
+        if self.spec is None:
+            return {}
+        return _as_dict(self.spec.get("option")) or {}
 
     @property
     def filters(self) -> list[str]:
-        return self.spec.get("filters", []) if self.spec else []
+        if self.spec is None:
+            return []
+        raw = self.spec.get("filters")
+        if not isinstance(raw, list):
+            return []
+        return [item for item in cast(list[object], raw) if isinstance(item, str)]
 
     @property
     def unfiltered(self) -> list[str]:
         """The slicers the chart says it does not obey, however the block writes them down."""
-        raw = self.spec.get("unfiltered", []) if self.spec else []
-        if isinstance(raw, dict):
-            return [key for key in raw if isinstance(key, str)]
-        return [item for item in raw if isinstance(item, str)] if isinstance(raw, list) else []
+        raw: object = self.spec.get("unfiltered", []) if self.spec else []
+        raw_dict = _as_dict(raw)
+        if raw_dict is not None:
+            return list(raw_dict)
+        if isinstance(raw, list):
+            return [item for item in cast(list[object], raw) if isinstance(item, str)]
+        return []
 
     @property
     def rows(self) -> list[dict[str, Any]]:
-        dataset = self.option.get("dataset")
-        first = dataset[0] if isinstance(dataset, list) and dataset else dataset
-        source = first.get("source") if isinstance(first, dict) else None
-        return [row for row in source if isinstance(row, dict)] if isinstance(source, list) else []
+        dataset: object = self.option.get("dataset")
+        if isinstance(dataset, list):
+            items = cast(list[object], dataset)
+            first: object = items[0] if items else None
+        else:
+            first = dataset
+        first_dict = _as_dict(first)
+        source: object = first_dict.get("source") if first_dict is not None else None
+        return _as_dict_list(source)
 
     @property
     def series(self) -> list[dict[str, Any]]:
-        value = self.option.get("series")
-        items = value if isinstance(value, list) else [] if value is None else [value]
-        return [s for s in items if isinstance(s, dict)]
-
-
-def _as_list(value: Any) -> list[Any]:
-    if isinstance(value, list):
-        return value
-    return [] if value is None else [value]
+        return [
+            entry
+            for item in _as_list(self.option.get("series"))
+            if (entry := _as_dict(item)) is not None
+        ]
 
 
 @dataclass
@@ -370,12 +559,15 @@ class _Report:
     """The checked fragment: what was found, the errors, and the warnings."""
 
     fragment: _Fragment
-    charts: dict[str, _Chart] = field(default_factory=dict)
-    slicers: dict[str, dict[str, Any]] = field(default_factory=dict)
-    datasets: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
-    used_datasets: set[str] = field(default_factory=set)
-    errors: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
+    charts: dict[str, _Chart] = field(default_factory=dict[str, _Chart])
+    slicers: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
+    datasets: dict[str, list[dict[str, Any]]] = field(
+        default_factory=dict[str, list[dict[str, Any]]]
+    )
+    used_datasets: set[str] = field(default_factory=set[str])
+    explores: list[_ExploreCheckJob] = field(default_factory=list[_ExploreCheckJob])
+    errors: list[str] = field(default_factory=list[str])
+    warnings: list[str] = field(default_factory=list[str])
 
     def error(self, message: str) -> None:
         self.errors.append(message)
@@ -401,28 +593,34 @@ def _read_datasets(report: _Report) -> None:
             continue
         seen[name] = block.line
         try:
-            rows = json.loads(
+            rows: object = json.loads(
                 report.fragment.block_text[id(block)], parse_constant=_reject_constant
             )
         except ValueError as error:
             report.error(f'data block "{name}" (line {block.line}) is not valid JSON ({error})')
             continue
-        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        if not isinstance(rows, list) or not all(
+            isinstance(r, dict) for r in cast(list[object], rows)
+        ):
             report.error(f'data block "{name}" (line {block.line}) must be a list of row objects')
             continue
-        report.datasets[name] = rows
+        report.datasets[name] = [cast(dict[str, Any], r) for r in cast(list[object], rows)]
 
 
 def _resolve_datasets(report: _Report, chart: _Chart) -> None:
     """Replace each ``dataset.from`` of a chart with the rows of the block it names."""
-    entries = chart.block["option"].get("dataset")
-    for entry in entries if isinstance(entries, list) else [entries]:
-        if not isinstance(entry, dict) or "from" not in entry:
+    entries: object = chart.option.get("dataset")
+    entry_list: list[object] = (
+        cast(list[object], entries) if isinstance(entries, list) else [entries]
+    )
+    for raw_entry in entry_list:
+        entry = _as_dict(raw_entry)
+        if entry is None or "from" not in entry:
             continue
         name = entry.pop("from")
         if "source" in entry:
             report.error(f'chart "{chart.id}": dataset has both "from" and "source"; use one')
-        elif name not in report.datasets:
+        elif not isinstance(name, str) or name not in report.datasets:
             report.error(
                 f'chart "{chart.id}": dataset.from "{name}" has no <script type="application/json" '
                 f'id="data-{name}"> block; add it, or put the rows in dataset.source'
@@ -437,6 +635,12 @@ def _read_blocks(report: _Report) -> None:
     seen: dict[str, int] = {}
     for figure in fragment.figures:
         chart_id = figure.attrs["data-chart"]
+        if not chart_id or _SAFE_ID.fullmatch(chart_id) is None:
+            report.error(
+                f'chart id "{chart_id}" (line {figure.line}) must start with an ASCII letter or '
+                "digit and contain only letters, digits, hyphens and underscores"
+            )
+            continue
         if chart_id in seen:
             report.error(
                 f'duplicate chart id "{chart_id}" (lines {seen[chart_id]} and {figure.line}); '
@@ -467,7 +671,9 @@ def _read_blocks(report: _Report) -> None:
             continue
         chart.block_line = block.line
         try:
-            spec = json.loads(fragment.block_text[id(block)], parse_constant=_reject_constant)
+            raw_spec: object = json.loads(
+                fragment.block_text[id(block)], parse_constant=_reject_constant
+            )
         except json.JSONDecodeError as error:
             # The error counts lines from the first character after the script tag.
             where = f"line {block.line + error.lineno - 1}, column {error.colno}"
@@ -482,7 +688,8 @@ def _read_blocks(report: _Report) -> None:
                 "JSON allows no comments, trailing commas, NaN or functions"
             )
             continue
-        if not isinstance(spec, dict) or not isinstance(spec.get("option"), dict):
+        spec = _as_dict(raw_spec)
+        if spec is None or _as_dict(spec.get("option")) is None:
             report.error(
                 f'chart "{chart_id}" (line {block.line}): the block must be an object with an '
                 '"option" object'
@@ -506,6 +713,12 @@ def _read_slicers(report: _Report) -> None:
         if not slicer_id:
             report.error(f"slicer (line {line}) has an empty data-slicer; give it an id")
             continue
+        if _SAFE_ID.fullmatch(slicer_id) is None:
+            report.error(
+                f'slicer id "{slicer_id}" (line {line}) must start with an ASCII letter or digit '
+                "and contain only letters, digits, hyphens and underscores"
+            )
+            continue
         if slicer_id in seen:
             report.error(
                 f'duplicate slicer id "{slicer_id}" (lines {seen[slicer_id]} and {line}); '
@@ -516,7 +729,7 @@ def _read_slicers(report: _Report) -> None:
         kind = attrs.get("data-type", "filter")
         mode = attrs.get("data-mode", "single")
         ui = attrs.get("data-ui", "auto")
-        problems = []
+        problems: list[str] = []
         if slicer_id in _ECHARTS_PLACEHOLDERS:
             problems.append(
                 f'"{slicer_id}" is one of ECharts\' own template placeholders ({{a}} {{b}} {{c}} '
@@ -532,18 +745,22 @@ def _read_slicers(report: _Report) -> None:
         slicer["page"] = element.page
         slicer["label"] = attrs.get("data-label") or slicer_id
         if kind == "metric":
-            options = _json_attribute(attrs.get("data-options"), problems, "data-options")
+            raw_options: object = _json_attribute(
+                attrs.get("data-options"), problems, "data-options"
+            )
+            options = _as_dict_list(raw_options)
             good = (
-                isinstance(options, list)
-                and options
-                and all(isinstance(o, dict) and o.get("label") and o.get("y") for o in options)
+                isinstance(raw_options, list)
+                and len(options) == len(cast(list[object], raw_options))
+                and bool(options)
+                and all(bool(o.get("label")) and bool(o.get("y")) for o in options)
             )
             if not good:
                 problems.append(
                     'a metric slicer needs data-options=\'[{"label":"销售额","y":"revenue"}, ...]\''
                 )
             else:
-                labels = [o["label"] for o in options]
+                labels = [str(o["label"]) for o in options]
                 if len(set(labels)) != len(labels):
                     problems.append("data-options labels must be unique")
             slicer["options"] = options if good else []
@@ -553,8 +770,12 @@ def _read_slicers(report: _Report) -> None:
             slicer["all"] = attrs.get("data-all") != "false"
             slicer["field"] = attrs.get("data-field", "")
             if attrs.get("data-values"):
-                values = _json_attribute(attrs["data-values"], problems, "data-values")
-                slicer["values"] = [str(v) for v in values] if isinstance(values, list) else []
+                raw_values: object = _json_attribute(attrs["data-values"], problems, "data-values")
+                slicer["values"] = (
+                    [str(v) for v in cast(list[object], raw_values)]
+                    if isinstance(raw_values, list)
+                    else []
+                )
             if not slicer["field"] and "values" not in slicer:
                 problems.append(
                     'a filter slicer needs data-field="the row field to filter on", or '
@@ -608,14 +829,236 @@ def _read_slider(attrs: dict[str, str], slicer: dict[str, Any], problems: list[s
     )
 
 
-def _json_attribute(raw: str | None, problems: list[str], name: str) -> Any:
+def _json_attribute(raw: str | None, problems: list[str], name: str) -> object:
     if raw is None:
         return None
     try:
-        return json.loads(raw)
+        return cast(object, json.loads(raw))
     except ValueError as error:
         problems.append(f"{name} is not valid JSON ({error})")
         return None
+
+
+def _check_sources(report: _Report) -> None:
+    """Validate `<script type="application/json" id="sources">` blocks."""
+    first_line: int | None = None
+    for block in report.fragment.blocks:
+        if block.attrs.get("id", "") != "sources":
+            continue
+        if first_line is not None:
+            report.error(f'duplicate block id "sources" (lines {first_line} and {block.line})')
+            continue
+        first_line = block.line
+        try:
+            raw: object = json.loads(
+                report.fragment.block_text[id(block)], parse_constant=_reject_constant
+            )
+        except json.JSONDecodeError as error:
+            where = f"line {block.line + error.lineno - 1}, column {error.colno}"
+            report.error(f"sources block ({where}): the JSON block is not valid ({error.msg})")
+            continue
+        except ValueError as error:
+            report.error(
+                f"sources block (line {block.line}): the JSON block is not valid ({error})"
+            )
+            continue
+        sources = _as_dict(raw)
+        if sources is None:
+            report.error(
+                f"sources block (line {block.line}) must be a JSON object mapping source ids to entries"
+            )
+            continue
+        for source_id, raw_entry in sources.items():
+            entry = _as_dict(raw_entry)
+            if entry is None:
+                report.error(
+                    f'sources block (line {block.line}): entry "{source_id}" must be an object'
+                )
+                continue
+            for text_key in ("text", "quote"):
+                if (
+                    text_key in entry
+                    and entry[text_key] is not None
+                    and not isinstance(entry[text_key], str)
+                ):
+                    report.error(
+                        f'sources block (line {block.line}): entry "{source_id}".{text_key} must be a string'
+                    )
+            if "documents" in entry and entry["documents"] is not None:
+                docs_raw = entry["documents"]
+                if not isinstance(docs_raw, list):
+                    report.error(
+                        f'sources block (line {block.line}): entry "{source_id}".documents must be a list'
+                    )
+                    continue
+                for doc_idx, raw_doc in enumerate(cast(list[object], docs_raw)):
+                    doc = _as_dict(raw_doc)
+                    if doc is None or not isinstance(doc.get("url"), str) or not doc["url"].strip():
+                        report.error(
+                            f'sources block (line {block.line}): entry "{source_id}".documents[{doc_idx}] '
+                            'must be an object with a non-empty "url" string'
+                        )
+                        continue
+                    for day_key in ("published", "retrieved"):
+                        if (
+                            day_key in doc
+                            and doc[day_key] is not None
+                            and not isinstance(doc[day_key], str)
+                        ):
+                            report.error(
+                                f'sources block (line {block.line}): entry "{source_id}".documents[{doc_idx}].'
+                                f"{day_key} must be a string"
+                            )
+
+
+def _check_whatifs(report: _Report) -> None:
+    """Validate `table[data-whatif]` structure and `data-base` bounds."""
+    for whatif in report.fragment.whatifs:
+        if whatif.tag != "table":
+            report.error(f"data-whatif (line {whatif.line}) must be placed on a <table> element")
+            continue
+        if whatif.head_cols < 2:
+            report.error(
+                f"table[data-whatif] (line {whatif.line}) needs a <thead> row with at least two columns"
+            )
+        if whatif.body_rows < 2:
+            report.error(
+                f"table[data-whatif] (line {whatif.line}) needs at least two body rows so the slider can move"
+            )
+        if whatif.base is not None and whatif.base.strip() != "":
+            raw_base = whatif.base.strip()
+            try:
+                base_idx = int(raw_base)
+            except ValueError:
+                report.error(
+                    f'table[data-whatif] (line {whatif.line}): data-base "{whatif.base}" must be an integer row index'
+                )
+            else:
+                if whatif.body_rows >= 2 and not 0 <= base_idx < whatif.body_rows:
+                    report.error(
+                        f"table[data-whatif] (line {whatif.line}): data-base {base_idx} is outside "
+                        f"0..{whatif.body_rows - 1}"
+                    )
+
+
+def _check_scenario_payload(report: _Report, line: int, data: dict[str, Any]) -> None:
+    """Validate a `[data-scenario]` JSON payload against runtime.js `buildScenario`."""
+    prefix = f"[data-scenario] (line {line})"
+    raw_names: object = data.get("names")
+    if (
+        not isinstance(raw_names, list)
+        or not raw_names
+        or not all(isinstance(item, str) for item in cast(list[object], raw_names))
+    ):
+        report.error(f'{prefix}: "names" must be a non-empty list of strings')
+        return
+    names_len = len(cast(list[object], raw_names))
+    raw_inputs: object = data.get("inputs")
+    if not isinstance(raw_inputs, list) or not raw_inputs:
+        report.error(f'{prefix}: "inputs" must be a non-empty list of input objects')
+        return
+    stop_counts: list[int] = []
+    for idx, raw_input in enumerate(cast(list[object], raw_inputs)):
+        inp = _as_dict(raw_input)
+        if inp is None:
+            report.error(f"{prefix}: inputs[{idx}] must be an object")
+            return
+        if "label" in inp and not isinstance(inp["label"], str):
+            report.error(f"{prefix}: inputs[{idx}].label must be a string")
+        raw_stops: object = inp.get("stops")
+        if (
+            not isinstance(raw_stops, list)
+            or len(cast(list[object], raw_stops)) < 2
+            or not all(isinstance(stop, str) for stop in cast(list[object], raw_stops))
+        ):
+            report.error(f"{prefix}: inputs[{idx}].stops must be a list of at least two strings")
+            return
+        stops_len = len(cast(list[object], raw_stops))
+        stop_counts.append(stops_len)
+        base: object = inp.get("base", 0)
+        if isinstance(base, bool) or not isinstance(base, int) or not 0 <= base < stops_len:
+            report.error(f"{prefix}: inputs[{idx}].base must be an integer in 0..{stops_len - 1}")
+    if (
+        "base_label" in data
+        and data["base_label"] is not None
+        and not isinstance(data["base_label"], str)
+    ):
+        report.error(f'{prefix}: "base_label" must be a string')
+    total = math.prod(stop_counts)
+    raw_readout: object = data.get("readout")
+    if not isinstance(raw_readout, list) or len(cast(list[object], raw_readout)) != total:
+        report.error(f'{prefix}: "readout" must hold {total} rows, one per combination of stops')
+    else:
+        for r_idx, row in enumerate(cast(list[object], raw_readout)):
+            if not isinstance(row, list) or len(cast(list[object], row)) != names_len:
+                report.error(
+                    f"{prefix}: readout[{r_idx}] must be a list of {names_len} values matching names"
+                )
+                break
+    raw_charts: object = data.get("charts")
+    if raw_charts is None:
+        return
+    if not isinstance(raw_charts, list):
+        report.error(f'{prefix}: "charts" must be a list')
+        return
+    for c_idx, raw_line in enumerate(cast(list[object], raw_charts)):
+        line_obj = _as_dict(raw_line)
+        if line_obj is None:
+            report.error(f"{prefix}: charts[{c_idx}] must be an object")
+            continue
+        chart_id = line_obj.get("chart")
+        series_name = line_obj.get("series")
+        if not isinstance(chart_id, str) or not isinstance(series_name, str):
+            report.error(f'{prefix}: charts[{c_idx}] must name string "chart" and "series"')
+            continue
+        if chart_id not in report.charts:
+            report.error(
+                f'{prefix}: charts[{c_idx}] names chart "{chart_id}", which is not declared'
+            )
+        line_inputs: object = line_obj.get("inputs")
+        if not isinstance(line_inputs, list) or not all(
+            isinstance(at, int) and not isinstance(at, bool) and 0 <= at < len(stop_counts)
+            for at in cast(list[object], line_inputs)
+        ):
+            report.error(
+                f"{prefix}: charts[{c_idx}].inputs must list valid input indices in 0..{len(stop_counts) - 1}"
+            )
+            continue
+        expected_rows = math.prod(stop_counts[at] for at in cast(list[int], line_inputs))
+        line_rows: object = line_obj.get("rows")
+        if not isinstance(line_rows, list) or len(cast(list[object], line_rows)) != expected_rows:
+            report.error(
+                f"{prefix}: charts[{c_idx}].rows must hold {expected_rows} entries for its inputs"
+            )
+
+
+def _check_interactive(report: _Report) -> None:
+    """Validate `[data-explore]` and `[data-scenario]` JSON blocks."""
+    for block in report.fragment.interactive:
+        attr = f"data-{block.kind}"
+        if not block.scripts:
+            report.error(
+                f'[{attr}] (line {block.line}) needs a <script type="application/json"> block'
+            )
+            continue
+        script_line, text = block.scripts[0]
+        try:
+            raw: object = json.loads(text, parse_constant=_reject_constant)
+        except json.JSONDecodeError as error:
+            where = f"line {script_line + error.lineno - 1}, column {error.colno}"
+            report.error(f"[{attr}] ({where}): the JSON block is not valid ({error.msg})")
+            continue
+        except ValueError as error:
+            report.error(f"[{attr}] (line {script_line}): the JSON block is not valid ({error})")
+            continue
+        parsed = _as_dict(raw)
+        if parsed is None:
+            report.error(f"[{attr}] (line {script_line}): the JSON block must be an object")
+            continue
+        if block.kind == "explore":
+            report.explores.append({"line": block.line, "config": parsed})
+        else:
+            _check_scenario_payload(report, block.line, parsed)
 
 
 def _row_fields(chart: _Chart) -> list[str]:
@@ -623,6 +1066,33 @@ def _row_fields(chart: _Chart) -> list[str]:
     for row in chart.rows:
         fields.update(dict.fromkeys(row))
     return list(fields)
+
+
+def _check_tips(report: _Report, name: str, tips: object) -> None:
+    """Validate chart `tips`: list of null or [head, [label, value], ...] matching core.js."""
+    if not isinstance(tips, list):
+        report.error(f'{name}: "tips" must be a list of tooltip entries (or null)')
+        return
+    for idx, entry in enumerate(cast(list[object], tips)):
+        if entry is None:
+            continue
+        if not isinstance(entry, list) or not entry:
+            report.error(f"{name}: tips[{idx}] must be null or a list [head, [label, value], ...]")
+            return
+        entry_list = cast(list[object], entry)
+        if not isinstance(entry_list[0], str):
+            report.error(f"{name}: tips[{idx}][0] (the tooltip heading) must be a string")
+            return
+        for row_idx, row in enumerate(entry_list[1:], start=1):
+            if (
+                not isinstance(row, list)
+                or len(cast(list[object], row)) != 2
+                or not all(isinstance(cell, str) for cell in cast(list[object], row))
+            ):
+                report.error(
+                    f"{name}: tips[{idx}][{row_idx}] must be a [label, value] pair of strings"
+                )
+                return
 
 
 def _check_chart(report: _Report, chart: _Chart) -> None:
@@ -651,10 +1121,19 @@ def _check_chart(report: _Report, chart: _Chart) -> None:
         )
     if "allPoints" in spec and not isinstance(spec["allPoints"], bool):
         report.error(f'{name}: "allPoints" must be a boolean')
-    filters = spec.get("filters", [])
-    if not isinstance(filters, list) or not all(isinstance(f, str) for f in filters):
+    if "digits" in spec:
+        digits: object = spec["digits"]
+        if isinstance(digits, bool) or not isinstance(digits, int) or not 0 <= digits <= 20:
+            report.error(f'{name}: "digits" must be an integer between 0 and 20')
+    if "tips" in spec:
+        _check_tips(report, name, spec["tips"])
+    raw_filters: object = spec.get("filters", [])
+    if not isinstance(raw_filters, list) or not all(
+        isinstance(f, str) for f in cast(list[object], raw_filters)
+    ):
         report.error(f'{name}: "filters" must be a list of slicer ids')
         return
+    filters = cast(list[str], raw_filters)
     for slicer_id in filters:
         if slicer_id not in report.slicers:
             report.error(
@@ -675,10 +1154,10 @@ def _check_chart(report: _Report, chart: _Chart) -> None:
     _check_unfiltered(report, chart, name)
     if spec.get("orient", "auto") not in ("auto", "keep", "narrow"):
         report.error(f'{name}: "orient" must be auto, keep or narrow')
-    aspect = spec.get("aspect", "16:9")
+    aspect: object = spec.get("aspect", "16:9")
     if not re.fullmatch(r"\d+(\.\d+)?:\d+(\.\d+)?", str(aspect)):
         report.error(f'{name}: "aspect" must look like "16:9", not {json.dumps(aspect)}')
-    min_height = spec.get("minHeight", 240)
+    min_height: object = spec.get("minHeight", 240)
     if isinstance(min_height, bool) or not isinstance(min_height, int | float) or min_height <= 0:
         report.error(f'{name}: "minHeight" must be a number of pixels')
     option = chart.option
@@ -735,7 +1214,7 @@ def _fields_of(report: _Report, chart: _Chart, value: str) -> list[str]:
         return [value]
     slicer = _metric_slicer(report, chart, token.group(1))
     if slicer is not None:
-        return [o["y"] for o in slicer["options"]]
+        return [str(o["y"]) for o in _as_dict_list(slicer.get("options"))]
     # {metric} with no metric slicer is reported once, by the chart check; any other value is a field name.
     return [] if token.group(1) == "metric" and "metric" not in report.slicers else [value]
 
@@ -746,15 +1225,19 @@ def _check_fields(report: _Report, chart: _Chart) -> None:
     known = f"the rows have {', '.join(fields)}" if fields else "the chart has no rows"
     for position, entry in enumerate(chart.series):
         wanted: list[tuple[str, str]] = []
-        for key, value in (entry.get("encode") or {}).items():
+        encode = _as_dict(entry.get("encode")) or {}
+        for key, value in encode.items():
             if isinstance(value, str) and key in ("x", "y", "itemName", "value"):
                 wanted += [(f"encode.{key}", f) for f in _fields_of(report, chart, value)]
-        if isinstance(entry.get("seriesBy"), str):
-            wanted.append(("seriesBy", entry["seriesBy"]))
-        if wanted and entry.get("type") not in _TIDY_SERIES and "seriesBy" in entry:
-            report.error(
-                f"{name}: series {position} uses seriesBy, which bar, line and scatter take"
-            )
+        if "seriesBy" in entry:
+            if entry.get("type") not in _SERIES_BY_TYPES:
+                report.error(
+                    f"{name}: series {position} uses seriesBy, which bar, line and scatter take"
+                )
+            elif isinstance(entry["seriesBy"], str) and entry["seriesBy"]:
+                wanted.append(("seriesBy", entry["seriesBy"]))
+            else:
+                report.error(f'{name}: series {position} "seriesBy" must be a row field name')
         for where, field_name in wanted:
             if field_name not in fields:
                 report.error(
@@ -777,14 +1260,15 @@ def _check_fields(report: _Report, chart: _Chart) -> None:
 
 def _check_unfiltered(report: _Report, chart: _Chart, name: str) -> None:
     """Read ``unfiltered``: the slicers the chart says it does not obey, and why, if it says why."""
-    raw = chart.block.get("unfiltered", [])
-    if isinstance(raw, dict):
-        if not all(isinstance(reason, str) and reason.strip() for reason in raw.values()):
+    raw: object = chart.block.get("unfiltered", [])
+    raw_dict = _as_dict(raw)
+    if raw_dict is not None:
+        if not all(isinstance(reason, str) and reason.strip() for reason in raw_dict.values()):
             report.error(
                 f'{name}: every "unfiltered" reason must say something; drop the empty one'
             )
             return
-    elif not isinstance(raw, list) or not all(isinstance(f, str) for f in raw):
+    elif not isinstance(raw, list) or not all(isinstance(f, str) for f in cast(list[object], raw)):
         report.error(
             f'{name}: "unfiltered" must be a list of slicer ids, or an object of id to reason'
         )
@@ -844,8 +1328,12 @@ def _expanded_series(chart: _Chart) -> int:
             continue
         by = entry.get("seriesBy")
         if isinstance(by, str):
-            order = entry.get("seriesOrder")
-            values = order if isinstance(order, list) else {str(r.get(by)) for r in rows if by in r}
+            order: object = entry.get("seriesOrder")
+            values: list[Any] | set[str] = (
+                cast(list[Any], order)
+                if isinstance(order, list)
+                else {str(r.get(by)) for r in rows if by in r}
+            )
             count += len(values)
         else:
             count += 1
@@ -854,12 +1342,21 @@ def _expanded_series(chart: _Chart) -> int:
 
 def _categories(chart: _Chart) -> list[str]:
     axis = _as_list(chart.option.get("xAxis"))
-    if axis and isinstance(axis[0], dict) and isinstance(axis[0].get("data"), list):
-        return [str(c) for c in axis[0]["data"]]
+    first_axis = _as_dict(axis[0]) if axis else None
+    if first_axis is not None and isinstance(first_axis.get("data"), list):
+        items = cast(list[object], first_axis["data"])
+        out: list[str] = []
+        for item in items:
+            item_dict = _as_dict(item)
+            if item_dict is not None:
+                out.append(str(item_dict.get("value", item_dict.get("name", ""))))
+            else:
+                out.append(str(item))
+        return out
     seen: dict[str, None] = {}
     for entry in chart.series:
-        encode = entry.get("encode") or {}
-        field_name = encode.get("x") if isinstance(encode, dict) else None
+        encode = _as_dict(entry.get("encode")) or {}
+        field_name = encode.get("x")
         if isinstance(field_name, str):
             seen.update(dict.fromkeys(str(r[field_name]) for r in chart.rows if field_name in r))
     return list(seen)
@@ -870,7 +1367,9 @@ def _warn_chart(report: _Report, chart: _Chart) -> None:
         return
     name = f'chart "{chart.id}"'
     title = _as_list(chart.option.get("title"))
-    first = title[0] if title and isinstance(title[0], dict) else {}
+    first = _as_dict(title[0]) if title else {}
+    if first is None:
+        first = {}
     if not first.get("text"):
         report.warn(f"{name} has no title.text; give it a title that says what it shows")
     if not first.get("subtext"):
@@ -884,18 +1383,22 @@ def _warn_chart(report: _Report, chart: _Chart) -> None:
             f"{name} draws {drawn} series, more than colour alone can tell apart ({_COLOUR_SERIES}); "
             "keep the top five and fold the rest into 其他, or highlight one series"
         )
-    y_axes = [a for a in _as_list(chart.option.get("yAxis")) if isinstance(a, dict)]
+    y_axes = [
+        axis_map
+        for a in _as_list(chart.option.get("yAxis"))
+        if (axis_map := _as_dict(a)) is not None
+    ]
     if sum(a.get("type", "value") == "value" for a in y_axes) >= 2:
         report.warn(f"{name} has two value axes; use one, or split it into two charts")
     series = chart.series
     x_axis = _as_list(chart.option.get("xAxis"))
+    first_x = _as_dict(x_axis[0]) if x_axis else None
     vertical = (
-        series
+        bool(series)
         and all(s.get("type") == "bar" for s in series)
-        and x_axis
-        and isinstance(x_axis[0], dict)
-        and x_axis[0].get("type", "category") == "category"
-        and not any(isinstance(a, dict) and a.get("type") == "category" for a in y_axes)
+        and first_x is not None
+        and first_x.get("type", "category") == "category"
+        and not any(a.get("type") == "category" for a in y_axes)
     )
     if vertical and chart.spec.get("orient", "auto") == "auto":
         categories = _categories(chart)
@@ -904,6 +1407,40 @@ def _warn_chart(report: _Report, chart: _Chart) -> None:
                 f"{name} is a vertical bar chart with long or many category labels; the runtime lays "
                 'it out horizontally on narrow widths (set "orient": "keep" to stop that)'
             )
+
+
+def _srcset_urls(value: str) -> list[str]:
+    """Extract every candidate URL from an HTML srcset attribute (WHATWG HTML §4.8.4.2.1)."""
+    urls: list[str] = []
+    pos, end = 0, len(value)
+    while pos < end:
+        while pos < end and (value[pos].isspace() or value[pos] == ","):
+            pos += 1
+        if pos >= end:
+            break
+        start = pos
+        while pos < end and not value[pos].isspace():
+            pos += 1
+        url = value[start:pos]
+        if url.endswith(","):
+            stripped = url.rstrip(",")
+            if stripped:
+                urls.append(stripped)
+            continue
+        urls.append(url)
+        # WHATWG §4.8.4.2.1 tracks parentheses as a flat boolean state (not a nesting counter), so
+        # a single ')' closes any run of '(' and exposes a following comma as a candidate separator.
+        in_parens = False
+        while pos < end:
+            ch = value[pos]
+            pos += 1
+            if ch == "(":
+                in_parens = True
+            elif ch == ")":
+                in_parens = False
+            elif ch == "," and not in_parens:
+                break
+    return urls
 
 
 def _check_markup(report: _Report) -> None:
@@ -920,7 +1457,14 @@ def _check_markup(report: _Report) -> None:
                 "write the code inline"
             )
         for key, value in attrs.items():
-            if key in _URL_ATTRIBUTES and value.strip() and not _allowed_url(value):
+            if key == "srcset":
+                for candidate in _srcset_urls(value):
+                    if not _allowed_url(candidate):
+                        report.error(
+                            f'{key}="{candidate[:50]}" (line {line}) cannot work in the sandbox: '
+                            "only data: URLs and #fragments do; write an address as plain text instead"
+                        )
+            elif key in _URL_ATTRIBUTES and value.strip() and not _allowed_url(value):
                 report.error(
                     f'{key}="{value.strip()[:50]}" (line {line}) cannot work in the sandbox: only '
                     "data: URLs and #fragments do; write an address as plain text instead"
@@ -937,18 +1481,21 @@ def _allowed_url(value: str) -> bool:
 
 
 def _check_css(report: _Report, css: str, line: int) -> None:
-    for _quote, target in _CSS_URL.findall(css):
+    for match in _CSS_URL.finditer(css):
+        target = match.group(2)
         if target and not _allowed_url(target):
             report.error(
                 f"url({target[:50]}) (line {line}) cannot load in the sandbox; use a data: URL "
                 "or draw it with CSS"
             )
-    for target in _CSS_IMPORT.findall(css):
+    for match in _CSS_IMPORT.finditer(css):
+        target = match.group(1)
         if not _allowed_url(target):
             report.error(
                 f"@import {target[:50]} (line {line}) cannot load in the sandbox; inline the CSS"
             )
-    for number, unit in _FONT_SIZE.findall(css):
+    for match in _FONT_SIZE.finditer(css):
+        number, unit = match.group(1), match.group(2)
         pixels = float(number) * {"px": 1.0, "pt": 4 / 3, "rem": 16.0, "em": 16.0}[unit.lower()]
         if pixels < 11:
             report.warn(
@@ -1092,7 +1639,7 @@ def _document_language(document: str) -> str | None:
     return _language_tag(value) or None
 
 
-def _node_context(report: _Report, lang: str | None = None) -> dict[str, Any]:
+def _node_context(report: _Report, lang: str | None = None) -> _NodeContext:
     """What every chart job carries so a {id} token reads as it does in the browser."""
     return {
         "slicers": {
@@ -1103,12 +1650,17 @@ def _node_context(report: _Report, lang: str | None = None) -> dict[str, Any]:
     }
 
 
-def _node(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Run chart jobs through the node renderer: the browser's own ``prepare``, drawn as SVG."""
+def _node(
+    jobs: list[_ChartJob], *, explores: list[_ExploreCheckJob] | None = None
+) -> list[_NodeResult]:
+    """Run chart and explore jobs through the node renderer: the browser's own ``prepare`` and ``Explore.read``."""
+    payload: _NodeRequest = {"jobs": jobs}
+    if explores:
+        payload["explores"] = explores
     try:
         drawn = subprocess.run(  # noqa: S603 - argv list, no shell, a fixed executable
             ["node", str(_REPORT / "preview.cjs")],  # noqa: S607 - node is on the image's PATH
-            input=json.dumps({"jobs": jobs}),
+            input=json.dumps(payload),
             capture_output=True,
             text=True,
             timeout=300,
@@ -1121,31 +1673,42 @@ def _node(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ) from error
     if drawn.returncode:
         raise ReportError(f"the chart renderer failed: {drawn.stderr.strip()[:300]}")
-    return json.loads(drawn.stdout)
+    parsed: object = json.loads(drawn.stdout)
+    if not isinstance(parsed, list):
+        raise ReportError("the chart renderer returned an unexpected response")
+    return [
+        cast(_NodeResult, item) for item in cast(list[object], parsed) if isinstance(item, dict)
+    ]
 
 
 def _check_drawing(report: _Report, lang: str | None = None) -> None:
-    """Draw every chart at 360 and 900 for each state of its first filter, and keep ECharts' message."""
-    jobs = [
+    """Draw every chart at 360 and 900 for each state of its first filter, and validate `[data-explore]` via Node."""
+    context = _node_context(report, lang)
+    jobs: list[_ChartJob] = [
         {
             "id": c.id,
             "spec": _runtime_spec(report, c),
             "widths": list(_PREVIEW_WIDTHS),
             "sweep": True,
             "svg": False,
-            **_node_context(report, lang),
+            "slicers": context["slicers"],
+            "lang": context["lang"],
         }
         for c in report.charts.values()
         if c.spec is not None
     ]
-    if not jobs:
+    if not jobs and not report.explores:
         return
     reported: set[tuple[str, str]] = set()
-    for result in _node(jobs):
-        chart_id = result["id"]
-        where = f'chart "{chart_id}" at {result["width"]}px'
-        if result.get("state"):
-            where += f" with {json.dumps(result['state'], ensure_ascii=False)}"
+    for result in _node(jobs, explores=report.explores):
+        if result.get("kind") == "explore":
+            if "error" in result:
+                report.error(f"[data-explore] (line {result.get('line', 0)}): {result['error']}")
+            continue
+        chart_id = result.get("id", "?")
+        where = f'chart "{chart_id}" at {result.get("width", 0)}px'
+        if state := result.get("state"):
+            where += f" with {json.dumps(state, ensure_ascii=False)}"
         if "error" in result and (chart_id, result["error"]) not in reported:
             reported.add((chart_id, result["error"]))
             report.error(
@@ -1166,6 +1729,9 @@ def _check(source: str, lang: str | None = None) -> _Report:
     _read_datasets(report)
     _read_blocks(report)
     _read_slicers(report)
+    _check_sources(report)
+    _check_whatifs(report)
+    _check_interactive(report)
     for chart in report.charts.values():
         _check_chart(report, chart)
     _check_markup(report)
@@ -1233,7 +1799,7 @@ def _embed_source(fragment: str, title: str | None) -> str:
     )
 
 
-def _read_source(document: str) -> dict[str, Any]:
+def _read_source(document: str) -> _SourceBlock:
     """The fragment a built report carries, verified against the digest the block states."""
     match = re.search(
         rf'<script type="application/json" id="{_SOURCE_ID}">(.*?)</script>', document, re.DOTALL
@@ -1245,12 +1811,13 @@ def _read_source(document: str) -> dict[str, Any]:
             "may have lost it"
         )
     try:
-        payload = json.loads(match.group(1))
+        raw_payload: object = json.loads(match.group(1))
     except ValueError as error:
         raise ReportError(
             f"the {_SOURCE_ID} block is not valid JSON ({error}); build the report again"
         ) from error
-    if not isinstance(payload, dict):
+    payload = _as_dict(raw_payload)
+    if payload is None:
         raise ReportError(f"the {_SOURCE_ID} block is not an object; build the report again")
     if payload.get("format") != _SOURCE_FORMAT or payload.get("codec") != _SOURCE_CODEC:
         raise ReportError(
@@ -1273,7 +1840,9 @@ def _read_source(document: str) -> dict[str, Any]:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
         raise ReportError(f"the {_SOURCE_ID} block is not valid UTF-8 ({error})") from error
-    return {"text": text, "title": payload.get("title"), "bytes": len(raw)}
+    raw_title = payload.get("title")
+    title = raw_title if isinstance(raw_title, str) else None
+    return {"text": text, "title": title, "bytes": len(raw)}
 
 
 def _document(fragment: str, found: _Fragment, title: str | None, lang: str | None = None) -> str:
@@ -1302,14 +1871,16 @@ def _document(fragment: str, found: _Fragment, title: str | None, lang: str | No
 
 def _check_wiring_responds(report: _Report, lang: str | None = None) -> None:
     """Ask every chart that lists a slicer whether its drawing moves when that slicer does."""
-    jobs = [
+    context = _node_context(report, lang)
+    jobs: list[_ChartJob] = [
         {
             "id": chart.id,
             "spec": _runtime_spec(report, chart),
             "width": _PREVIEW_WIDTHS[-1],
             "sweep": True,
             "render": False,
-            **_node_context(report, lang),
+            "slicers": context["slicers"],
+            "lang": context["lang"],
         }
         for chart in report.charts.values()
         if chart.spec is not None and chart.filters
@@ -1321,12 +1892,14 @@ def _check_wiring_responds(report: _Report, lang: str | None = None) -> None:
     for result in _node(jobs):
         if "error" in result:
             continue  # what ECharts cannot draw is already an error, from _check_drawing
+        chart_id = result.get("id", "")
+        digest = result.get("digest", "")
         state = result.get("state")
         if not state:
-            standing[result["id"]] = result["digest"]
+            standing[chart_id] = digest
             continue
         ((slicer_id, value),) = state.items()
-        moved.setdefault(result["id"], {})[slicer_id] = (value, result["digest"])
+        moved.setdefault(chart_id, {})[slicer_id] = (value, digest)
     for chart_id, by_slicer in moved.items():
         for slicer_id, (value, digest) in by_slicer.items():
             if digest != standing.get(chart_id):
@@ -1338,21 +1911,33 @@ def _check_wiring_responds(report: _Report, lang: str | None = None) -> None:
             )
 
 
-def _preview_name(result: dict[str, Any]) -> str:
+def _preview_name(result: Mapping[str, Any]) -> str:
     """A preview's file name: the chart and its width, plus the slicer state it was drawn in."""
-    state = result.get("state")
+    state = _as_dict(result.get("state"))
     if not state:
         return f"{result['id']}-{result['width']}.png"
     ((slicer_id, value),) = state.items()
     if isinstance(value, list):
-        value = "+".join(str(part) for part in value)
+        value = "+".join(str(part) for part in cast(list[object], value))
     chosen = re.sub(r"[^\w.+-]+", "_", str(value)).strip("_")
     return f"{result['id']}-{result['width']}@{slicer_id}={chosen}.png"
 
 
+def _confined_preview_path(directory: Path, filename: str) -> Path:
+    """Ensure a preview filename stays a single file directly inside ``directory``."""
+    if "\x00" in filename or "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+        raise ReportError(f"unsafe preview filename {filename!r}")
+    root = directory.resolve()
+    target = (root / filename).resolve()
+    if target.parent != root:
+        raise ReportError(f"preview path {filename!r} escapes --preview directory")
+    return target
+
+
 def _preview(report: _Report, directory: Path, dark: bool, lang: str | None = None) -> None:
     """Write each chart at DIR/<chart-id>-360.png and -900.png, plus its <chart>-900@<id>=<value> states."""
-    jobs = [
+    context = _node_context(report, lang)
+    jobs: list[_ChartJob] = [
         {
             "id": chart.id,
             "spec": _runtime_spec(report, chart),
@@ -1361,7 +1946,8 @@ def _preview(report: _Report, directory: Path, dark: bool, lang: str | None = No
             # so the author sees with their own eyes that it follows the controls.
             "sweep": width == _PREVIEW_WIDTHS[-1] and bool(chart.filters),
             "mode": "dark" if dark else "light",
-            **_node_context(report, lang),
+            "slicers": context["slicers"],
+            "lang": context["lang"],
         }
         for chart in report.charts.values()
         if chart.spec is not None
@@ -1369,12 +1955,12 @@ def _preview(report: _Report, directory: Path, dark: bool, lang: str | None = No
     ]
     for result in _node(jobs):
         if "error" in result:
-            raise ReportError(f'chart "{result["id"]}": {result["error"]}')
-        target = directory / _preview_name(result)
+            raise ReportError(f'chart "{result.get("id", "?")}": {result["error"]}')
+        target = _confined_preview_path(directory, _preview_name(result))
+        width = result.get("width", _PREVIEW_WIDTHS[-1])
+        svg = result.get("svg", "")
         try:
-            missing = echarts_render.rasterize(
-                result["svg"], target, _PREVIEW_SCALE[result["width"]]
-            )
+            missing = echarts_render.rasterize(svg, target, _PREVIEW_SCALE[width])
         except echarts_render.RenderError as error:
             # The report is the deliverable and the preview is an aid, so a rasteriser that is
             # missing (or a chart it cannot draw) skips the previews, says so in the warnings the
@@ -1597,7 +2183,6 @@ whose block this build cannot read, or one whose bytes do not match the digest t
 refused, and the call says which.
 """
 
-
 _CHECK_RULES = """\
 verify a finished report: it carries the fragment it was built from (html-report build embeds it),
 that fragment rebuilds to these exact bytes, and the page holds at least one paired chart (a
@@ -1652,15 +2237,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     check_parser.add_argument("report", type=Path, help="a report this command built")
     args = parser.parse_args(argv)
-    if getattr(args, "lang", None) is not None and not _language_tag(args.lang):
-        parser.error(
-            f"--lang {args.lang!r} is not a BCP-47 language tag (examples: en, zh-CN, ja-JP)"
-        )
-    if args.command == "source":
-        return source(args.report, args.out)
-    if args.command == "check":
-        return check(args.report)
-    return build(args.source, args.out, args.title, args.preview, args.preview_dark, args.lang)
+    lang: object = getattr(args, "lang", None)
+    if lang is not None and not _language_tag(lang):
+        parser.error(f"--lang {lang!r} is not a BCP-47 language tag (examples: en, zh-CN, ja-JP)")
+    command = cast(str, args.command)
+    if command == "source":
+        return source(cast(Path, args.report), cast(Path, args.out))
+    if command == "check":
+        return check(cast(Path, args.report))
+    return build(
+        cast(Path, args.source),
+        cast(Path, args.out),
+        cast(str | None, args.title),
+        cast(Path | None, args.preview),
+        cast(bool, args.preview_dark),
+        cast(str | None, lang),
+    )
 
 
 if __name__ == "__main__":

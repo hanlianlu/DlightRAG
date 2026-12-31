@@ -38,10 +38,18 @@ class QueryWorkspaceSelection(ClientContractModel):
         return self
 
 
+def _empty_query_images() -> list[QueryImage]:
+    return []
+
+
+def _empty_attachments() -> list[AnswerAttachmentLink]:
+    return []
+
+
 class RetrieveInput(QueryWorkspaceSelection, RetrieveRequestContract):
     filters: dict[str, Any] | None = None
     query_images: list[QueryImage] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
-        default_factory=list,
+        default_factory=_empty_query_images,
         max_length=MAX_QUERY_IMAGES,
     )
     idempotency_key: str | None = Field(default=None, max_length=255)
@@ -50,7 +58,7 @@ class RetrieveInput(QueryWorkspaceSelection, RetrieveRequestContract):
 class AnswerInput(QueryWorkspaceSelection, AnswerRequestContract):
     filters: dict[str, Any] | None = None
     attachments: list[AnswerAttachmentLink] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
-        default_factory=list,
+        default_factory=_empty_attachments,
     )
     idempotency_key: str | None = Field(default=None, max_length=255)
 

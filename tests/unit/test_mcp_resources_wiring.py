@@ -252,6 +252,8 @@ async def test_run_resource_host_reads_only_pinned_connections_and_hides_failure
     failed = await host.read_resource(connection="Notion", uri="notion://docs/a", runtime=runtime)
     assert failed.is_error
     assert "private token" not in failed.text_content
+    assert "do not retry automatically" not in failed.text_content
+    assert "may retry" in failed.text_content
 
 
 if __name__ == "__main__":  # pragma: no cover

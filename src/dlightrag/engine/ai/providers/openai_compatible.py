@@ -387,10 +387,6 @@ class OpenAICompatibleProvider(CompletionProvider):
     ``model_kwargs`` are routed to ``extra_body`` for provider extensions; on
     Response requests, product-owned policy fields are rejected first.
 
-    Tracks ``last_reasoning`` — the ``reasoning_content`` from the most
-    recent completion or stream call, for optional display or observability.
-    That attribute is a read-only mirror, never the transport.
-
     Reasoning that must survive a tool loop travels in ``provider_state``: a
     tool turn stores the provider's own ``reasoning_content`` and
     ``reasoning_details``, and :func:`_openai_tool_messages` echoes them back
@@ -499,7 +495,6 @@ class OpenAICompatibleProvider(CompletionProvider):
         response = await client.chat.completions.create(**call_kwargs)
         choice = response.choices[0]
         message = choice.message
-        self.last_reasoning = self._extract_reasoning(message)
         return CompletionOutput(
             message.content or "",
             usage_details=usage_to_dict(getattr(response, "usage", None)),
@@ -508,6 +503,7 @@ class OpenAICompatibleProvider(CompletionProvider):
                 getattr(choice, "finish_reason", None),
                 has_tool_calls=False,
             ),
+            reasoning=self._extract_reasoning(message),
         )
 
     def _apply_chat_tool_cache_options(
@@ -605,7 +601,7 @@ class OpenAICompatibleProvider(CompletionProvider):
         response = await self._create_chat_completion(call_kwargs)
         choice = response.choices[0]
         message = choice.message
-        self.last_reasoning = self._extract_reasoning(message)
+        reasoning = self._extract_reasoning(message)
         normalized_calls = tuple(
             _openai_tool_call(call) for call in (getattr(message, "tool_calls", None) or ())
         )
@@ -616,7 +612,7 @@ class OpenAICompatibleProvider(CompletionProvider):
         usage = getattr(response, "usage", None)
         return AssistantTurn(
             text=str(getattr(message, "content", None) or ""),
-            reasoning=self.last_reasoning,
+            reasoning=reasoning,
             tool_calls=normalized_calls,
             stop_reason=stop_reason,
             usage_details=usage_to_dict(usage),
@@ -736,7 +732,6 @@ class OpenAICompatibleProvider(CompletionProvider):
             raise IncompleteStreamError("OpenAI-compatible stream ended without a finish_reason")
 
         reasoning = "".join(reasoning_parts)
-        self.last_reasoning = reasoning
         calls = tuple(
             _openai_tool_call_parts(
                 parts["id"],
@@ -838,7 +833,6 @@ class OpenAICompatibleProvider(CompletionProvider):
                 response_format=response_format,
                 model_kwargs=model_kwargs,
                 usage_holder=usage_holder,
-                set_reasoning=lambda value: setattr(self, "last_reasoning", value),
                 official_openai=is_official_openai_base_url(self._base_url),
                 openrouter=is_openrouter_base_url(self._base_url),
             )
@@ -860,7 +854,6 @@ class OpenAICompatibleProvider(CompletionProvider):
         if model_kwargs:
             call_kwargs["extra_body"] = model_kwargs
         response = await self._open_stream(call_kwargs)
-        reasoning_parts: list[str] = []
         finish_reason: Any = None
         usage: Any = None
         served: Any = None
@@ -878,13 +871,8 @@ class OpenAICompatibleProvider(CompletionProvider):
                 if isinstance(chunk_finish, str) and chunk_finish:
                     finish_reason = chunk_finish
                 delta = choice.delta
-                extras = getattr(delta, "model_extra", None) or {}
-                rc = extras.get("reasoning_content")
-                if isinstance(rc, str) and rc:
-                    reasoning_parts.append(rc)
                 if delta.content is not None:
                     yield delta.content
-        self.last_reasoning = "".join(reasoning_parts)
         capture_stream_usage(usage_holder, usage, cost_fn=_cost_to_dict)
         capture_served_model(usage_holder, served)
         if finish_reason is None:

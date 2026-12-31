@@ -97,19 +97,19 @@ def test_the_goal_tools_are_declared_with_their_replay_facts() -> None:
 def test_a_skills_own_statement_of_done_is_what_achieved_means_and_the_host_checks_only_the_delivery() -> (
     None
 ):
-    """The goal section and `create_goal` say the same thing; in the vertical's tree, neither uses its vocabulary."""
+    """The goal section states the full contract; tool descriptions stay concise without duplicating it."""
     from dlightrag.agent_modules.goals.module import GOAL_GUIDANCE
 
     create = next(d for d in goal_tool_declarations() if d.name == "create_goal").description
+    update = next(d for d in goal_tool_declarations() if d.name == "update_goal").description
     assert "in its own words when its work is done" in GOAL_GUIDANCE
     assert "that is what achieved means" in GOAL_GUIDANCE
     assert "A delivery that passes is not the work done" in GOAL_GUIDANCE
     assert "where it does" in GOAL_GUIDANCE and "refusal to complete" in GOAL_GUIDANCE
-    assert "that is what the objective means by done" in create
-    assert "a delivery that passes is not the work done" in create
+    assert "statement of done" in create
     # the gate itself is unchanged: an unattested sealed delivery still refuses complete
     assert "`update_goal complete` is a refusal" in GOAL_GUIDANCE
-    assert "refuses complete while the Skill's sealed artifact is not attested" in create
+    assert "sealed delivery is attested" in update
 
 
 @pytest.mark.asyncio
@@ -670,3 +670,71 @@ def test_goal_declarations_are_research_tools_a_child_never_holds() -> None:
 
     child = {declaration.name for declaration in compose(registry, held, child=True).declarations}
     assert not set(GOAL_TOOL_NAMES) & child
+
+
+def test_goal_input_models_forbid_extra_fields_such_as_max_rounds() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        CreateGoalArgs.model_validate({"objective": "do work", "max_rounds": 10})
+    with pytest.raises(ValidationError):
+        UpdateGoalArgs.model_validate({"action": "edit", "max_rounds": 10})
+    with pytest.raises(ValidationError):
+        GetGoalArgs.model_validate({"extra": True})
+
+
+@pytest.mark.asyncio
+async def test_archive_completed_goal_runs_only_for_the_completing_run(tmp_path: Path) -> None:
+    """Follow-up turns after goal completion must NOT re-archive `workspace-snapshot.tar.gz`."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from dlightrag.agent_modules.goals.module import archive_completed_goal
+    from dlightrag.engine.agent.run.agentspace import RunAgentspace
+
+    service, _ = _service()
+    goal = await service.create(
+        owner_id=_OWNER,
+        session_id=_SESSION,
+        run_id="run-1",
+        objective="finish report",
+        max_rounds=4,
+    )
+    await service.update(
+        owner_id=_OWNER,
+        session_id=_SESSION,
+        run_id="run-1",
+        goal_id=goal.id,
+        revision=goal.revision,
+        action="complete",
+    )
+
+    workspace = tmp_path / "ws"
+    (workspace / "artifacts").mkdir(parents=True)
+    (workspace / "artifacts" / "report.md").write_text("# Done\n", encoding="utf-8")
+    bound = RunAgentspace(
+        epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
+    )
+
+    completing_session: Any = SimpleNamespace(
+        owner_id=_OWNER, run_id="run-1", pending_publications=[]
+    )
+    await archive_completed_goal(
+        session=completing_session,
+        bound=bound,
+        session_id=_SESSION,
+        goal_service=service,
+    )
+    assert len(completing_session.pending_publications) == 1
+    assert completing_session.pending_publications[0].filename == "workspace-snapshot.tar.gz"
+
+    follow_up_session: Any = SimpleNamespace(
+        owner_id=_OWNER, run_id="run-2", pending_publications=[]
+    )
+    await archive_completed_goal(
+        session=follow_up_session,
+        bound=bound,
+        session_id=_SESSION,
+        goal_service=service,
+    )
+    assert follow_up_session.pending_publications == []

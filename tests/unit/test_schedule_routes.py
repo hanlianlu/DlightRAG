@@ -588,20 +588,21 @@ async def test_settings_creates_edits_runs_and_deletes_a_schedule_through_the_we
         "schedules": [],
         "default_max_tokens_per_day": test_config.schedules.default_max_tokens_per_day,
     }
+    csrf = {"X-CSRF-Token": web.cookies["dlightrag_web_csrf"]}
 
-    created = await web.post("/web/api/schedules", json=BODY)
+    created = await web.post("/web/api/schedules", json=BODY, headers=csrf)
     assert created.status_code == 201
     schedule = created.json()
     path = f"/web/api/schedules/{schedule['schedule_id']}"
     assert schedule["next_fire_at"] == "2026-12-14T07:00:00.000000Z"
 
     assert (await web.get(path)).json() == schedule
-    edited = (await web.patch(path, json={"name": "Monday review"})).json()
+    edited = (await web.patch(path, json={"name": "Monday review"}, headers=csrf)).json()
     assert edited["name"] == "Monday review"
-    assert (await web.post(f"{path}/pause")).json()["state"] == "paused"
-    assert (await web.post(f"{path}/resume")).json()["state"] == "active"
+    assert (await web.post(f"{path}/pause", headers=csrf)).json()["state"] == "paused"
+    assert (await web.post(f"{path}/resume", headers=csrf)).json()["state"] == "active"
 
-    fire = (await web.post(f"{path}/run")).json()
+    fire = (await web.post(f"{path}/run", headers=csrf)).json()
     assert (fire["state"], fire["run_id"], fire["conversation_id"]) == (
         "started",
         "run-1",
@@ -612,11 +613,13 @@ async def test_settings_creates_edits_runs_and_deletes_a_schedule_through_the_we
     assert fires["next_cursor"] is None
 
     preview = (
-        await web.post("/web/api/schedules/preview", json={"zone": "UTC", "cron": "0 * * * *"})
+        await web.post(
+            "/web/api/schedules/preview", json={"zone": "UTC", "cron": "0 * * * *"}, headers=csrf
+        )
     ).json()
     assert len(preview["slots"]) == 5
 
-    assert (await web.delete(path)).status_code == 204
+    assert (await web.delete(path, headers=csrf)).status_code == 204
     assert (await web.get(path)).status_code == 404
     assert parts.store.schedules == {}
 

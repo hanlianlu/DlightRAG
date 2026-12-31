@@ -633,7 +633,11 @@ class LiveBrowserSession:
         using — do not come through here: they present no credential, which is what the
         private ``_release`` beside this is for.
         """
-        if self._control.taken_over and token != self._seat:
+        if self._control.taken_over and (
+            self._seat is None
+            or not isinstance(token, str)
+            or not secrets.compare_digest(token, self._seat)
+        ):
             raise page_failure("taken_over")
         return await self._release()
 
@@ -667,7 +671,12 @@ class LiveBrowserSession:
         """
         async with self._input_lock:
             self._require_live()
-            if not self._control.taken_over or self._seat is None or token != self._seat:
+            if (
+                not self._control.taken_over
+                or self._seat is None
+                or not isinstance(token, str)
+                or not secrets.compare_digest(token, self._seat)
+            ):
                 raise page_failure("taken_over")
             if key and key in self._keys:
                 return

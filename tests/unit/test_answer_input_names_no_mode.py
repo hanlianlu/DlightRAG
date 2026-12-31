@@ -59,15 +59,15 @@ def test_a_schedule_made_or_edited_over_http_refuses_a_mode() -> None:
             model.model_validate({**body, "mode": "fast"})
 
 
-def test_the_arguments_of_the_agents_schedule_tools_are_read_past() -> None:
-    created = CreateScheduleArgs.model_validate(
-        {
-            "name": "n",
-            "prompt": "p",
-            "when": {"zone": "UTC", "cron": "0 9 * * *"},
-            "mode": "fast",
-        }
-    )
-    updated = UpdateScheduleArgs.model_validate({"schedule_id": "s", "name": "n", "mode": "fast"})
-
-    assert "mode" not in created.model_dump() and "mode" not in updated.model_dump()
+def test_the_arguments_of_the_agents_schedule_tools_refuse_a_mode() -> None:
+    with pytest.raises(ValidationError):
+        CreateScheduleArgs.model_validate(
+            {
+                "name": "n",
+                "prompt": "p",
+                "when": {"zone": "UTC", "cron": "0 9 * * *"},
+                "mode": "fast",
+            }
+        )
+    with pytest.raises(ValidationError):
+        UpdateScheduleArgs.model_validate({"schedule_id": "s", "name": "n", "mode": "fast"})

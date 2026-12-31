@@ -29,6 +29,10 @@ MAX_HEADER_VALUE_CHARS = 1024
 #: What one Connection may state about its endpoint. A handful of configuration headers, not a
 #: place to put a payload: the pair list is stored as configuration and never encrypted.
 MAX_ENDPOINT_HEADERS = 16
+#: One page cursor and one resource URI: the same bound discovery puts on a cursor, and a URI a
+#: remote can state without turning a listing into a payload.
+MAX_RESOURCE_CURSOR_CHARS = 2048
+MAX_RESOURCE_URI_CHARS = 4096
 #: One header name, in the grammar RFC 9110 gives a field name.
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]{1," + str(MAX_HEADER_NAME_CHARS) + r"}")
 #: Headers our own transport states, or must keep stating itself. A Connection cannot take them
@@ -129,6 +133,28 @@ def credential_header_problem(name: object, prefix: object) -> str | None:
         or not _printable(prefix, extra=" ")
     ):
         return "A credential header prefix is not allowed"
+    return None
+
+
+def resource_cursor_problem(cursor: str | None) -> str | None:
+    """Why one resource pagination cursor is refused locally, or None when it is valid."""
+    if cursor is None:
+        return None
+    if len(cursor) > MAX_RESOURCE_CURSOR_CHARS:
+        return "MCP resource cursor rejected"
+    return None
+
+
+def resource_uri_problem(uri: str | None) -> str | None:
+    """Why one resource URI is refused locally, or None when it is valid."""
+    if uri is None:
+        return "MCP resource URI is required"
+    if (
+        not uri
+        or len(uri) > MAX_RESOURCE_URI_CHARS
+        or any(ord(char) < 32 or ord(char) == 127 for char in uri)
+    ):
+        return "MCP resource URI rejected"
     return None
 
 

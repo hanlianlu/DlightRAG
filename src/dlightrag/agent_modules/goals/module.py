@@ -208,7 +208,11 @@ async def archive_completed_goal(
     if goal_service is None:
         return
     try:
-        goal = await goal_service.get(owner_id=session.owner_id, session_id=session_id)
+        # Only the Run that wrote the goal's terminal COMPLETE revision archives the workspace;
+        # follow-up turns in the same Session leave the already-archived completion alone.
+        goal = await goal_service.written_by(
+            owner_id=session.owner_id, session_id=session_id, run_id=session.run_id
+        )
     except Exception:
         logger.warning(
             "Could not read the goal of run %s for its workspace archive",

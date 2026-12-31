@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from typing import Protocol, runtime_checkable
 
 from dlightrag.engine.runtime.records import RunEvent
@@ -57,7 +57,7 @@ class RunEventBroker:
             waiter.set()
 
     @contextlib.contextmanager
-    def waiter(self, owner_id: str, run_id: str) -> Iterator[asyncio.Event]:
+    def waiter(self, owner_id: str, run_id: str) -> Generator[asyncio.Event]:
         key = (owner_id, run_id)
         event = asyncio.Event()
         self._waiters.setdefault(key, set()).add(event)

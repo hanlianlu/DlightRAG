@@ -2194,3 +2194,15 @@ async def test_skills_module_gates_publish_tools_to_person_started_and_honors_pi
     bound = module.bind(restored, parent_shape, run_services)
     assert {"load_skill", "materialize_skill"} <= set(bound.tools)
     assert not ({"publish_skill", "delete_skill", "set_skill_enabled"} & set(bound.tools))
+
+    # Batch 4: load/materialize stay EVERY_REQUEST while publish tools move to _SKILL_PUBLISH_GROUP.
+    from dlightrag.agent_modules.skills.module import _SKILL_PUBLISH_GROUP
+    from dlightrag.engine.agent.run.contract import EVERY_REQUEST
+
+    person_groups = {
+        t.declaration.name: t.group for t in module.declare(person_adm.pin, parent_shape).tools
+    }
+    assert person_groups["load_skill"] == EVERY_REQUEST
+    assert person_groups["materialize_skill"] == EVERY_REQUEST
+    for name in ("publish_skill", "delete_skill", "set_skill_enabled"):
+        assert person_groups[name] == _SKILL_PUBLISH_GROUP

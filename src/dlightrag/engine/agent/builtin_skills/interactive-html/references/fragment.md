@@ -24,7 +24,7 @@ The fragment is the body of the page. `html-report` adds the document, the Miner
 Three behaviours for a report that is read, not glanced at. Each is opted into by an attribute on a container, so a short dashboard keeps its look; the page of a long report puts them on `<main>`.
 
 - `data-measure`: a line of prose (`p`, `ul`, `ol`, `dl`, `.callout`) in the container runs no wider than `--measure`, about forty Chinese characters (a line of the column's whole width holds about sixty-five). Tables, figures, cards and the KPI strip keep the whole column, and prose inside one of them (a cell, a caption, a timeline entry) is held by that piece's own width.
-- `data-index` (on `<main>` or on one `[data-page]`): each page with three or more `h2` outside a disclosure gets a pinned index of them, `nav.page-index`, named for a screen reader ("本页小节" / "On this page"). The heading in view is marked `aria-current="location"`; a link scrolls to its heading, moves focus there and leaves it clear of the sticky bars. It is a rail down the left of the page where the screen is wide enough to leave the column as wide as it is without one (83rem), and a strip of links under the tabs, scrolling sideways and fading at the edge with more behind it, where it is not. It is not printed.
+- `data-index` (on `<main>` or on one `[data-page]`): each page with three or more `h2` outside a disclosure gets a pinned index of them, `nav.page-index`, named for a screen reader ("本页小节" / "On this page"). The heading in view is marked `aria-current="location"`; a link scrolls to its heading, moves focus there and leaves it clear of the sticky bars. It is a rail down the left of the page where the screen is wide enough to leave the column as wide as it is without one (68rem), and a strip of links under the tabs, scrolling sideways and fading at the edge with more behind it, where it is not. It is not printed.
 - A table of three columns or more is a wide table: on a screen narrower than 720px each of its rows is a card and every cell sits under the name of its column, numbers still tabular; the header row stays in the page for a screen reader. A table of two columns stays a table (its labels wrap), and so does one with a merged cell. Printing restores every table. No markup is needed: write a plain `<table>` with a `<thead>`.
 
 ## A figure that opens its source
@@ -34,6 +34,8 @@ Mark a figure `<span class="src" data-src="s1">79,600</span>` and name the entri
 ## A slider over values worked out beforehand
 
 `<table data-whatif data-label="Revenue level" data-base="4" data-base-label="base">`: its first column names a position of one input, its other columns what the input being there comes to, one row a position. The runtime puts a slider before the table (or before the `<details>` that holds it) that moves from row to row and reads that row out in the words of the table; nothing is computed, so the values must be there already. The slider is a range input with a tick for each row, the base's named, the ends named, and the readings below it in `.kpis`; the arrow keys move a row and Home and End go to the ends. `data-base` is the row it starts at and `data-base-label` marks it; the row the slider is at is marked in the table (`data-current`), and the table stays for a reader who cannot slide.
+
+For several discrete inputs that act together without interpolation, use `<div data-scenario><script type="application/json">{...}</script></div>` with `inputs` (each `{label, stops, base}`, at least two stops), `base_label`, `names` (readout labels), `readout` (one array of readings per combination, first input slowest), and optional `charts` (each `{chart, series, inputs, rows}`, where `inputs` lists input indices and `rows` gives the series data for each combination of those inputs). The runtime builds one stepped slider per input, one readout strip, and updates the named chart series from the precomputed table.
 
 ## The reader's own numbers (`data-explore`)
 
@@ -98,6 +100,7 @@ Static markup the runtime leaves alone, so it prints and reads without script: a
 </script>
 ```
 
+- Ids (`data-chart` and `data-slicer`) must match `[A-Za-z0-9][A-Za-z0-9_-]*` (starting with an ASCII letter or digit).
 - Data: tidy rows (one object per row), once, in `<script type="application/json" id="data-sales">[...]</script>`, used by any chart with `"dataset": {"from": "sales"}`; or inline as `"dataset": {"source": [...]}`.
 - `series[].encode` names row fields (`{"x": "quarter", "y": "revenue"}`; a pie takes `itemName` and `value`). `seriesBy: "field"` makes one series per distinct value of that field; `seriesOrder: [...]` fixes their order; `aggregate` (`sum` default, `avg`, `min`, `max`, `count`, `first`, `last`) combines rows that share an x. It draws bar, line, scatter, pie and funnel from rows; for heatmap, radar, boxplot, candlestick, sankey and the like write `series.data` yourself and the theme and layout still apply.
 - `title.text` and `title.subtext` become the caption above the chart, so do not repeat them in HTML. The legend, axes, fonts, sizes and colours come from the runtime: do not set `fontSize`, `grid`, `legend` placement, or `color`.
@@ -105,7 +108,8 @@ Static markup the runtime leaves alone, so it prints and reads without script: a
 - `"context": true` on a series draws it as what the others are read against (a range behind a line, last year behind this one): in the muted ink of the words, with no colour of the palette.
 - `orient`: `auto` lays vertical bars down on a narrow figure where their labels are long or many, and at any width where a label would not fit under its bar on two lines; `narrow` lays them down on every narrow figure, `keep` never.
 - `"narrow": {...}` in the option or in a series holds for a narrow figure alone, merged over the rest (a label left out, a shorter name).
-- `"digits": 1` says every value of the tooltip at that many decimals. `"tips"` writes the tooltip itself, one entry a place of the category axis in its order, `null` for none: a head, then a name and a figure a line (`["2027", ["Revenue", "71,862"], ["Growth", "+2.0%"]]`), all of it text.
+- `"digits": 1` says every value of the tooltip at that many decimals (an integer from 0 to 20). `"tips"` writes the tooltip itself, one entry a place of the category axis in its order, `null` for none: a head, then a name and a figure a line (`["2027", ["Revenue", "71,862"], ["Growth", "+2.0%"]]`), all of it text.
+- `"allPoints": true` (boolean) tells downstream text extractors to keep every data point instead of downsampling long series (for example, a distribution histogram).
 - A formatter is a template string (`"{b}: {c}"`), never a function.
 
 ## Slicers

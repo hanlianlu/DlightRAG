@@ -268,3 +268,7 @@ class TestCreationValidation:
                     ),
                 ),
             )
+
+    async def test_list_runs_rejects_malformed_after_cursor_before_storage(self) -> None:
+        with pytest.raises(ValueError, match="after_run_id"):
+            await PGRunStore().list_runs(owner_id="owner-1", after_run_id="not-a-uuid")

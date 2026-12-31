@@ -324,3 +324,53 @@ def test_the_exporter_serializes_these_types_without_a_fallback_encoder() -> Non
     assert decoded["stage"] == "_Stage.DRAFT"
     assert decoded["tags"] == ["x"]
     assert decoded["at"] == "2026-11-19 00:00:00+00:00"
+
+
+def test_mask_payload_handles_cyclic_containers_without_recursion_error() -> None:
+    from typing import Any
+
+    from dlightrag_observability.privacy import CIRCULAR_REFERENCE, REDACTED, mask_payload
+
+    cyclic_dict: dict[str, Any] = {"ok": "hello", "api_key": "secret-val"}
+    cyclic_dict["self"] = cyclic_dict
+    masked_dict = mask_payload(cyclic_dict)
+    assert masked_dict == {
+        "ok": "hello",
+        "api_key": REDACTED,
+        "self": CIRCULAR_REFERENCE,
+    }
+
+    cyclic_list: list[Any] = ["item"]
+    cyclic_list.append(cyclic_list)
+    assert mask_payload(cyclic_list) == ["item", CIRCULAR_REFERENCE]
+
+    # Mutual cycle A -> B -> A terminates cleanly.
+    a: dict[str, Any] = {}
+    b: dict[str, Any] = {"a": a}
+    a["b"] = b
+    assert mask_payload(a) == {"b": {"a": CIRCULAR_REFERENCE}}
+
+    # Shared non-cyclic DAG references are NOT mistaken for cycles.
+    shared = {"token_count": 42}
+    assert mask_payload({"first": shared, "second": shared}) == {
+        "first": {"token_count": 42},
+        "second": {"token_count": 42},
+    }
+
+
+def test_seeded_property_mask_payload_terminates_on_random_cyclic_graphs() -> None:
+    import random
+    from typing import Any
+
+    from dlightrag_observability.privacy import REDACTED, mask_payload
+
+    rng = random.Random(20260410)
+    for _ in range(50):
+        nodes: list[dict[str, Any]] = [
+            {"id": idx, "api_key": f"secret-{idx}"} for idx in range(rng.randint(2, 6))
+        ]
+        for node in nodes:
+            node["next"] = rng.choice(nodes)
+            node["items"] = [rng.choice(nodes), "value"]
+        result = mask_payload(nodes[0])
+        assert result["api_key"] == REDACTED

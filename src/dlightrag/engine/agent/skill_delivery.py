@@ -304,6 +304,12 @@ class DeliveryPreview:
         )
 
 
+def _empty_declared() -> dict[
+    str, tuple[str | None, SealedArtifactDeclaration | None, tuple[RequiredRead, ...]]
+]:
+    return {}
+
+
 @dataclass(slots=True)
 class DeliveryLedger:
     """What the current attempt recorded about its Skills, kept for the attach-time preview.
@@ -315,16 +321,18 @@ class DeliveryLedger:
 
     _declared: dict[
         str, tuple[str | None, SealedArtifactDeclaration | None, tuple[RequiredRead, ...]]
-    ] = field(default_factory=dict)
+    ] = field(default_factory=_empty_declared)
     record: SkillRecord = field(default_factory=SkillRecord)
-    _source_access: dict[str, str] = field(default_factory=dict)
-    _executions: list[tuple[str | None, bool]] = field(default_factory=list)
+    _source_access: dict[str, str] = field(default_factory=dict[str, str])
+    _executions: list[tuple[str | None, bool]] = field(
+        default_factory=list[tuple[str | None, bool]]
+    )
     #: The resource ids of the files each Skill's gate attested.
-    _sealed_attested: dict[str, set[str]] = field(default_factory=dict)
+    _sealed_attested: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
     #: The Skills whose attested file the delivery refused, until the gate attests again.
-    _sealed_withdrawn: set[str] = field(default_factory=set)
-    _sealed_refused: dict[str, tuple[str, str]] = field(default_factory=dict)
-    _attached: list[str] = field(default_factory=list)
+    _sealed_withdrawn: set[str] = field(default_factory=set[str])
+    _sealed_refused: dict[str, tuple[str, str]] = field(default_factory=dict[str, tuple[str, str]])
+    _attached: list[str] = field(default_factory=list[str])
 
     def record_load(
         self,

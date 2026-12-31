@@ -7,6 +7,8 @@ module re-exports them for the Module's callers and keeps the root-owned concern
 an owner's activation state and rendering the non-citable standing block.
 """
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -253,6 +255,7 @@ __all__ = [
     "SessionMemoryProgress",
     "SessionTurn",
     "evaluate_memory_operation",
+    "memory_enabled",
     "recall_sections",
     "render_auto_recall",
     "render_skill_recall",

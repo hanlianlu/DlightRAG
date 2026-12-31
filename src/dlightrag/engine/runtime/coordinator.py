@@ -18,9 +18,9 @@ import datetime
 import logging
 import random
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, assert_never
+from typing import Any, Literal, Protocol, cast
 
 from dlightrag.engine.dependencies import DependencyRetriesExhausted
 from dlightrag.engine.runtime.agentspace import AgentspaceHeadCommit
@@ -37,7 +37,6 @@ from dlightrag.engine.runtime.records import (
     ShutdownOutcome,
     Succeeded,
     TerminalOutcome,
-    WaitingForRepair,
 )
 from dlightrag.engine.runtime.store import OrphanSweepReader, RunStore
 from dlightrag.engine.runtime.subscription import RunEventBroker, follow_run_events
@@ -76,7 +75,7 @@ def _stop_reason(result: Mapping[str, Any]) -> str | None:
     trace = result.get("trace")
     if not isinstance(trace, Mapping):
         return None
-    reason = trace.get("agent_stop_reason")
+    reason: Any = cast(Mapping[str, Any], trace).get("agent_stop_reason")
     return reason if isinstance(reason, str) and reason else None
 
 
@@ -564,7 +563,7 @@ class RunSession:
         if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
             raise result
 
-    async def _seal(self, *, flush_tokens: bool) -> None:
+    async def seal(self, *, flush_tokens: bool) -> None:
         """Disarm the timer and prevent future writes before terminal/release."""
         failure: Exception | None = None
         async with self._lane:
@@ -591,7 +590,7 @@ class RunSession:
 
     async def aclose(self) -> None:
         """Disarm this session without flushing; idempotent and join-safe."""
-        await self._seal(flush_tokens=False)
+        await self.seal(flush_tokens=False)
 
     async def _fenced(self, operation: Awaitable[int | None]) -> None:
         self._guard()
@@ -734,7 +733,7 @@ class RunCoordinator:
         return not self._closing and all(task is not None and not task.done() for task in tasks)
 
     @contextlib.asynccontextmanager
-    async def admission(self) -> AsyncIterator[bool]:
+    async def admission(self) -> AsyncGenerator[bool]:
         """Keep shutdown from crossing one short durable acceptance write."""
         async with self._acceptance_lock:
             yield self.is_started
@@ -986,10 +985,10 @@ class RunCoordinator:
             if isinstance(outcome, Succeeded):
                 # Sealing flushes pending text and joins/disarms its timer before
                 # the terminal write, leaving one strict event order.
-                await session._seal(flush_tokens=True)
+                await session.seal(flush_tokens=True)
                 await self._finish_success(session, outcome.result)
             elif isinstance(outcome, Failed):
-                await session._seal(flush_tokens=True)
+                await session.seal(flush_tokens=True)
                 await self._finish_failure(
                     session,
                     outcome.error_kind,
@@ -1008,7 +1007,7 @@ class RunCoordinator:
                     phase=outcome.phase,
                 )
                 self.wake(claimed.run.lane)
-            elif isinstance(outcome, WaitingForRepair):
+            else:
                 await session.aclose()
                 await self._store.wait_for_repair(
                     owner_id=session.owner_id,
@@ -1018,8 +1017,6 @@ class RunCoordinator:
                     checkpoint=outcome.checkpoint,
                 )
                 self.wake(claimed.run.lane)
-            else:
-                assert_never(outcome)
         except asyncio.CancelledError:
             if session.cancel_requested:
                 # User cancellation interrupts the task via ``cancel_local`` after
@@ -1163,7 +1160,7 @@ class RunCoordinator:
         # token append is never retried.  Either way the timer is gone before
         # the terminal transition.
         with contextlib.suppress(Exception):
-            await session._seal(flush_tokens=True)
+            await session.seal(flush_tokens=True)
         if session.lease_lost:
             return
         effective_result = result if result is not None else session.partial_result
@@ -1196,7 +1193,7 @@ class RunCoordinator:
 
     async def _finish_cancelled(self, session: RunSession) -> None:
         with contextlib.suppress(Exception):
-            await session._seal(flush_tokens=True)
+            await session.seal(flush_tokens=True)
         if session.lease_lost:
             return
         outcome: TerminalOutcome | None = None

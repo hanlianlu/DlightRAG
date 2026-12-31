@@ -6,7 +6,10 @@ passages themselves land in the run's ledger, and the Runtime then freezes that 
 admitted evidence into the Tool result the model reads back.
 """
 
+from __future__ import annotations
+
 import hashlib
+import logging
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import date
 from typing import Any, Literal
@@ -39,6 +42,8 @@ from dlightrag.engine.web_sources.contracts import (
 
 WebSearch = Callable[[WebSearchRequest], Awaitable[WebSearchResult]]
 RegisterWebSource = Callable[[str], str | None]
+
+logger = logging.getLogger(__name__)
 
 
 class WebSearchInput(BaseModel):
@@ -230,7 +235,9 @@ async def _search_open_web(
     await runtime.in_source_order()
     delta = evidence.add(web_evidence(result.hits, register_web_source))
     await evidence.aflush_images()
-    trace["web_search_cost_dollars"] += result.cost_dollars
+    trace["web_search_cost_dollars"] = (
+        trace.get("web_search_cost_dollars", 0.0) + result.cost_dollars
+    )
     content = f"Open web added {delta.new_chunks} new passages."
     # A run that keeps searching and keeps finding nothing new is circling, whatever the wording of
     # each query: a live extract child ran one query family 29 times for ten minutes, its context
@@ -313,7 +320,11 @@ def web_evidence(
     seen: set[tuple[str, str]] = set()
     resources: dict[str, str | None] = {}
     for hit in hits:
-        url = normalize_public_http_url_identity(hit.url)
+        try:
+            url = normalize_public_http_url_identity(hit.url)
+        except ValueError as exc:
+            logger.warning("Dropping web search hit with malformed URL %r: %s", hit.url, exc)
+            continue
         if not hit.text.strip() or (url, hit.text) in seen:
             continue
         seen.add((url, hit.text))

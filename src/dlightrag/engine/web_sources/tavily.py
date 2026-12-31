@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -80,10 +80,11 @@ class TavilyWebSource:
         dropped = 0
         passages: list[str] = []
         final_url = url
-        for item in results or ():
-            if not isinstance(item, dict):
+        for raw_item in results or ():
+            if not isinstance(raw_item, dict):
                 dropped += 1
                 continue
+            item = cast(dict[str, Any], raw_item)
             candidate_url = _text_or_none(item.get("url"))
             body = _body_or_none(item.get("raw_content") or item.get("content"))
             if candidate_url is None or body is None:
@@ -126,12 +127,15 @@ class TavilyWebSource:
         except httpx.HTTPError as exc:
             raise WebSourceUnavailable(self.name, operation, "unreachable") from exc
         try:
-            decoded = json.loads(raw)
+            decoded: Any = json.loads(raw)
         except (UnicodeError, ValueError) as exc:
             raise WebSourceUnavailable(self.name, operation, "invalid_response") from exc
-        if not isinstance(decoded, dict) or not isinstance(decoded.get("results"), list):
+        if not isinstance(decoded, dict):
             raise WebSourceUnavailable(self.name, operation, "invalid_response")
-        return decoded
+        data = cast(dict[str, Any], decoded)
+        if not isinstance(data.get("results"), list):
+            raise WebSourceUnavailable(self.name, operation, "invalid_response")
+        return data
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -145,10 +149,11 @@ def _read_search_result(payload: dict[str, Any]) -> WebSearchResult:
     results = payload["results"]
     hits: list[WebSearchHit] = []
     dropped = 0
-    for item in results or ():
-        if not isinstance(item, dict):
+    for raw_item in results or ():
+        if not isinstance(raw_item, dict):
             dropped += 1
             continue
+        item = cast(dict[str, Any], raw_item)
         url = _text_or_none(item.get("url"))
         text = _text_or_none(item.get("content"))
         if url is None or text is None:

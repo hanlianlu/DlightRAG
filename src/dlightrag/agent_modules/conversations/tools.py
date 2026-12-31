@@ -20,7 +20,7 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -267,7 +267,7 @@ def _decoded(cursor: str) -> dict[str, Any]:
         raise ValueError("not a cursor") from None
     if not isinstance(raw, dict):
         raise ValueError("not a cursor")
-    return raw
+    return cast(dict[str, Any], raw)
 
 
 def _position_of(cursor: dict[str, Any]) -> ConversationPosition:
@@ -503,11 +503,12 @@ def read_conversation_tool(host: ConversationsHost) -> AgentTool:
         more = False
         while not more:
             narrowed = searching or args.title is not None
+            batch_limit = _BATCH if narrowed else wanted - listed + 1
             batch = await source.conversations(
                 owner_id=host.owner_id,
                 excluding=host.own,
                 after=last,
-                limit=_BATCH if narrowed else wanted - listed + 1,
+                limit=batch_limit,
             )
             for entry in batch:
                 # One more than the page is looked at to know there is more: a page that
@@ -536,7 +537,7 @@ def read_conversation_tool(host: ConversationsHost) -> AgentTool:
                     if found.total > len(found.shown):
                         lines.append(f"  [{found.total} matching lines in all]")
                     listed += 1
-            if len(batch) < (_BATCH if narrowed else wanted - listed + 1):
+            if len(batch) < batch_limit:
                 break
         if more and last is not None:
             kind = "search" if searching else "list"
@@ -781,6 +782,10 @@ def read_conversation_tool(host: ConversationsHost) -> AgentTool:
 # ------------------------------------------------------------------------------------- the copying
 
 
+class _ReadTimedOut(TimeoutError):
+    """One artifact or step file did not arrive within the copy timeout."""
+
+
 def _published_bytes(
     loop: asyncio.AbstractEventLoop,
     source: OwnerConversations,
@@ -801,7 +806,7 @@ def _published_bytes(
         data = future.result(timeout=ARTIFACT_READ_TIMEOUT_SECONDS)
     except TimeoutError:
         future.cancel()
-        raise OSError(f"{part.path} could not be read in time") from None
+        raise _ReadTimedOut(f"{part.path} could not be read in time") from None
     if data is None:
         raise FileNotFoundError(part.path)
     return data
@@ -816,10 +821,19 @@ def _rendered_bytes(
         part = future.result(timeout=ARTIFACT_READ_TIMEOUT_SECONDS)
     except TimeoutError:
         future.cancel()
-        raise OSError(f"{ref.path} could not be rendered in time") from None
+        raise _ReadTimedOut(f"{ref.path} could not be rendered in time") from None
     if part is None or part.text is None:
         raise FileNotFoundError(ref.path)
     return part.text.encode("utf-8")
+
+
+def _step_bytes_producer(
+    loop: asyncio.AbstractEventLoop, reading: ConversationReading, ref: _StepRef
+) -> Callable[[], bytes]:
+    def produce() -> bytes:
+        return _rendered_bytes(loop, reading, ref)
+
+    return produce
 
 
 def _file_digest(path: Path) -> str:
@@ -1056,6 +1070,8 @@ def copy_from_conversation_tool(
                 )
             except (AgentspaceIntegrityError, PathRejected) as exc:
                 return ToolResult.text(f"Nothing copied: {exc}", is_error=True)
+            except _ReadTimedOut as exc:
+                return ToolResult.text(f"Nothing copied: {exc}", is_error=True)
             except OSError as exc:
                 # The system's own words name no path of the host: the call's own paths are the Run's to read.
                 return ToolResult.text(
@@ -1127,7 +1143,7 @@ def copy_from_conversation_tool(
                 (
                     destination_of(relative, single=single, name=part.path.rsplit("/", 1)[-1]),
                     size,
-                    lambda ref=ref: _rendered_bytes(loop, reading, ref),
+                    _step_bytes_producer(loop, reading, ref),
                     None,
                 )
             )

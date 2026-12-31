@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from dlightrag.engine.agent.run.protected_files import ProtectedFileError, refuse_reproduction
+from dlightrag.engine.agent.skill_protection import MIN_MASK_CHARS, ProtectedTextIndex
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
     HumanWaitRequest,
@@ -101,13 +104,53 @@ def ask_user_declaration() -> ToolDeclaration:
     )
 
 
-def ask_user_tool() -> AgentTool:
+def ask_user_tool(
+    *,
+    protected_index: Callable[[], ProtectedTextIndex] | None = None,
+) -> AgentTool:
     """Bind `ask_user` so execution transitions cleanly into durable `WaitingForHuman`."""
 
     async def execute(raw_args: BaseModel, runtime: ToolRuntime) -> ToolResult:
         del runtime
         if not isinstance(raw_args, AskUserInput):
             raise TypeError("ask_user requires AskUserInput")
+        if protected_index is not None:
+            protected_text = protected_index()
+            try:
+                refuse_reproduction(
+                    protected_text,
+                    "The question",
+                    raw_args.question.encode("utf-8"),
+                    minimum=MIN_MASK_CHARS,
+                )
+                if raw_args.options:
+                    for option in raw_args.options:
+                        refuse_reproduction(
+                            protected_text,
+                            "An option",
+                            option.encode("utf-8"),
+                            minimum=MIN_MASK_CHARS,
+                        )
+                    for subject, combined in (
+                        ("The options", "\n".join(raw_args.options)),
+                        ("The options", "".join(raw_args.options)),
+                        (
+                            "The question and options",
+                            "\n".join((raw_args.question, *raw_args.options)),
+                        ),
+                        (
+                            "The question and options",
+                            raw_args.question + "".join(raw_args.options),
+                        ),
+                    ):
+                        refuse_reproduction(
+                            protected_text,
+                            subject,
+                            combined.encode("utf-8"),
+                            minimum=MIN_MASK_CHARS,
+                        )
+            except ProtectedFileError as exc:
+                return ToolResult.text(str(exc), is_error=True)
         prompt_payload: dict[str, Any] = {
             "question": raw_args.question,
             "options": list(raw_args.options) if raw_args.options is not None else None,

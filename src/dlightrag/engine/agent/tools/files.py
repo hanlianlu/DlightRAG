@@ -266,6 +266,8 @@ type ResourceReader = Callable[[ResourceReadRequest, ToolRuntime], Awaitable[Too
 
 
 class WriteArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     path: str = Field(max_length=_PATH_MAX_CHARS, description="Workspace-relative path to write.")
     content: str = Field(description="Full UTF-8 file contents.")
 
@@ -365,6 +367,8 @@ class FindArgs(BaseModel):
 
 
 class BashArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     command: str = Field(description="Bash command to run.")
     timeout_seconds: float | None = Field(
         default=None,

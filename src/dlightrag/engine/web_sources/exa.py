@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -75,10 +75,11 @@ class ExaWebSource:
         passages: list[str] = []
         title: str | None = None
         final_url = url
-        for item in results or ():
-            if not isinstance(item, dict):
+        for raw_item in results or ():
+            if not isinstance(raw_item, dict):
                 dropped += 1
                 continue
+            item = cast(dict[str, Any], raw_item)
             candidate_url = _text_or_none(item.get("url"))
             body = _body_or_none(item.get("text"))
             if candidate_url is None or body is None:
@@ -128,12 +129,15 @@ class ExaWebSource:
         except httpx.HTTPError as exc:
             raise WebSourceUnavailable(self.name, operation, "unreachable") from exc
         try:
-            decoded = json.loads(raw)
+            decoded: Any = json.loads(raw)
         except (UnicodeError, ValueError) as exc:
             raise WebSourceUnavailable(self.name, operation, "invalid_response") from exc
-        if not isinstance(decoded, dict) or not isinstance(decoded.get("results"), list):
+        if not isinstance(decoded, dict):
             raise WebSourceUnavailable(self.name, operation, "invalid_response")
-        return decoded
+        data = cast(dict[str, Any], decoded)
+        if not isinstance(data.get("results"), list):
+            raise WebSourceUnavailable(self.name, operation, "invalid_response")
+        return data
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -147,10 +151,11 @@ def _read_search_result(payload: dict[str, Any]) -> WebSearchResult:
     results = payload["results"]
     hits: list[WebSearchHit] = []
     dropped = 0
-    for item in results or ():
-        if not isinstance(item, dict):
+    for raw_item in results or ():
+        if not isinstance(raw_item, dict):
             dropped += 1
             continue
+        item = cast(dict[str, Any], raw_item)
         url = _text_or_none(item.get("url"))
         if url is None:
             dropped += 1
@@ -160,27 +165,43 @@ def _read_search_result(payload: dict[str, Any]) -> WebSearchResult:
         except PublicHttpPolicyError:
             dropped += 1
             continue
-        page = {
-            "url": url,
-            "title": _text_or_none(item.get("title")) or url,
-            "published_date": _text_or_none(item.get("publishedDate")),
-            "image_url": _text_or_none(item.get("image")),
-            "acquisition": "exa_search",
-        }
+        title = _text_or_none(item.get("title")) or url
+        published_date = _text_or_none(item.get("publishedDate"))
+        image_url = _text_or_none(item.get("image"))
         passages = 0
-        for passage in item.get("highlights") or ():
+        raw_highlights: Any = item.get("highlights")
+        highlights = cast(list[Any], raw_highlights) if isinstance(raw_highlights, list) else []
+        for passage in highlights:
             text = _text_or_none(passage)
             if text is not None:
-                hits.append(WebSearchHit(text=text, **page))  # type: ignore[arg-type]
+                hits.append(
+                    WebSearchHit(
+                        url=url,
+                        title=title,
+                        text=text,
+                        published_date=published_date,
+                        image_url=image_url,
+                        acquisition="exa_search",
+                    )
+                )
                 passages += 1
         body = _text_or_none(item.get("text"))
         if body is not None:
-            hits.append(WebSearchHit(text=body, **page))  # type: ignore[arg-type]
+            hits.append(
+                WebSearchHit(
+                    url=url,
+                    title=title,
+                    text=body,
+                    published_date=published_date,
+                    image_url=image_url,
+                    acquisition="exa_search",
+                )
+            )
             passages += 1
         if passages == 0:
             dropped += 1
-    cost = payload.get("costDollars") if isinstance(payload, dict) else None
-    total = cost.get("total") if isinstance(cost, dict) else None
+    cost: Any = payload.get("costDollars")
+    total: Any = cast(dict[str, Any], cost).get("total") if isinstance(cost, dict) else None
     if dropped:
         logger.warning("Exa search dropped %d malformed or unusable result(s)", dropped)
     return WebSearchResult(

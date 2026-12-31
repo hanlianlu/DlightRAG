@@ -39,6 +39,7 @@ import zipfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Any, cast
 
 #: A gate or a reader's script reads one small JSON artifact, it builds nothing. The bound is
 #: operational (a script that hangs must not hold an attach), not a correctness threshold.
@@ -244,20 +245,27 @@ def _gate_result(stdout: str) -> _GateReport:
             candidate = line.strip()
             break
     try:
-        report = json.loads(candidate)
+        raw_report: Any = json.loads(candidate)
     except ValueError:
         return _GateReport(claimed=True, sealed=False, reasons=("the gate printed no report",))
-    if not isinstance(report, dict):
+    if not isinstance(raw_report, dict):
         return _GateReport(claimed=True, sealed=False, reasons=(_MALFORMED,))
-    sealed = report.get("sealed")
-    claim = report.get("claim")
-    raw_reasons = report.get("reasons", [])
-    well_formed_reasons = raw_reasons is None or (
-        isinstance(raw_reasons, list) and all(isinstance(item, str) for item in raw_reasons)
-    )
-    if not isinstance(sealed, bool) or not well_formed_reasons:
+    report = cast(dict[str, Any], raw_report)
+    sealed: Any = report.get("sealed")
+    claim: Any = report.get("claim")
+    raw_reasons: Any = report.get("reasons", [])
+    if not isinstance(sealed, bool):
         return _GateReport(claimed=True, sealed=False, reasons=(_MALFORMED,))
-    reasons = tuple(item for item in (raw_reasons or []) if item.strip())
+    if raw_reasons is None:
+        reasons_list: list[str] = []
+    elif isinstance(raw_reasons, list):
+        items = cast(list[Any], raw_reasons)
+        if not all(isinstance(item, str) for item in items):
+            return _GateReport(claimed=True, sealed=False, reasons=(_MALFORMED,))
+        reasons_list = [item for item in cast(list[str], items) if item.strip()]
+    else:
+        return _GateReport(claimed=True, sealed=False, reasons=(_MALFORMED,))
+    reasons = tuple(reasons_list)
     if sealed is False and claim in (False, None, "none"):
         return _GateReport(claimed=False, sealed=False, reasons=())
     if sealed is False and (claim is True or claim in ("sealed", "unsealed")):

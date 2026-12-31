@@ -34,7 +34,7 @@ import urllib.request
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, NamedTuple
+from typing import Any, Final, NamedTuple, cast
 
 #: The OTLP JSON encoding of one finished span, with the service name a probe is
 #: recognised by. Fixed values: a probe that changes shape is not a probe.
@@ -312,6 +312,14 @@ class Retention:
     #: The collector's own unit letter: ``s``, ``m``, ``h``, ``d``, or ``w``.
     unit: str
 
+    def __post_init__(self) -> None:
+        if isinstance(self.count, bool) or self.count < 1:
+            raise ValueError(f"retention count must be >= 1, got {self.count!r}")
+        if self.unit not in _TTL_UNITS:
+            raise ValueError(
+                f"retention unit must be one of {sorted(_TTL_UNITS)}, got {self.unit!r}"
+            )
+
     @property
     def clause(self) -> str:
         """The TTL expression ClickHouse applies: ``36h`` is ``toIntervalHour(36)``."""
@@ -562,11 +570,14 @@ def expand_environment(
     if isinstance(value, str):
         return _ENV_REFERENCE.sub(replace, value)
     if isinstance(value, dict):
+        mapping = cast(dict[Any, Any], value)
         return {
-            key: expand_environment(item, environ=environ, keep=keep) for key, item in value.items()
+            key: expand_environment(item, environ=environ, keep=keep)
+            for key, item in mapping.items()
         }
     if isinstance(value, list):
-        return [expand_environment(item, environ=environ, keep=keep) for item in value]
+        items = cast(list[Any], value)
+        return [expand_environment(item, environ=environ, keep=keep) for item in items]
     return value
 
 
@@ -588,13 +599,12 @@ def _load_artifact(path: Path, *, collection: str, environ: Mapping[str, str]) -
     expanded = expand_environment(document, environ=environ, keep=(CHANNEL_ID_VARIABLE,))
     if not isinstance(expanded, dict):  # a document is an object; anything else is a broken file
         raise SystemExit(f"{path} does not hold a JSON object")
+    payload = cast(dict[str, Any], expanded)
     key = _COLLECTION_KEYS[collection]
-    if not isinstance(expanded.get(key), str) or not expanded[key]:
+    if not isinstance(payload.get(key), str) or not payload[key]:
         raise SystemExit(f"{path} names no `{key}`, and a push finds what it wrote by that name")
     singular = "channel" if path.name == CHANNEL_FILENAME else collection[:-1]
-    return ArtifactPush(
-        label=f"{singular} {expanded[key]}", collection=collection, payload=expanded
-    )
+    return ArtifactPush(label=f"{singular} {payload[key]}", collection=collection, payload=payload)
 
 
 def alerting_artifacts(root: Path, *, environ: Mapping[str, str]) -> list[ArtifactPush]:
@@ -804,6 +814,16 @@ def _push_alerts(
     return 0
 
 
+def _positive_days(raw: str) -> int:
+    try:
+        days = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {raw!r}") from exc
+    if days < 1:
+        raise argparse.ArgumentTypeError("--days must be at least 1")
+    return days
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dlightrag-observability", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -821,7 +841,7 @@ def main(argv: list[str] | None = None) -> int:
     bootstrap.add_argument("--wait-seconds", type=float, default=60.0)
     bootstrap.add_argument(
         "--days",
-        type=int,
+        type=_positive_days,
         default=None,
         help=(
             "whole-day retention applied to every telemetry table for one run; "

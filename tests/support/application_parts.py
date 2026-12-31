@@ -14,7 +14,7 @@ from dlightrag.application.answer.capabilities import AnswerCapabilityCoordinato
 from dlightrag.application.answer.execution.input import validate_active_answer_input
 from dlightrag.application.answer.model_runtime import AnswerModelRuntime
 from dlightrag.application.answer.service import Answers
-from dlightrag.application.application import Application, _ApplicationComponents
+from dlightrag.application.application import Application, ApplicationComponents
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.corpus_admin.service import CorpusAdmin
 from dlightrag.application.health import ApplicationHealth, SeedFailure
@@ -324,7 +324,7 @@ class ApplicationParts:
 
         return Application(
             config,
-            _ApplicationComponents(
+            ApplicationComponents(
                 health=self.health,
                 capabilities=cast(AnswerCapabilityCoordinator, self.capabilities),
                 pool=cast(Any, self.pool),

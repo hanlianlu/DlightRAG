@@ -167,9 +167,9 @@ class GoalService:
     ) -> Goal:
         """Create the session's one goal on a direct human turn.
 
-        A completed goal is replaced atomically by the new one; an unfinished goal must be
-        paused, blocked or cleared first, so a second objective never silently overwrites work
-        the driver may still be continuing.
+        A completed goal is replaced atomically by the new one; an unfinished goal (active,
+        paused, or blocked) must be updated, completed, or cleared by the user first, so a second
+        objective never silently overwrites unfinished work.
         """
         if goal_round is not None:
             raise GoalError(
@@ -311,7 +311,10 @@ class GoalService:
         current = await self._store.load(owner_id=owner_id, session_id=session_id)
         if current is None or current.id != goal_id:
             return None
-        released = current.release_round(revision=revision)
+        try:
+            released = current.release_round(revision=revision)
+        except GoalError:
+            return None
         return await self._store.replace(
             owner_id=owner_id,
             session_id=session_id,
@@ -468,7 +471,9 @@ class GoalService:
         if current.phase is not GoalPhase.COMPLETE:
             raise GoalError(
                 GOAL_INVALID_TRANSITION,
-                "this conversation already carries an unfinished goal; pause, block or clear it "
+                f"this conversation already carries an unfinished goal ({current.phase}); "
+                "only a completed goal can be replaced by create_goal. Update the existing goal "
+                "(action=edit or action=complete) or ask the user to clear it (`/goal clear`) "
                 "before creating a new one",
             )
         stored = await self._store.replace_completed(

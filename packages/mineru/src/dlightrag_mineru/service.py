@@ -19,8 +19,14 @@ import platform
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from dlightrag_mineru import launchd, systemd
+
+
+class _PlatformRenderer(Protocol):
+    def run(self, action: str, spec: ServiceSpec) -> int: ...
+
 
 SERVICE_NAME = "api"
 SERVICE_DESCRIPTION = "DlightRAG MinerU API sidecar"
@@ -97,7 +103,7 @@ def install_launcher(environment: Path) -> tuple[str, ...]:
     return launcher_command(environment)
 
 
-def platform_module(system: str | None = None):
+def platform_module(system: str | None = None) -> _PlatformRenderer | None:
     """The renderer for this OS, or ``None`` where a user service cannot run."""
     name = platform.system() if system is None else system
     if name == "Darwin":

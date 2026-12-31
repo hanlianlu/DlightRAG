@@ -148,7 +148,13 @@ def affected_tests(changed: Iterable[str], sources: Mapping[str, str]) -> dict[s
         reached = {start} if start in sources else set[str]()
         for _step in range(2):
             reached |= {user for path in reached for user in importers[path]}
-        named = _naming(start, sources) if not importers[start] else set[str]()
+        # Skill scripts load dynamically via `script(...)` rather than Python imports, so
+        # sibling relative imports inside a subpackage (e.g. `scripts/engine/`) never reach
+        # `tests/`; fall back to name matching over the whole reached closure in that case.
+        named: set[str] = set()
+        if not any(path.startswith("tests/") for path in reached):
+            for target in reached or {start}:
+                named |= _naming(target, sources)
         waiting = [path for path in reached | named if path.startswith("tests/support/")]
         reached |= named
         while waiting:
@@ -166,11 +172,37 @@ def affected_tests(changed: Iterable[str], sources: Mapping[str, str]) -> dict[s
 
 
 def _naming(changed: str, sources: Mapping[str, str]) -> set[str]:
-    "The test files that write the name of a file no import reaches: a script's by its stem, any other's in full."
+    """The test files that write the name of a file no import reaches.
+
+    Subpackage modules (whose parent contains ``__init__.py``, such as ``scripts/engine/*.py``)
+    match only package-qualified references so common stems like ``lines`` or ``base`` do not
+    pull in unrelated tests; standalone scripts match by stem, and non-Python files by name.
+    """
     file = PurePosixPath(changed)
     if file.name in _COMMON or changed.startswith("tests/fixtures/"):
         return set()
-    said = [f'"{file.stem}"', f"import {file.stem}\n"] if file.suffix == ".py" else [file.name]
+    if file.suffix == ".py":
+        parent = file.parent.name
+        is_subpackage = str(file.parent / "__init__.py") in sources
+        if is_subpackage:
+            said = [
+                f'"{parent}.{file.stem}"',
+                f"'{parent}.{file.stem}'",
+                f"import {parent}.{file.stem}\n",
+                f"import {parent}.{file.stem} ",
+                f"from {parent} import {file.stem}\n",
+                f"from {parent} import {file.stem} ",
+                f"from {parent}.{file.stem} import ",
+            ]
+        else:
+            said = [
+                f'"{file.stem}"',
+                f"'{file.stem}'",
+                f"import {file.stem}\n",
+                f"import {file.stem} ",
+            ]
+    else:
+        said = [file.name]
     return {
         path
         for path, text in sources.items()

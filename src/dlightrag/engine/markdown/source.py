@@ -12,7 +12,7 @@ from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, overload
+from typing import Any, SupportsIndex, overload
 
 from markdown_it import MarkdownIt
 from markdown_it.common.utils import isStrSpace
@@ -41,19 +41,19 @@ class SourceText(str):
         return value
 
     @overload
-    def __getitem__(self, key: int) -> str: ...
+    def __getitem__(self, key: SupportsIndex, /) -> str: ...
 
     @overload
-    def __getitem__(self, key: slice) -> SourceText: ...
+    def __getitem__(self, key: slice, /) -> SourceText: ...
 
-    def __getitem__(self, key: int | slice) -> str | SourceText:
+    def __getitem__(self, key: SupportsIndex | slice, /) -> str | SourceText:  # pyright: ignore[reportIncompatibleMethodOverride]
         value = super().__getitem__(key)
-        if isinstance(key, int):
+        if not isinstance(key, slice):
             return value
         start, stop, step = key.indices(len(self))
         if step != 1:
             raise ValueError("Markdown source mapping requires contiguous slices")
-        runs = []
+        runs: list[_Run] = []
         index = max(0, bisect_right(self.runs, start, key=lambda run: run.start) - 1)
         for run_index in range(index, len(self.runs)):
             run = self.runs[run_index]

@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,7 +119,7 @@ def plan(
     if refusal is not None:
         return Refusal(refusal)
 
-    constraints = []
+    constraints: list[str] = []
     if version:
         constraints.append(f"=={version}")
     if minimum:
@@ -241,11 +242,18 @@ def materialize(environment: Path) -> Path:
 def _write_atomically(destination: Path, text: str) -> None:
     """Replace a placed file in one step, so a running service never execs a half file.
 
+    Uses a unique temp file (``mkstemp``, mode 0600, ``O_EXCL``) so an unclean exit
+    such as SIGKILL never leaves a fixed-name temp file that blocks future installs.
     Only the owner reads it: the service is a ``--user`` unit of the user who installed it.
     """
-    temporary = destination.with_name(f".{destination.name}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    descriptor, raw_temporary = tempfile.mkstemp(
+        dir=destination.parent,
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+    )
+    temporary = Path(raw_temporary)
     try:
+        os.chmod(temporary, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
         os.replace(temporary, destination)

@@ -104,11 +104,35 @@ async def test_disabled_or_stale_capability_rejects_tools() -> None:
     assert looked_up.is_error
 
 
-async def test_undo_needs_exactly_one_record_selector() -> None:
-    # Refused by the checklist before any storage is reached.
-    result = await undo_tool(host=_host()).execute(UndoInput(), tool_runtime())
-    assert result.is_error
-    assert (result.details or {})["memory_operation"]["outcome"] == "rejected"
+def test_undo_and_forget_require_memory_id_or_body() -> None:
+    with pytest.raises(ValidationError, match="provide memory_id or body"):
+        UndoInput()
+    with pytest.raises(ValidationError, match="provide memory_id or body"):
+        ForgetInput()
+    with pytest.raises(ValidationError, match="provide memory_id or body"):
+        ForgetInput(memory_id=" ", body="   ")
+
+
+def test_lookup_is_declared_read_only() -> None:
+    from dlightrag.agent_modules.profile_memory.tools import lookup_declaration
+
+    assert lookup_declaration().read_only is True
+
+
+async def test_remember_refuses_protected_skill_prose() -> None:
+    from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
+
+    prose = " ".join(f"protectedterm{i}" for i in range(25))
+    index = ProtectedTextIndex.build([("skill-a", "GUIDE.md", prose.encode("utf-8"))])
+    host = replace(_host(), protected_index=lambda: index)
+
+    refused = await remember_tool(host=host).execute(
+        RememberInput(kind="fact", body=prose), tool_runtime()
+    )
+
+    assert refused.is_error is True
+    assert "reproduces a Skill document" in refused.text_content
+    assert (refused.details or {})["memory_operation"]["outcome"] == "rejected"
 
 
 def test_remember_is_safe_to_replay() -> None:
@@ -226,8 +250,8 @@ async def test_a_forget_that_changed_something_is_never_second_guessed() -> None
 
 
 _ID_ARGUMENTS = [
-    pytest.param(ForgetInput, "memory_id", {}, id="forget"),
-    pytest.param(UndoInput, "memory_id", {}, id="undo"),
+    pytest.param(ForgetInput, "memory_id", {"body": "Likes tea."}, id="forget"),
+    pytest.param(UndoInput, "memory_id", {"body": "Likes tea."}, id="undo"),
     pytest.param(
         RememberInput, "supersedes_id", {"kind": "fact", "body": "Likes tea."}, id="remember"
     ),

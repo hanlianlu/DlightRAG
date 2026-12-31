@@ -47,3 +47,14 @@ def test_the_two_chart_skills_point_at_each_other() -> None:
 
     assert "`charts`" in catalog.read("interactive-html")
     assert "interactive-html" in catalog.read("charts")
+
+
+def test_fragment_reference_matches_runtime_breakpoint_and_documents_all_points_and_scenario() -> (
+    None
+):
+    fragment = _catalog().read("interactive-html", "references/fragment.md")
+
+    assert "(68rem)" in fragment
+    assert "(83rem)" not in fragment
+    assert '"allPoints"' in fragment
+    assert "data-scenario" in fragment

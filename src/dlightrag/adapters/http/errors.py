@@ -12,7 +12,7 @@ import logging
 import math
 from collections.abc import Mapping
 from dataclasses import asdict
-from typing import Any
+from typing import Any, cast
 
 from dlightrag_memory.errors import MemoryWriteRejectedError
 from fastapi import FastAPI, Request
@@ -131,16 +131,16 @@ def install_error_handlers(app: FastAPI) -> None:
         exc: HTTPException,
     ) -> JSONResponse:
         """Wrap HTTP errors, routing's own included, keeping browser command envelopes."""
-        if (
-            isinstance(exc.detail, dict)
-            and isinstance(exc.detail.get("kind"), str)
-            and isinstance(exc.detail.get("message"), str)
-        ):
-            return JSONResponse(
-                status_code=exc.status_code,
-                content=exc.detail,
-                headers=exc.headers,
-            )
+        if isinstance(exc.detail, dict):
+            detail_map = cast(dict[str, Any], exc.detail)
+            if isinstance(detail_map.get("kind"), str) and isinstance(
+                detail_map.get("message"), str
+            ):
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content=detail_map,
+                    headers=exc.headers,
+                )
         return error_response(exc.status_code, str(exc.detail), headers=exc.headers)
 
     @app.exception_handler(RequestValidationError)

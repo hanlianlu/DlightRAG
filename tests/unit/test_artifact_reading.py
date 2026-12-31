@@ -570,3 +570,73 @@ async def test_a_script_that_makes_no_text_leaves_the_other_readers_points(
     assert "no answer came back from numbers.md" in result.text_content
     assert [asked.system for asked in model.asked] == [_BRIEF]
     assert (root / "reading-numbers.md").exists() == script.startswith("print")
+
+
+@pytest.mark.asyncio
+async def test_moved_detection_uses_exact_identifiers_in_points_only(tmp_path: Path) -> None:
+    """Prefix-overlapping names (`operating.revenue` vs `operating.revenue.cloud`) and short names
+    (`pe`, `ev`) appearing in boilerplate or `retold` never falsely suppress movement detection."""
+    root = _numbers_workspace(tmp_path)
+    _type(
+        root,
+        **{
+            "operating.revenue": "100",
+            "operating.revenue.cloud": "40",
+            "pe": "15x",
+            "ev": "120",
+        },
+    )
+    faulted = {
+        "points": [
+            {
+                "words": "`operating.revenue.cloud` 40",
+                "wrong": "`operating.revenue.cloud` is off",
+                "right": "verify cloud revenue",
+            }
+        ],
+        # Mentions `pe` and `ev` in `retold` (and boilerplate contains "never", "type", "kept"),
+        # NOT in any reader point.
+        "retold": "The pe and ev multiples look high; operating.revenue looks fine.",
+    }
+    replies: dict[str, Reply] = {_BRIEF: _SILENT, _NUMBERS_BRIEF: faulted}
+    model = ScriptedModel(lambda asked: replies[asked.system])
+    tool = _attach_tool(tmp_path, model, **_WITH_NUMBERS)
+    assert (await _attach(tool)).is_error
+
+    replies[_BRIEF] = _SILENT
+    _type(
+        root,
+        **{
+            "operating.revenue": "110",
+            "operating.revenue.cloud": "45",
+            "pe": "18x",
+            "ev": "135",
+        },
+    )
+    result = await _attach(tool)
+
+    assert result.is_error
+    assert "- `operating.revenue`\n  was: 100\n  now: 110" in result.text_content
+    assert "- `pe`\n  was: 15x\n  now: 18x" in result.text_content
+    assert "- `ev`\n  was: 120\n  now: 135" in result.text_content
+    assert "- `operating.revenue.cloud`" not in result.text_content
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "expected"),
+    [
+        ("指标operating.revenue变化", "operating.revenue", True),
+        ("将wacc改为9%", "wacc", True),
+        ("wacc的假设偏低", "wacc", True),
+        ("scenarios[0].revenue", "revenue", False),
+        ("scenarios[0]/revenue", "revenue", False),
+        ("operating.revenue.cloud", "operating.revenue", False),
+        ("毛利率偏高", "毛利率", False),
+    ],
+)
+def test_names_identifier_handles_cjk_boundaries_and_bracket_member_access(
+    text: str, name: str, expected: bool
+) -> None:
+    from dlightrag.agent_modules.artifacts.reading import _names_identifier
+
+    assert _names_identifier(text, name) is expected

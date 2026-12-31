@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -37,9 +37,13 @@ from dlightrag.application.answer.client_contracts import (
 from dlightrag.application.answer.resources.links import answer_link_resources
 from dlightrag.application.answer.results import project_answer_result
 from dlightrag.application.answer.service.contracts import AnswerRequest as ServiceAnswerRequest
+from dlightrag.application.application import Application
+from dlightrag.application.errors import ApplicationInputError
+from dlightrag.application.provenance import attest_projected_artifacts
 from dlightrag.application.retrieval.service import RetrieveProjection, retrieval_response_payload
 from dlightrag.application.runs import (
     RunView,
+    validate_run_cursor,
 )
 from dlightrag.engine.rag.retrieval.models import MetadataFilter, RetrievalOptions
 
@@ -114,12 +118,12 @@ async def answer_tool(
     ] = False,
     idempotency_key: IdempotencyKeyParam = None,
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(AnswerInput, locals())
-    application = await mcp_server._ensure_application()
+    args = mcp_server.parse_args(AnswerInput, locals())
+    application = await mcp_server.ensure_application()
     max_attachments = application.config.answer.generation.max_attachments
     if len(args.attachments) > max_attachments:
         raise ToolRejection(f"Too many attachments; at most {max_attachments} are allowed")
-    resolved_workspaces = await mcp_server._resolve_authorized_query_workspaces(
+    resolved_workspaces = await mcp_server.resolve_authorized_query_workspaces(
         application,
         workspaces=args.workspaces,
         all_workspaces=args.all_workspaces,
@@ -136,7 +140,7 @@ async def answer_tool(
                 chunk_top_k=args.chunk_top_k,
                 federated_rerank=args.federated_rerank,
             ),
-            filters=mcp_server._parse_args(MetadataFilter, args.filters, within="filters")
+            filters=mcp_server.parse_args(MetadataFilter, args.filters, within="filters")
             if args.filters
             else None,
             semantic_highlights=args.semantic_highlights,
@@ -144,10 +148,10 @@ async def answer_tool(
             resources=tuple(answer_link_resources(args.attachments)),
         ),
         idempotency_key=args.idempotency_key,
-        owner_id=mcp_server._owner_id(),
+        owner_id=mcp_server.owner_id(),
         caller=current_request_scope(),
     )
-    return mcp_server._run_descriptor(creation.run)
+    return mcp_server.run_descriptor(creation.run)
 
 
 @mcp_app.tool(
@@ -164,8 +168,8 @@ async def answer_tool(
 async def get_run_tool(
     run_id: Annotated[str, Field(description="Run id returned by a creation tool.")],
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(AnswerRunInput, locals())
-    application = await mcp_server._ensure_application()
+    args = mcp_server.parse_args(AnswerRunInput, locals())
+    application = await mcp_server.ensure_application()
     record = await _authorized_run(application, args.run_id, cancel=False)
     result: dict[str, Any] | None = None
     if record.result is not None:
@@ -176,7 +180,7 @@ async def get_run_tool(
                     RetrieveProjection(
                         downloadable_workspaces=frozenset(),
                         visual_workspaces=frozenset(
-                            await mcp_server._authorized_workspace_names(
+                            await mcp_server.authorized_workspace_names(
                                 AccessAction.WORKSPACE_READ_VISUAL_ASSET,
                                 [
                                     str(value)
@@ -191,24 +195,37 @@ async def get_run_tool(
             )
         elif record.run_kind == "answer":
             if record.status == "succeeded":
-                result = project_answer_result(
+                projected = project_answer_result(
                     record.result,
-                    visual_workspaces=await mcp_server._authorized_workspace_names(
+                    visual_workspaces=await mcp_server.authorized_workspace_names(
                         AccessAction.WORKSPACE_READ_VISUAL_ASSET,
                         [str(value) for value in record.request_input().get("workspaces") or ()],
                         application=application,
                     ),
                     run_id=record.run_id,
                     artifact_url_prefix=None,
-                    reader=await mcp_server._request_reader(application),
+                    reader=await mcp_server.request_reader(application),
+                )
+                result = await attest_projected_artifacts(
+                    projected,
+                    runs=application.runs,
+                    config=application.config,
+                    owner_id=record.access_scope_id,
+                    run_id=record.run_id,
+                    records_pruned=record.events_trimmed_at is not None,
+                    cache=application.attestation_cache,
                 )
             else:
                 usage = record.result.get("usage")
-                result = {"usage": dict(usage)} if isinstance(usage, Mapping) else None
+                result = (
+                    {"usage": {str(k): v for k, v in cast(Mapping[Any, Any], usage).items()}}
+                    if isinstance(usage, Mapping)
+                    else None
+                )
         else:
             result = dict(record.result)
     return {
-        **mcp_server._run_descriptor(record),
+        **mcp_server.run_descriptor(record),
         "phase": record.phase,
         "durable_progress_version": record.durable_progress_version,
         "result": result,
@@ -234,15 +251,15 @@ async def get_run_tool(
 async def cancel_run_tool(
     run_id: Annotated[str, Field(description="Run id returned by a creation tool.")],
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(AnswerRunInput, locals())
-    application = await mcp_server._ensure_application()
+    args = mcp_server.parse_args(AnswerRunInput, locals())
+    application = await mcp_server.ensure_application()
     record = await _authorized_run(application, args.run_id, cancel=True)
     outcome = await application.runs.cancel(owner_id=record.access_scope_id, run_id=args.run_id)
     if outcome.run is None:
         raise ToolRejection(f"Run not found: {args.run_id}")
     if outcome.outcome == "rejected":
         raise ToolRejection("Run cancellation is no longer safe after upstream handoff")
-    return mcp_server._run_descriptor(outcome.run)
+    return mcp_server.run_descriptor(outcome.run)
 
 
 @mcp_app.tool(
@@ -254,8 +271,8 @@ async def steer_answer_run_tool(
     run_id: Annotated[str, Field(description="Run id")],
     instruction: Annotated[str, Field(min_length=1, max_length=20_000)],
 ) -> dict[str, Any]:
-    receipt = await (await mcp_server._ensure_application()).answers.control.steer(
-        owner_id=mcp_server._owner_id(), run_id=run_id, instruction=instruction
+    receipt = await (await mcp_server.ensure_application()).answers.control.steer(
+        owner_id=mcp_server.owner_id(), run_id=run_id, instruction=instruction
     )
     if receipt is None:
         raise ToolRejection("Run is not a live Run")
@@ -266,17 +283,17 @@ async def steer_answer_run_tool(
     }
 
 
-async def _authorized_run(application: Any, run_id: str, *, cancel: bool) -> RunView:
+async def _authorized_run(application: Application, run_id: str, *, cancel: bool) -> RunView:
     record = await application.runs.get_global(run_id=run_id)
     if record is None:
         raise ToolRejection(f"Run not found: {run_id}")
     if record.access_scope_kind == "owner":
-        if record.access_scope_id != mcp_server._owner_id():
+        if record.access_scope_id != mcp_server.owner_id():
             raise ToolRejection(f"Run not found: {run_id}")
         return record
     change = corpus_mutation_access_action(record.request_input().get("action")) if cancel else None
     try:
-        await mcp_server._access_gate(application).check_run(
+        await mcp_server.access_gate(application).check_run(
             workspace=record.access_scope_id, submitted_by=record.submitted_by, change=change
         )
     except AccessDeniedError:
@@ -292,14 +309,14 @@ async def _mcp_continuation(
     fork: bool,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    application = await mcp_server._ensure_application()
-    owner_id = mcp_server._owner_id()
+    application = await mcp_server.ensure_application()
+    owner_id = mcp_server.owner_id()
     parent_workspaces = await application.answers.runs.continuation_workspaces(
         owner_id=owner_id, run_id=run_id
     )
     authorized_workspaces: list[str] | None = None
     if parent_workspaces is not None:
-        authorized_workspaces = await mcp_server._resolve_authorized_query_workspaces(
+        authorized_workspaces = await mcp_server.resolve_authorized_query_workspaces(
             application,
             workspaces=list(parent_workspaces),
             all_workspaces=False,
@@ -315,7 +332,7 @@ async def _mcp_continuation(
     )
     if creation is None:
         raise ToolRejection("Continuation requires a terminal owned run")
-    return mcp_server._run_descriptor(creation.run)
+    return mcp_server.run_descriptor(creation.run)
 
 
 @mcp_app.tool(
@@ -353,12 +370,12 @@ async def get_answer_transcript_tool(
     run_id: Annotated[str, Field(description="Run id")],
     limit: Annotated[int, Field(default=20, ge=1, le=100)] = 20,
 ) -> dict[str, Any]:
-    application = await mcp_server._ensure_application()
+    application = await mcp_server.ensure_application()
     transcript = await application.answers.observation.transcript_tail(
-        owner_id=mcp_server._owner_id(),
+        owner_id=mcp_server.owner_id(),
         run_id=run_id,
         limit=limit,
-        reader=await mcp_server._request_reader(application),
+        reader=await mcp_server.request_reader(application),
     )
     if transcript is None:
         raise ToolRejection(f"Answer run not found: {run_id}")
@@ -378,11 +395,15 @@ async def list_runs_tool(
     after: Annotated[str | None, Field(default=None, description="Cursor run id")] = None,
     limit: Annotated[int, Field(default=50, description="Page size")] = 50,
 ) -> dict[str, Any]:
-    application = await mcp_server._ensure_application()
+    try:
+        cursor = validate_run_cursor(after)
+    except ApplicationInputError as exc:
+        raise ToolRejection(str(exc)) from None
+    application = await mcp_server.ensure_application()
     rows = await application.runs.list(
-        owner_id=mcp_server._owner_id(), after_run_id=after, limit=limit
+        owner_id=mcp_server.owner_id(), after_run_id=cursor, limit=limit
     )
-    return {"runs": [mcp_server._run_descriptor(record) for record in rows]}
+    return {"runs": [mcp_server.run_descriptor(record) for record in rows]}
 
 
 @mcp_app.tool(
@@ -393,20 +414,27 @@ async def list_runs_tool(
 async def list_answer_artifacts_tool(
     run_id: Annotated[str, Field(description="Run id")],
 ) -> dict[str, Any]:
-    application = await mcp_server._ensure_application()
-    owner_id = mcp_server._owner_id()
-    if await application.answers.artifacts.list(owner_id=owner_id, run_id=run_id) is None:
-        raise ToolRejection(f"Answer run not found: {run_id}")
+    application = await mcp_server.ensure_application()
+    owner_id = mcp_server.owner_id()
     record = await application.runs.get(owner_id=owner_id, run_id=run_id)
-    if record is None:
+    if record is None or record.run_kind != "answer":
         raise ToolRejection(f"Answer run not found: {run_id}")
-    if record.result is None:
-        raise ToolRejection("Answer artifacts are not available until the run has a stored result")
+    if record.status != "succeeded" or record.result is None:
+        raise ToolRejection("Answer artifacts are not available until the run has succeeded")
     projected = project_answer_result(
         record.result,
         run_id=run_id,
         artifact_url_prefix=None,
-        reader=await mcp_server._request_reader(application),
+        reader=await mcp_server.request_reader(application),
+    )
+    projected = await attest_projected_artifacts(
+        projected,
+        runs=application.runs,
+        config=application.config,
+        owner_id=owner_id,
+        run_id=run_id,
+        records_pruned=record.events_trimmed_at is not None,
+        cache=application.attestation_cache,
     )
     return {
         "artifacts": projected["artifacts"],
@@ -427,8 +455,8 @@ async def read_answer_artifact_tool(
 ) -> dict[str, Any]:
     import base64
 
-    application = await mcp_server._ensure_application()
-    owner_id = mcp_server._owner_id()
+    application = await mcp_server.ensure_application()
+    owner_id = mcp_server.owner_id()
     start = max(0, offset)
     chunk = await application.answers.artifacts.read(
         owner_id=owner_id,

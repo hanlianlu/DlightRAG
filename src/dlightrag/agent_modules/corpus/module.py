@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from dlightrag.agent_modules.corpus.tools import (
@@ -27,6 +28,14 @@ from dlightrag.engine.agent.run.contract import (
     RunServices,
     Shape,
 )
+from dlightrag.engine.agent.tools.contracts import AgentTool
+
+
+@dataclass(frozen=True, slots=True)
+class CorpusPin:
+    """Explicit corpus pin when passage expansion differs from the default shape."""
+
+    passage_reading: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,31 +52,46 @@ class CorpusModule:
     key = "corpus"
     child_exclusions: tuple[ChildExclusion, ...] = ()
 
-    async def admit(self, door: Door) -> Admission[NoFacts]:
-        return Admission(NO_FACTS)
+    def __init__(self, *, passage_reading: bool = True) -> None:
+        self._passage_reading = passage_reading
 
-    def restore(self, accepted: Accepted, run: RunServices) -> NoFacts | None:
-        return NO_FACTS
+    async def admit(self, door: Door) -> Admission[NoFacts | CorpusPin]:
+        del door
+        return Admission(NO_FACTS if self._passage_reading else CorpusPin(passage_reading=False))
 
-    def declare(self, pin: NoFacts, shape: Shape) -> Declared:
-        return Declared(
-            (
-                DeclaredTool(knowledge_base_search_declaration(), EVERY_REQUEST),
-                DeclaredTool(read_corpus_passage_declaration(), EVERY_REQUEST),
+    def restore(self, accepted: Accepted, run: RunServices) -> NoFacts | CorpusPin | None:
+        del run
+        if accepted.plan.tools:
+            has_passage = any(
+                tool.name == read_corpus_passage_declaration().name for tool in accepted.plan.tools
             )
-        )
+            if has_passage:
+                return NO_FACTS if self._passage_reading else CorpusPin(passage_reading=True)
+            return CorpusPin(passage_reading=False)
+        return NO_FACTS if self._passage_reading else CorpusPin(passage_reading=False)
 
-    def bind(self, pin: NoFacts, shape: Shape, run: RunServices) -> Bound:
+    def _has_passage_reading(self, pin: NoFacts | CorpusPin) -> bool:
+        return pin.passage_reading if isinstance(pin, CorpusPin) else self._passage_reading
+
+    def declare(self, pin: NoFacts | CorpusPin, shape: Shape) -> Declared:
+        del shape
+        tools = [DeclaredTool(knowledge_base_search_declaration(), EVERY_REQUEST)]
+        if self._has_passage_reading(pin):
+            tools.append(DeclaredTool(read_corpus_passage_declaration(), EVERY_REQUEST))
+        return Declared(tuple(tools))
+
+    def bind(self, pin: NoFacts | CorpusPin, shape: Shape, run: RunServices) -> Bound:
+        del shape
         host = run.hosts.get(CorpusHost)
         if host is None:
             raise RuntimeError("a Run that holds the knowledge base is given its CorpusHost")
-        return Bound(
-            {
-                knowledge_base_search_declaration().name: lambda: knowledge_base_search_tool(
-                    retrieve=host.retrieve, evidence=run.evidence, trace=run.trace
-                ),
-                read_corpus_passage_declaration().name: lambda: read_corpus_passage_tool(
-                    read_passage=host.read_passage, evidence=run.evidence, trace=run.trace
-                ),
-            }
-        )
+        tools: dict[str, Callable[[], AgentTool]] = {
+            knowledge_base_search_declaration().name: lambda: knowledge_base_search_tool(
+                retrieve=host.retrieve, evidence=run.evidence, trace=run.trace
+            )
+        }
+        if self._has_passage_reading(pin):
+            tools[read_corpus_passage_declaration().name] = lambda: read_corpus_passage_tool(
+                read_passage=host.read_passage, evidence=run.evidence, trace=run.trace
+            )
+        return Bound(tools)

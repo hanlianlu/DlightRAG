@@ -1202,3 +1202,19 @@ def test_standalone_collector_scrapes_otel_collector_internal_metrics() -> None:
     }
     assert "postgres-exporter:9187" in targets
     assert "otel-collector:8888" in targets
+
+
+@pytest.mark.parametrize(
+    ("count", "unit"),
+    [(0, "d"), (-1, "d"), (True, "d"), (7, "x"), (7, "")],
+)
+def test_retention_rejects_non_positive_count_or_unknown_unit(count: Any, unit: str) -> None:
+    with pytest.raises(ValueError):
+        cli.Retention(count, unit)
+
+
+@pytest.mark.parametrize("bad_days", ["0", "-1", "-30"])
+def test_cli_bootstrap_rejects_non_positive_days_flag(bad_days: str) -> None:
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["bootstrap", "--days", bad_days])
+    assert raised.value.code == 2

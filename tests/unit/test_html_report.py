@@ -1158,3 +1158,246 @@ def test_each_golden_example_builds_without_a_warning_and_stays_small_enough_to_
     assert result.code == 0, result.err
     assert result.warnings == []
     assert example.stat().st_size < 12 * 1024
+
+
+# ---- validation of digits, tips, sources, explore, scenario, whatif, security & seriesBy --------
+
+
+@pytest.mark.parametrize("bad_digits", [-1, 21, 1.5, True, "2", None])
+def test_error_invalid_chart_digits(build, bad_digits: Any) -> None:
+    failed(build(report(chart(digits=bad_digits))), '"digits" must be an integer between 0 and 20')
+
+
+def test_valid_chart_digits_and_tips_pass(build) -> None:
+    ok_digits = build(report(chart(digits=2)))
+    assert ok_digits.code == 0, ok_digits.err
+    ok_tips = build(report(chart(tips=[["2023Q1", ["Revenue", "18"]], None])))
+    assert ok_tips.code == 0, ok_tips.err
+
+
+@pytest.mark.parametrize(
+    ("bad_tips", "needle"),
+    [
+        ({"2023Q1": "18"}, '"tips" must be a list'),
+        ([[]], "tips[0] must be null or a list"),
+        ([[123, ["Revenue", "18"]]], "tips[0][0]"),
+        ([["2023Q1", "Revenue: 18"]], "tips[0][1] must be a [label, value] pair"),
+        ([["2023Q1", ["Revenue", 18]]], "tips[0][1] must be a [label, value] pair"),
+    ],
+)
+def test_error_invalid_chart_tips(build, bad_tips: Any, needle: str) -> None:
+    failed(build(report(chart(tips=bad_tips))), needle)
+
+
+@pytest.mark.parametrize(
+    ("sources_block", "needle"),
+    [
+        ('<script type="application/json" id="sources">{bad</script>', "sources block"),
+        ('<script type="application/json" id="sources">[]</script>', "must be a JSON object"),
+        (
+            '<script type="application/json" id="sources">{"s1": "bad"}</script>',
+            'entry "s1" must be an object',
+        ),
+        (
+            '<script type="application/json" id="sources">{"s1": {"documents": "x"}}</script>',
+            'entry "s1".documents must be a list',
+        ),
+        (
+            '<script type="application/json" id="sources">{"s1": {"documents": [{"published": "2026-01-01"}]}}</script>',
+            'non-empty "url" string',
+        ),
+    ],
+)
+def test_error_invalid_sources_json_block(build, sources_block: str, needle: str) -> None:
+    failed(build(report(chart(), sources_block)), needle)
+
+
+def test_valid_sources_block_passes(build) -> None:
+    sources_block = (
+        '<script type="application/json" id="sources">'
+        '{"s1": {"text": "Annual report", "documents": [{"url": "https://example.org/r.pdf"}], "quote": "10"}}'
+        "</script>"
+    )
+    res = build(report(chart(), sources_block))
+    assert res.code == 0, res.err
+
+
+def test_explore_block_valid_passes_build_and_check(build, check) -> None:
+    valid_explore = (
+        '<div data-explore><script type="application/json">'
+        + json.dumps(
+            {
+                "inputs": [{"id": "margin", "levels": [10, 20, 30], "start": 1}],
+                "results": [{"weight": 1, "rows": [80, 100, 125]}],
+                "figures": ["Value"],
+            }
+        )
+        + "</script></div>"
+    )
+    built = build(report(chart(), valid_explore))
+    assert built.code == 0, built.err
+    assert check(built.path).code == 0
+
+
+@pytest.mark.parametrize(
+    ("explore_markup", "needles"),
+    [
+        (
+            "<div data-explore></div>",
+            ("[data-explore]", 'needs a <script type="application/json">'),
+        ),
+        (
+            '<div data-explore><script type="application/json">{bad</script></div>',
+            ("[data-explore]", "not valid"),
+        ),
+        (
+            '<div data-explore><script type="application/json">'
+            + json.dumps(
+                {
+                    "inputs": [{"id": "margin", "levels": [10, 20, 30], "start": 1}],
+                    "results": [{"weight": 1, "rows": [80]}],
+                }
+            )
+            + "</script></div>",
+            ("[data-explore]", "results[0].rows needs 3 numbers"),
+        ),
+    ],
+)
+def test_error_invalid_explore_block_is_refused(
+    build, explore_markup: str, needles: tuple[str, ...]
+) -> None:
+    failed(build(report(chart(), explore_markup)), *needles)
+
+
+def test_valid_scenario_and_whatif_blocks_pass(build) -> None:
+    valid_scenario = (
+        '<div data-scenario><script type="application/json">'
+        + json.dumps(
+            {
+                "inputs": [{"label": "Growth", "stops": ["Low", "High"], "base": 0}],
+                "base_label": "base",
+                "names": ["Value"],
+                "readout": [["80"], ["120"]],
+            }
+        )
+        + "</script></div>"
+    )
+    valid_whatif = (
+        '<table data-whatif data-label="Margin" data-base="1">'
+        "<thead><tr><th>Margin</th><th>Value</th></tr></thead>"
+        "<tbody><tr><td>10%</td><td>80</td></tr><tr><td>20%</td><td>100</td></tr></tbody></table>"
+    )
+    assert build(report(chart(), valid_scenario, valid_whatif)).code == 0
+
+
+@pytest.mark.parametrize(
+    ("markup", "needles"),
+    [
+        (
+            '<div data-scenario><script type="application/json">'
+            + json.dumps(
+                {
+                    "inputs": [{"label": "Growth", "stops": ["Only"], "base": 0}],
+                    "names": ["Value"],
+                    "readout": [["80"]],
+                }
+            )
+            + "</script></div>",
+            ("[data-scenario]", "at least two strings"),
+        ),
+        (
+            '<div data-scenario><script type="application/json">'
+            + json.dumps(
+                {
+                    "inputs": [{"label": "Growth", "stops": ["Low", "High"], "base": 0}],
+                    "names": ["Value"],
+                    "readout": [["80"]],
+                }
+            )
+            + "</script></div>",
+            ("[data-scenario]", '"readout" must hold 2 rows'),
+        ),
+        (
+            '<table data-whatif data-label="Margin">'
+            "<thead><tr><th>Margin</th><th>Value</th></tr></thead>"
+            "<tbody><tr><td>10%</td><td>80</td></tr></tbody></table>",
+            ("table[data-whatif]", "at least two body rows"),
+        ),
+        (
+            '<table data-whatif data-label="Margin" data-base="5">'
+            "<thead><tr><th>Margin</th><th>Value</th></tr></thead>"
+            "<tbody><tr><td>10%</td><td>80</td></tr><tr><td>20%</td><td>100</td></tr></tbody></table>",
+            ("data-base 5 is outside 0..1",),
+        ),
+    ],
+)
+def test_error_invalid_scenario_and_whatif_blocks_are_refused(
+    build, markup: str, needles: tuple[str, ...]
+) -> None:
+    failed(build(report(chart(), markup)), *needles)
+
+
+@pytest.mark.parametrize(
+    ("bad_markup", "needle"),
+    [
+        (chart("../../pwn"), 'chart id "../../pwn"'),
+        (chart("a/b"), 'chart id "a/b"'),
+        (
+            '<div class="slicer" data-slicer="../evil" data-field="region"></div>' + chart(),
+            'slicer id "../evil"',
+        ),
+    ],
+)
+def test_error_unsafe_chart_or_slicer_ids_blocked_against_preview_traversal(
+    build, bad_markup: str, needle: str, tmp_path: Path
+) -> None:
+    failed(build(report(bad_markup)), needle)
+    with pytest.raises(html_report.ReportError):
+        html_report._confined_preview_path(tmp_path / "preview", "../../escape.png")
+    with pytest.raises(html_report.ReportError):
+        html_report._confined_preview_path(tmp_path / "preview", "chart\x00.png")
+
+
+def test_srcset_checks_every_candidate_and_allows_multiple_data_urls(build) -> None:
+    bypass = '<img srcset="data:image/png;base64,AAA 1x, https://evil.example/track.png 2x">'
+    failed(build(report(chart(), bypass)), 'srcset="https://evil.example/track.png"')
+
+    nested_parens_bypass = (
+        '<img srcset="data:image/png;base64,AAAA 1x ((a), https://evil.com/exfil.png 2x">'
+    )
+    failed(build(report(chart(), nested_parens_bypass)), 'srcset="https://evil.com/exfil.png"')
+
+    allowed = '<img srcset="data:image/png;base64,AAA 1x, data:image/png;base64,BBB 2x">'
+    assert build(report(chart(), allowed)).code == 0
+
+
+@pytest.mark.parametrize(
+    "script_type",
+    [
+        "text/ecmascript",
+        "application/ecmascript",
+        "text/javascript1.5",
+        "application/x-javascript",
+        "text/javascript; charset=utf-8",
+    ],
+)
+def test_all_executable_js_mime_types_are_checked_by_sandbox_preflight(
+    build, script_type: str
+) -> None:
+    markup = f'<script type="{script_type}">fetch("/secret");</script>'
+    failed(build(report(chart(), markup)), 'uses "fetch("', "which the sandbox refuses")
+
+
+@pytest.mark.parametrize("series_type", ["pie", "funnel"])
+def test_error_series_by_rejected_on_pie_and_funnel(build, series_type: str) -> None:
+    option = {
+        **_OPTION,
+        "series": [
+            {
+                "type": series_type,
+                "seriesBy": "region",
+                "encode": {"itemName": "quarter", "value": "revenue"},
+            }
+        ],
+    }
+    failed(build(report(chart(option=option))), "uses seriesBy")

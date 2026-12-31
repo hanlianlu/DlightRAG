@@ -31,6 +31,7 @@ hand-built fake stays behind the autospec instead, through ``delegate``.
 
 import dataclasses
 import inspect
+import types
 import typing
 from collections.abc import Sequence
 from types import FunctionType
@@ -103,20 +104,36 @@ _ANNOTATED_TYPES: dict[str, Any] = {
 _PUBLIC_ATTRIBUTES = sorted(name for name in dir(Application) if not name.startswith("_"))
 
 
-def _service_types() -> dict[str, type]:
-    """Map each service property of Application to the class it is annotated to return."""
+def _unwrap_service_type(hint: object) -> tuple[type | None, bool]:
+    """Return ``(service_class, is_optional)`` for ``T`` or ``T | None``."""
+    if isinstance(hint, type):
+        return hint, False
+    origin = typing.get_origin(hint)
+    if origin in (typing.Union, types.UnionType):
+        args = [arg for arg in typing.get_args(hint) if arg is not type(None)]
+        if len(args) == 1 and isinstance(args[0], type):
+            return args[0], True
+    return None, False
+
+
+def _service_types() -> tuple[dict[str, type], frozenset[str]]:
+    """Map each service property of Application to its class, and name optional ``T | None`` ones."""
     services: dict[str, type] = {}
+    optional: set[str] = set()
     for name in _PUBLIC_ATTRIBUTES:
         member = inspect.getattr_static(Application, name)
         if isinstance(member, property) and name != "config":
             hint = typing.get_type_hints(member.fget, localns=_ANNOTATED_TYPES)["return"]
-            if not isinstance(hint, type):
+            service_type, is_optional = _unwrap_service_type(hint)
+            if service_type is None:
                 raise TypeError(f"Application.{name} is annotated {hint!r}, not one class")
-            services[name] = hint
-    return services
+            services[name] = service_type
+            if is_optional:
+                optional.add(name)
+    return services, frozenset(optional)
 
 
-_SERVICE_TYPES = _service_types()
+_SERVICE_TYPES, _OPTIONAL_SERVICES = _service_types()
 
 
 def _class_properties(service_type: type) -> dict[str, type]:
@@ -240,6 +257,8 @@ class _ApplicationDouble(NonCallableMagicMock):
             return _UnprotectedSkills()
         if name == "attestation_cache":
             return RunAttestationCache()
+        if name in _OPTIONAL_SERVICES:
+            return None
         if name in _SERVICE_TYPES:
             return _ServiceDouble(spec_set=_SERVICE_TYPES[name], **kwargs)
         if _is_method(Application, name):

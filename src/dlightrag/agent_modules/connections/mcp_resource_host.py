@@ -9,6 +9,7 @@ the port this host holds.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 
 from dlightrag.engine.agent.run.bindings import (
@@ -21,6 +22,8 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolRuntime,
 )
 from dlightrag.engine.runtime.coordinator import LeaseLostError, RunCancellationObserved
+
+logger = logging.getLogger(__name__)
 
 
 class RunMcpResourceHost:
@@ -109,12 +112,13 @@ class RunMcpResourceHost:
             return await operation(connection_id)
         except RunCancellationObserved, LeaseLostError:
             raise
-        except Exception:  # noqa: BLE001 - the port's errors are not a Module's to name
-            # The port's failures are already safe product copy; never re-raise remote text
-            # or foreign diagnostics into the model-visible result.
+        except Exception:
+            # Log full failure diagnostics server-side while keeping remote text out of the
+            # model-visible result.
+            logger.warning("MCP resource read failed for connection %r", connection, exc_info=True)
             return ToolResult.text(
-                "The MCP resource request failed. Its outcome may be unknown; do not retry "
-                "automatically. Continue with the evidence you have or report the gap.",
+                "The MCP resource read failed. You may retry the read or continue with the "
+                "evidence you have and report the gap.",
                 is_error=True,
             )
 

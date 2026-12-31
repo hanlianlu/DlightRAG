@@ -10,7 +10,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, replace
 from functools import partial
-from typing import Literal
+from typing import Literal, cast
 
 import httpx
 
@@ -224,6 +224,22 @@ async def _call_adopting_earlier[T](
         )
 
 
+def _has_safety_refused_snapshot(registry: ResourceRegistry, resource_id: str) -> bool:
+    """Whether ``resource_id`` already carries a durable ``safety_refused`` conversion snapshot."""
+    for effect in registry.conversion_effects(resource_id):
+        if effect.resource_kind != "conversion_snapshot":
+            continue
+        try:
+            payload = json.loads(effect.content.decode("utf-8"))
+        except UnicodeDecodeError, ValueError:
+            continue
+        if isinstance(payload, dict) and (
+            cast(dict[str, object], payload).get("extraction_status") == "safety_refused"
+        ):
+            return True
+    return False
+
+
 def make_resource_reader(
     registry: ResourceRegistry,
     max_window_tokens: int,
@@ -270,7 +286,23 @@ def make_resource_reader(
                 rendered=request.rendered,
                 effect_owner=_effect_owner(runtime),
             )
-        except ResourceConversionRefusedError, ResourceAdmissionError, MemoryError:
+        except ResourceAdmissionError as exc:
+            if _has_safety_refused_snapshot(registry, resource_id):
+                return ToolResult.text(
+                    "extraction_status=safety_refused; no evidence admitted. Do not retry another parser or renderer around the restriction.",
+                    is_error=True,
+                    effects=ToolEffects(
+                        attached_resources=_settled(registry, resource_id, rendered=True)
+                    ),
+                )
+            return ToolResult.text(
+                f"{exc}; no evidence admitted.",
+                is_error=True,
+                effects=ToolEffects(
+                    attached_resources=_settled(registry, resource_id, rendered=request.rendered)
+                ),
+            )
+        except ResourceConversionRefusedError, MemoryError:
             return ToolResult.text(
                 "extraction_status=safety_refused; no evidence admitted. Do not retry another parser or renderer around the restriction.",
                 is_error=True,
@@ -370,8 +402,8 @@ def make_resource_viewer(
         # Each label names the document too: a later turn that sees the image without this
         # call has no manifest that maps the id to it.
         name = provenance["title"]
-        parts = []
-        attached = []
+        parts: list[ToolTextPart | ToolResourceAttachmentPart] = []
+        attached: list[ResourceAttachmentBytes] = []
         continuation = ""
 
         async def attach(data: bytes, source: VisualSource, label: str) -> bool:

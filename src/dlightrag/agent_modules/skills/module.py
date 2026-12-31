@@ -17,6 +17,7 @@ from dlightrag.engine.agent.run.contract import (
     Door,
     RunServices,
     Shape,
+    ToolGroup,
     ToolTraits,
 )
 from dlightrag.engine.agent.skill_reads import LOAD_SKILL_TOOL
@@ -31,13 +32,17 @@ from dlightrag.engine.agent.skills import (
 #: Prepared-input pin recording whether skill publishing tools were admitted at the door.
 SKILL_PUBLISH_PIN = "skill_publish_offered"
 
-_PUBLISH_TOOL_NAMES = frozenset(
+_PUBLISH_TOOL_TUPLE = tuple(
     declaration().name
     for declaration in (
         publish_skill_declaration,
         delete_skill_declaration,
         set_skill_enabled_declaration,
     )
+)
+_PUBLISH_TOOL_NAMES = frozenset(_PUBLISH_TOOL_TUPLE)
+_SKILL_PUBLISH_GROUP = ToolGroup(
+    "Personal Skills (publish, enable or disable, or delete the user's own skills)"
 )
 
 
@@ -58,14 +63,7 @@ class SkillsModule:
     child_exclusions = (
         ChildExclusion(
             "publishing",
-            tuple(
-                declaration().name
-                for declaration in (
-                    publish_skill_declaration,
-                    delete_skill_declaration,
-                    set_skill_enabled_declaration,
-                )
-            ),
+            _PUBLISH_TOOL_TUPLE,
             "and publishing ({tools})",
             closes=True,
         ),
@@ -106,7 +104,9 @@ class SkillsModule:
             tuple(
                 # What an activation recorded is what a document's reading is judged against.
                 DeclaredTool(
-                    tool, EVERY_REQUEST, ToolTraits(records_delivery=tool.name == LOAD_SKILL_TOOL)
+                    tool,
+                    _SKILL_PUBLISH_GROUP if tool.name in _PUBLISH_TOOL_NAMES else EVERY_REQUEST,
+                    ToolTraits(records_delivery=tool.name == LOAD_SKILL_TOOL),
                 )
                 for tool in skill_declarations(
                     load=pin.load, publish=pin.publish, child=shape.child

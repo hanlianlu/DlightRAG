@@ -150,7 +150,8 @@ def _request_origin(request: HTTPConnection) -> tuple[str, str, int] | None:
 
 def _has_exact_same_origin(request: HTTPConnection) -> bool:
     origin = request.headers.get("Origin")
-    return origin is not None and _origin_tuple(origin) == _request_origin(request)
+    expected = _request_origin(request)
+    return origin is not None and expected is not None and _origin_tuple(origin) == expected
 
 
 def _bearer_from_header(request: HTTPConnection) -> str | None:
@@ -385,22 +386,9 @@ class WebAuthMiddleware(BaseHTTPMiddleware):
         cfg = self._config_getter()
         if cfg.access.auth_mode == "none":
             request.state.user_context = UserContext(user_id="anonymous", auth_mode="none")
-            if (
-                path.startswith(
-                    (
-                        "/web/api/connections/mcp",
-                        "/web/api/agent-accounts",
-                        "/web/api/memory",
-                        "/web/api/privacy",
-                        "/web/api/push",
-                    )
-                )
-                or path == "/web/api/video-playback"
-            ):
-                if _reject_web_mutation(request):
-                    return _cross_origin_rejected()
-                return await self._finish_web_response(request, call_next)
-            return await call_next(request)
+            if _reject_web_mutation(request):
+                return _cross_origin_rejected()
+            return await self._finish_web_response(request, call_next)
 
         if cfg.access.web_identity.edge is not None:
             return await self._dispatch_edge_identity(cfg, request, call_next)

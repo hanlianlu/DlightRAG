@@ -15,6 +15,7 @@ import platform
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 from dlightrag_mineru import env, install, service, title_aided
 
@@ -166,18 +167,18 @@ def _title_aided(arguments: argparse.Namespace) -> int:
     )
 
 
-def _extra_body(rendered: str | None) -> dict | None:
+def _extra_body(rendered: str | None) -> dict[str, Any] | None:
     if not rendered:
         return {}
     try:
-        parsed = json.loads(rendered)
+        parsed: Any = json.loads(rendered)
     except json.JSONDecodeError as exc:
         print(f"ERROR: --extra-body is not JSON: {exc}", file=sys.stderr)
         return None
     if not isinstance(parsed, dict):
         print("ERROR: --extra-body must be a JSON object.", file=sys.stderr)
         return None
-    return parsed
+    return cast(dict[str, Any], parsed)
 
 
 def _paths(*, environ: Mapping[str, str] | None = None) -> tuple[Path, Path]:

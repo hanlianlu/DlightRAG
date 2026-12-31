@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from dlightrag.agent_modules.goals.goal import (
     BLOCKED_AFTER_ROUNDS,
@@ -70,6 +70,8 @@ class GoalHost:
 class CreateGoalArgs(BaseModel):
     """Arguments for `create_goal`."""
 
+    model_config = ConfigDict(extra="forbid")
+
     objective: str = Field(
         description="One sentence naming what must be achieved. The message and the session keep "
         "the plan; this field is the contract, not a description of the work."
@@ -85,9 +87,13 @@ class CreateGoalArgs(BaseModel):
 class GetGoalArgs(BaseModel):
     """Arguments for `get_goal`; it takes none."""
 
+    model_config = ConfigDict(extra="forbid")
+
 
 class UpdateGoalArgs(BaseModel):
     """Arguments for `update_goal`."""
+
+    model_config = ConfigDict(extra="forbid")
 
     action: GoalAction = Field(
         description="edit | pause | resume | complete | blocked. complete and blocked are the "
@@ -174,22 +180,11 @@ def _refused(error: GoalError, *, now: Goal | None = None) -> ToolResult:
 
 
 _CREATE_DESCRIPTION = (
-    "Create a goal before starting a direct human request whose work will not fit one Run — a "
-    "deliverable needing several passes to gather, build and verify, a change across several "
-    "files, a long iterative job — even if the human did not say 'goal'. While the goal is active "
-    "and unfinished the platform starts the next round of this conversation automatically after "
-    "this Run ends; a process restart does not stop it, because the service that serves this "
-    "conversation recovers active goals from their durable record and starts the next round, a "
-    "goal with no Run to continue from included. Continuation needs no human action, so mark it "
-    "complete in the Run that finishes the objective. Creating it is the Agent's call, never "
-    "forced; a single lookup, chat reply or one-pass edit needs none. One conversation carries one "
-    "goal: a completed goal may be replaced by a new one, while an unfinished goal must be paused, "
-    "blocked or cleared before another takes its place. The objective is yours to state, but it "
-    "must be the outcome the human asked for, not a weaker alternative invented to finish early — "
-    "do not append an escape hatch such as 'or deliver an unsealed memo'. Where a loaded Skill "
-    "says when its work is done, that is what the objective means by done; the host checks only "
-    "its sealed delivery, which refuses complete while the Skill's sealed artifact is not "
-    "attested in the Run, and a delivery that passes is not the work done."
+    "Create the conversation's durable goal on a direct human turn when multi-round work is "
+    "needed. Replaces a completed goal automatically; an unfinished goal (active, paused, or "
+    "blocked) must be edited, completed, or cleared by the user (`/goal clear`) first. State the "
+    "exact outcome the user asked for (matching any loaded Skill's statement of done), with no "
+    "weaker fallback."
 )
 
 _GET_DESCRIPTION = (
@@ -198,18 +193,12 @@ _GET_DESCRIPTION = (
 )
 
 _UPDATE_DESCRIPTION = (
-    "Update the goal this conversation carries, as this Run last saw it (when the Run began, or "
-    "in its last `create_goal`, `get_goal` or `update_goal`). If the goal has changed elsewhere "
-    "since, the update is refused, never merged, and the result shows the goal as it now stands. "
-    "complete and blocked are yours to call: complete only once the objective is actually "
-    "achieved; while a Skill the Run loaded declares a sealed artifact that the Run has not "
-    "attested (its seal was refused or never made), complete is refused and the goal stays "
-    "active; blocked only with the concrete condition, and from a goal round only "
-    f"after the threshold of {BLOCKED_AFTER_ROUNDS} started rounds. edit, pause and resume act on "
-    "a direct human turn: edit changes the objective or the cap, pause stops the goal immediately "
-    "and cancels the goal round already running, starts no next round, and a paused goal is resumed "
-    "by the human, not by you. The platform keeps starting rounds while the goal is active and "
-    "rounds remain; difficulty or remaining work is not blocked."
+    "Update the conversation's goal against the revision this Run last saw (stale revisions are "
+    "refused and return current state). Call `complete` only once achieved and any required "
+    "sealed delivery is attested; call `blocked` with `blocked_reason` only for a concrete "
+    f"blocker (from a goal round, after at least {BLOCKED_AFTER_ROUNDS} started rounds). `edit`, "
+    "`pause`, and `resume` require a direct human turn, and a paused goal is resumed only by the "
+    "user."
 )
 
 

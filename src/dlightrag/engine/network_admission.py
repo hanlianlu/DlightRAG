@@ -7,7 +7,7 @@ import asyncio
 import fnmatch
 import ipaddress
 import socket
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -55,7 +55,7 @@ _SENSITIVE_QUERY_NAMES = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class _ResolvedTarget:
+class ResolvedTarget:
     url: str
     host: str
     port: int
@@ -69,7 +69,7 @@ def validate_public_http_url(
     allow_private_hosts: Sequence[str] = (),
 ) -> str:
     """Apply HTTP(S) policy, with explicit private-host exceptions for ingestion."""
-    patterns = _normalize_host_patterns(allow_private_hosts)
+    patterns = normalize_host_patterns(allow_private_hosts)
     pending = _static_url_checks(raw_url, patterns)
     if resolve_host and pending is not None:
         host, port = pending
@@ -82,7 +82,7 @@ def validate_public_http_url(
 
 
 @asynccontextmanager
-async def public_network_admission() -> AsyncIterator[None]:
+async def public_network_admission() -> AsyncGenerator[None]:
     """Bound a loop's public-network work across direct and hosted paths."""
     admitted = _PUBLIC_NETWORK_ADMISSION.setdefault(
         asyncio.get_running_loop(), asyncio.Semaphore(_PUBLIC_NETWORK_LIMIT)
@@ -99,9 +99,9 @@ async def avalidate_public_http_url(
 ) -> str:
     """Apply HTTP(S) policy with bounded DNS resolution off the event loop."""
     async with public_network_admission(), asyncio.timeout(timeout):
-        await _resolve_public_target(
+        await resolve_public_target(
             raw_url,
-            allow_private_hosts=_normalize_host_patterns(allow_private_hosts),
+            allow_private_hosts=normalize_host_patterns(allow_private_hosts),
         )
     return raw_url
 
@@ -126,7 +126,7 @@ def refuse_numeric_host_shorthand(raw_url: str, allow_private_hosts: Sequence[st
     the caller allow-listed by name is still its own to name.
     """
     host = _normalize_host(urlparse(raw_url).hostname or "")
-    if _is_ip(host) or _host_allowed_private(host, _normalize_host_patterns(allow_private_hosts)):
+    if _is_ip(host) or _host_allowed_private(host, normalize_host_patterns(allow_private_hosts)):
         return
     try:
         socket.inet_aton(host)
@@ -172,11 +172,11 @@ def normalize_public_http_url_identity(url: str) -> str:
     return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
 
 
-async def _resolve_public_target(
+async def resolve_public_target(
     raw_url: str,
     *,
     allow_private_hosts: frozenset[str],
-) -> _ResolvedTarget:
+) -> ResolvedTarget:
     pending = _static_url_checks(raw_url, allow_private_hosts)
     parsed = urlsplit(raw_url)
     host = _normalize_host(parsed.hostname or "")
@@ -207,14 +207,18 @@ async def _resolve_public_target(
         )
     if not addresses:
         raise PublicHttpPolicyError("url fetch requires a resolvable host")
-    return _ResolvedTarget(raw_url, host, port, addresses)
+    return ResolvedTarget(raw_url, host, port, addresses)
 
 
 def _static_url_checks(
     raw_url: str,
     allow_private_hosts: frozenset[str],
 ) -> tuple[str, int] | None:
-    parsed = urlparse(raw_url)
+    try:
+        parsed = urlparse(raw_url)
+        port = parsed.port
+    except ValueError as exc:
+        raise PublicHttpPolicyError("url fetch received an invalid URL") from exc
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise PublicHttpPolicyError("url fetch only accepts http or https URLs")
@@ -230,7 +234,7 @@ def _static_url_checks(
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return (host, parsed.port or (80 if scheme == "http" else 443))
+        return (host, port or (80 if scheme == "http" else 443))
     if not _public_unicast(ip):
         raise PublicHttpPolicyError("url fetch requires a public host")
     return None
@@ -254,22 +258,26 @@ def _resolve_and_validate(host: str, port: int, *, allow_private: bool) -> tuple
     return tuple(addresses)
 
 
-def _redirect_target(current_url: str, response: Any, *, current_scheme: str) -> str:
+def redirect_target(current_url: str, response: Any, *, current_scheme: str) -> str:
     headers = getattr(response, "headers", {}) or {}
     location = headers.get("location") or headers.get("Location")
     if not location:
         raise PublicHttpPolicyError("url redirect is missing Location header")
-    target = urljoin(current_url, str(location))
-    if current_scheme == "https" and _url_scheme(target) == "http":
+    try:
+        target = urljoin(current_url, str(location))
+        target_scheme = url_scheme(target)
+    except ValueError as exc:
+        raise PublicHttpPolicyError("url fetch received an invalid URL") from exc
+    if current_scheme == "https" and target_scheme == "http":
         raise PublicHttpPolicyError("url redirect cannot downgrade https to http")
     return target
 
 
-def _url_scheme(url: str) -> str:
+def url_scheme(url: str) -> str:
     return urlparse(url).scheme.lower()
 
 
-def _normalize_host_patterns(values: Sequence[str]) -> frozenset[str]:
+def normalize_host_patterns(values: Sequence[str]) -> frozenset[str]:
     return frozenset(_normalize_host(value) for value in values if value)
 
 

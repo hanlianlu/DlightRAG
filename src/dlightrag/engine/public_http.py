@@ -21,14 +21,14 @@ import httpx
 
 from dlightrag.engine.network_admission import (
     PublicHttpPolicyError,
-    _normalize_host_patterns,
-    _redirect_target,
-    _resolve_public_target,
-    _ResolvedTarget,
-    _url_scheme,
+    ResolvedTarget,
     avalidate_public_http_url,
+    normalize_host_patterns,
     normalize_public_http_url_identity,
     public_network_admission,
+    redirect_target,
+    resolve_public_target,
+    url_scheme,
     validate_agent_public_url,
     validate_public_http_url,
     validate_public_web_url,
@@ -75,8 +75,8 @@ class PublicHttpDefaults:
     domain never follows a redirect off it. Names are lower case, as in ``PublicHttpPresentation``.
     """
 
-    base: Mapping[str, str] = field(default_factory=dict)
-    by_domain: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    base: Mapping[str, str] = field(default_factory=dict[str, str])
+    by_domain: Mapping[str, Mapping[str, str]] = field(default_factory=dict[str, Mapping[str, str]])
 
     def for_host(self, host: str) -> dict[str, str]:
         headers = dict(self.base)
@@ -159,7 +159,7 @@ async def fetch_public_http(
             timeout=timeout,
             presentation=presentation or PublicHttpPresentation(),
             defaults=defaults or PublicHttpDefaults(),
-            allow_private_hosts=_normalize_host_patterns(allow_private_hosts),
+            allow_private_hosts=normalize_host_patterns(allow_private_hosts),
             agent_url=agent_url,
             consume=consume,
         )
@@ -189,11 +189,16 @@ async def fetch_public_http_prefix(
     A reader whose bound depends on what answered gives ``max_bytes`` as a function
     of the declared media type and the first bytes of the body.
     """
+    bound: Callable[[str | None, bytes], int]
     if callable(max_bytes):
         bound, chunk_size = max_bytes, 65_536
     else:
         fixed = int(max_bytes)
-        bound, chunk_size = (lambda _media_type, _head: fixed), min(max(1, fixed), 65_536)
+
+        def _fixed_bound(_media_type: str | None, _head: bytes) -> int:
+            return fixed
+
+        bound, chunk_size = _fixed_bound, min(max(1, fixed), 65_536)
 
     async def consume(response: Any) -> bytes:
         chunks: list[bytes] = []
@@ -256,11 +261,11 @@ async def download_public_http(
                 url,
                 timeout=timeout,
                 presentation=PublicHttpPresentation(),
-                allow_private_hosts=_normalize_host_patterns(allow_private_hosts),
+                allow_private_hosts=normalize_host_patterns(allow_private_hosts),
                 agent_url=False,
                 consume=consume,
             )
-    except Exception:
+    except BaseException:
         destination.unlink(missing_ok=True)
         raise
     return PublicHttpDownload(
@@ -280,13 +285,13 @@ async def _follow_and_consume[T](
     agent_url: bool,
     consume: Callable[[Any], Awaitable[T]],
     defaults: PublicHttpDefaults = PublicHttpDefaults(),
-) -> tuple[T, _ResolvedTarget, Any]:
+) -> tuple[T, ResolvedTarget, Any]:
     current_url = url
     cookies = _FetchCookies()
     for _ in range(_MAX_REDIRECTS + 1):
         if agent_url:
             validate_agent_public_url(current_url)
-        target = await _resolve_public_target(
+        target = await resolve_public_target(
             current_url,
             allow_private_hosts=allow_private_hosts,
         )
@@ -298,10 +303,10 @@ async def _follow_and_consume[T](
         async with _pinned_stream(target, timeout=timeout, headers=headers) as response:
             if response.status_code in _REDIRECT_STATUSES:
                 cookies.take(target.url, response)
-                current_url = _redirect_target(
+                current_url = redirect_target(
                     target.url,
                     response,
-                    current_scheme=_url_scheme(target.url),
+                    current_scheme=url_scheme(target.url),
                 )
                 continue
             try:
@@ -344,19 +349,13 @@ class _FetchCookies:
         )
 
 
-def _pinned_stream(
-    target: _ResolvedTarget,
+def _pinned_request_params(
+    target: ResolvedTarget,
+    address: str,
     *,
-    timeout: float,
+    timeout: httpx.Timeout,
     headers: Mapping[str, str],
-) -> Any:
-    """Open one request against a validated address with original Host/TLS SNI.
-
-    Each request builds its own anonymous client: no auth, environment proxies or
-    pooled connection can follow it across hosts, and no cookie but what
-    ``_FetchCookies`` sends back to the site that set it.
-    """
-    address = target.addresses[0]
+) -> tuple[str, dict[str, str], dict[str, Any]]:
     parts = urlsplit(target.url)
     explicit_port = parts.port is not None
     address_host = f"[{address}]" if ":" in address else address
@@ -372,39 +371,93 @@ def _pinned_stream(
         **headers,
     }
     extensions: dict[str, Any] = {
-        "timeout": httpx.Timeout(timeout).as_dict(),
+        "timeout": timeout.as_dict(),
     }
     if parts.scheme.lower() == "https":
         extensions["sni_hostname"] = target.host
-    client = httpx.AsyncClient(
-        follow_redirects=False,
-        timeout=httpx.Timeout(timeout),
-        trust_env=False,
-    )
-    return _OwnedStream(
-        client, client.stream("GET", pinned_url, headers=request_headers, extensions=extensions)
-    )
+    return pinned_url, request_headers, extensions
+
+
+def _pinned_stream(
+    target: ResolvedTarget,
+    *,
+    timeout: float,
+    headers: Mapping[str, str],
+) -> _OwnedStream:
+    """Open one request against validated addresses with original Host/TLS SNI.
+
+    Tries each resolved address in order on connection failure (e.g. IPv6
+    unreachable before IPv4). Each attempt builds its own anonymous client: no
+    auth, environment proxies or pooled connection can follow it across hosts,
+    and no cookie but what ``_FetchCookies`` sends back to the site that set it.
+    """
+    return _OwnedStream(target, timeout=timeout, headers=headers)
 
 
 class _OwnedStream:
-    def __init__(self, client: httpx.AsyncClient, stream: Any) -> None:
-        self._client = client
-        self._stream = stream
-        self._response: Any = None
+    def __init__(
+        self,
+        target: ResolvedTarget,
+        *,
+        timeout: float,
+        headers: Mapping[str, str],
+    ) -> None:
+        self._target = target
+        self._timeout = timeout
+        self._headers = headers
+        self._client: httpx.AsyncClient | None = None
+        self._stream: Any = None
 
     async def __aenter__(self) -> Any:
-        try:
-            self._response = await self._stream.__aenter__()
-            return self._response
-        except BaseException:
-            await self._client.aclose()
-            raise
+        last_error: httpx.ConnectError | httpx.ConnectTimeout | None = None
+        address_count = len(self._target.addresses)
+        # Bound per-address connect timeout when multiple addresses are available so a blackholed
+        # first address (e.g. IPv6) fails over to the next address within the outer request budget.
+        attempt_timeout = (
+            httpx.Timeout(self._timeout, connect=min(self._timeout / address_count, 5.0))
+            if address_count > 1
+            else httpx.Timeout(self._timeout)
+        )
+        for index, address in enumerate(self._target.addresses):
+            pinned_url, request_headers, extensions = _pinned_request_params(
+                self._target,
+                address,
+                timeout=attempt_timeout,
+                headers=self._headers,
+            )
+            client = httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=attempt_timeout,
+                trust_env=False,
+            )
+            stream = client.stream(
+                "GET", pinned_url, headers=request_headers, extensions=extensions
+            )
+            try:
+                response = await stream.__aenter__()
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                await client.aclose()
+                last_error = exc
+                if index + 1 < len(self._target.addresses):
+                    continue
+                raise
+            except BaseException:
+                await client.aclose()
+                raise
+            self._client = client
+            self._stream = stream
+            return response
+        if last_error is not None:
+            raise last_error
+        raise PublicHttpPolicyError("url fetch requires a resolvable host")
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
-            await self._stream.__aexit__(exc_type, exc, tb)
+            if self._stream is not None:
+                await self._stream.__aexit__(exc_type, exc, tb)
         finally:
-            await self._client.aclose()
+            if self._client is not None:
+                await self._client.aclose()
 
 
 def _media_type(response: Any) -> str | None:

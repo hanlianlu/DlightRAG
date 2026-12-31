@@ -13,6 +13,7 @@
 
 const {readFileSync} = require('node:fs');
 const Core = require('./core.js');
+const Explore = require('./explore.js');
 const palette = require('../palette.json');
 const structure = require('../theme.json');
 
@@ -68,8 +69,8 @@ function planDigest(plan) {
 }
 
 function main() {
-  const echarts = loadEcharts();
-  const {jobs} = JSON.parse(readFileSync(0, 'utf8'));
+  const {jobs = [], explores = []} = JSON.parse(readFileSync(0, 'utf8'));
+  const echarts = jobs.some((job) => job.render !== false) ? loadEcharts() : null;
   const themes = {};
   const results = [];
   for (const job of jobs) {
@@ -103,6 +104,14 @@ function main() {
           results.push({...label, error: String(error?.message ?? error)});
         }
       }
+    }
+  }
+  for (const item of explores) {
+    try {
+      Explore.read(item.config);
+      results.push({kind: 'explore', line: item.line});
+    } catch (error) {
+      results.push({kind: 'explore', line: item.line, error: String(error?.message ?? error)});
     }
   }
   process.stdout.write(JSON.stringify(results));

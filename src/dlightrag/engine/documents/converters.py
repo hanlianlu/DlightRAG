@@ -38,6 +38,7 @@ from itertools import groupby
 from pathlib import Path
 from threading import Event
 from types import ModuleType
+from typing import Any
 
 import openpyxl
 from bs4 import UnicodeDammit
@@ -400,9 +401,11 @@ def _chart_table(chart: re.Match[bytes]) -> bytes:
     """A built report's chart as a table, its title over the figures its tooltip shows at each point, so that who reads the
     page's words reads what it draws. Nothing where its data is not the builder's."""
     try:
-        data = json.loads(chart[1])
-        title = data["option"].get("title") or {}
-        points = [(str(at), dict(shown)) for at, *shown in data.get("tips") or ()]
+        data: Any = json.loads(chart[1])
+        title: dict[str, Any] = data["option"].get("title") or {}
+        points: list[tuple[str, dict[str, Any]]] = [
+            (str(at), dict(shown)) for at, *shown in data.get("tips") or ()
+        ]
     except KeyError, TypeError, ValueError, AttributeError:
         return b""
     limit = _CHART_ALL_ROWS if data.get("allPoints") is True else _CHART_ROWS
@@ -410,7 +413,8 @@ def _chart_table(chart: re.Match[bytes]) -> bytes:
     kept = points[::-step][::-1]
     names = list(dict.fromkeys(name for _, shown in kept for name in shown))
     rows = [["", *names], *([at, *(shown.get(name, "") for name in names)] for at, shown in kept)]
-    heading = ", ".join(str(part) for part in (title.get("text"), title.get("subtext")) if part)
+    title_parts: tuple[Any, Any] = (title.get("text"), title.get("subtext"))
+    heading = ", ".join(str(part) for part in title_parts if part)
     if step > 1:
         heading += f" ({len(points)} points, one in {step})"
     body = "".join(
@@ -614,10 +618,11 @@ def disable_model_telemetry() -> None:
     global _MODEL_TELEMETRY_DISABLED
     if _MODEL_TELEMETRY_DISABLED:
         return
-    _MODEL_TELEMETRY_DISABLED = True
-    import onnxruntime
+    _MODEL_TELEMETRY_DISABLED = True  # pyright: ignore[reportConstantRedefinition]
+    import onnxruntime  # pyright: ignore[reportMissingTypeStubs]
 
-    onnxruntime.disable_telemetry_events()
+    onnxruntime_mod: Any = onnxruntime
+    onnxruntime_mod.disable_telemetry_events()
 
 
 _MODEL_TELEMETRY_DISABLED = False

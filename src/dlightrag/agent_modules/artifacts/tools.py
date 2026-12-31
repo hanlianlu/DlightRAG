@@ -1,18 +1,23 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """Model-facing attachment of completed Agent Workspace artifacts."""
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
-from collections.abc import Callable, Collection, Sequence
-from dataclasses import replace
+import stat
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dlightrag.agent_modules.artifacts.publication import (
+    ArtifactAttachment,
     ArtifactValidationError,
     artifact_link,
+    is_html_path,
     prepare_artifact_attachment,
     run_artifact_check,
 )
@@ -24,10 +29,18 @@ from dlightrag.engine.agent.environment.access import (
 )
 from dlightrag.engine.agent.environment.confined_fs import (
     parse_relative_parts,
+    parts_under_root,
     read_confined_file,
+    stat_confined,
 )
-from dlightrag.engine.agent.environment.errors import PathRejected
+from dlightrag.engine.agent.environment.errors import AgentspaceQuotaExceeded, PathRejected
 from dlightrag.engine.agent.environment.execution import ExecutionEnvironment
+from dlightrag.engine.agent.run.protected_files import (
+    ProtectedFileError,
+    inspect_container,
+    refuse_digest,
+    refuse_reproduction,
+)
 from dlightrag.engine.agent.run.published_artifacts import (
     PublicationLimits,
     artifact_read_call,
@@ -59,10 +72,7 @@ from dlightrag.engine.agent.tools.contracts import (
     ToolResult,
     ToolRuntime,
 )
-from dlightrag.engine.agent.tools.files import (
-    agentspace_integrity_refusal,
-    replace_agentspace_file,
-)
+from dlightrag.engine.agent.tools.files import agentspace_integrity_refusal
 from dlightrag.engine.sources import DeclaredSource
 
 NOT_AN_ARTIFACT = (
@@ -150,6 +160,498 @@ def attach_artifact_declaration() -> ToolDeclaration:
     )
 
 
+def _written_path_fact(root: Path, target: Path, data: bytes) -> AgentspacePathFact:
+    parts = parts_under_root(root, target)
+    st = stat_confined(root, parts)
+    mode = st.st_mode if st is not None and stat.S_ISREG(st.st_mode) else 0o100644
+    return AgentspacePathFact(
+        relative_path="/".join(parts),
+        entry_type="file",
+        size_bytes=len(data),
+        mode=mode,
+        content_digest=hashlib.sha256(data).hexdigest(),
+    )
+
+
+def _candidate_media_type(relative: str) -> str | None:
+    suffix = PurePosixPath(relative).suffix.casefold()
+    if suffix == ".zip":
+        return "application/zip"
+    if suffix == ".json":
+        return "application/json"
+    if is_html_path(relative):
+        return "text/html"
+    return None
+
+
+def _refuse_unattested_prose(
+    relative: str,
+    data: bytes,
+    *,
+    protected_digests: Collection[str],
+    protected_index: Callable[[], ProtectedTextIndex] | None,
+) -> None:
+    """Enforce ADR 0046 digest, reproduction, and container checks on an unattested candidate."""
+    subject = f"Artifact {Path(relative).name}"
+    if protected_digests:
+        refuse_digest(subject, data, protected_digests)
+    protected_text = protected_index() if protected_index is not None else None
+    if protected_text is not None:
+        refuse_reproduction(protected_text, subject, data, _candidate_media_type(relative))
+    if protected_digests or protected_text:
+        inspect_container(
+            data,
+            protected_digests,
+            protected_text,
+            protected_text_exempt_names=(),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _AttachContext:
+    artifacts_root: Path
+    scheduler: AccessScheduler
+    limits: PublicationLimits
+    environment: ExecutionEnvironment | None
+    admitted_bytes_reader: AdmittedBytesReader[str] | None
+    protected_digests: Collection[str]
+    protected_index: Callable[[], ProtectedTextIndex] | None
+    delivery_ledger: DeliveryLedger | None
+    sealed_artifacts: Sequence[SealedArtifact]
+    page_reading: PageReading | None
+
+    def _refuse_sealed(self, verdict: SealedVerdict, effects: ToolEffects) -> ToolResult:
+        """A sealed claim the gate did not attest: recorded for the label, refused to the model."""
+        if self.delivery_ledger is not None:
+            self.delivery_ledger.record_sealed_refusal(
+                verdict.skill, verdict.artifact, verdict.reasons
+            )
+        return ToolResult.text(verdict.refusal(), is_error=True, effects=effects)
+
+    async def _restore_sources(
+        self,
+        sources: tuple[DeclaredSource, ...],
+        runtime: ToolRuntime,
+        upserts: list[AgentspacePathFact],
+    ) -> RestoredSources:
+        """Bring back what the earlier product was built from, under artifacts/."""
+        if self.environment is None or self.admitted_bytes_reader is None:
+            return RestoredSources(unreadable=tuple(source.path for source in sources))
+        artifacts_relative = self.artifacts_root.resolve().relative_to(
+            self.environment.root.resolve()
+        )
+        restored: list[str] = []
+        kept: list[str] = []
+        unreadable: list[str] = []
+        for source in sources:
+            try:
+                target = self.environment.resolve((artifacts_relative / source.path).as_posix())
+            except PathRejected, ValueError:
+                unreadable.append(source.path)
+                continue
+            async with self.scheduler.hold(PathAccess(path=str(target), kind="read")):
+                try:
+                    kind = self.environment.stat_kind(target)
+                except PathRejected, OSError:
+                    unreadable.append(source.path)
+                    continue
+            if kind == "file":
+                kept.append(source.path)
+                continue
+            if kind != "missing":
+                unreadable.append(source.path)
+                continue
+            admitted = await self.admitted_bytes_reader(source.resource_id, runtime)
+            if isinstance(admitted, ToolResult):
+                unreadable.append(source.path)
+                continue
+            if hashlib.sha256(admitted.content).hexdigest() in self.protected_digests:
+                unreadable.append(source.path)
+                continue
+            async with self.scheduler.hold(PathAccess(path=str(target), kind="write")):
+                if agentspace_integrity_refusal(self.environment) is not None:
+                    unreadable.append(source.path)
+                    continue
+                try:
+                    kind = self.environment.stat_kind(target)
+                except PathRejected, OSError:
+                    unreadable.append(source.path)
+                    continue
+                if kind == "file":
+                    kept.append(source.path)
+                    continue
+                if kind != "missing":
+                    unreadable.append(source.path)
+                    continue
+                try:
+                    self.environment.write_bytes(target, admitted.content)
+                except AgentspaceQuotaExceeded, PathRejected, OSError:
+                    unreadable.append(source.path)
+                    continue
+                upserts.append(_written_path_fact(self.environment.root, target, admitted.content))
+            restored.append(source.path)
+        return RestoredSources(tuple(restored), tuple(kept), tuple(unreadable))
+
+    async def _restore(
+        self, handle: str, runtime: ToolRuntime
+    ) -> tuple[str, ToolEffects, RestoredSources] | ToolResult:
+        """Copy an earlier Artifact's bytes back to artifacts/, and the files built it."""
+        if self.environment is None or self.admitted_bytes_reader is None:
+            return ToolResult.text(NO_EARLIER, is_error=True)
+        if not handle.startswith(PUBLISHED_ARTIFACT_HANDLE_PREFIX):
+            return ToolResult.text(
+                NOT_AN_ARTIFACT.format(prefix=PUBLISHED_ARTIFACT_HANDLE_PREFIX), is_error=True
+            )
+        if blocked := agentspace_integrity_refusal(self.environment):
+            return blocked
+        admitted = await self.admitted_bytes_reader(handle, runtime)
+        if isinstance(admitted, ToolResult):
+            return admitted
+        if hashlib.sha256(admitted.content).hexdigest() in self.protected_digests:
+            return ToolResult.text(
+                "protected_content: That earlier Artifact is a Skill document, which is its "
+                "author's to publish and not this Run's.",
+                is_error=True,
+            )
+        name = PurePosixPath(admitted.filename or "").name
+        if not name:
+            return ToolResult.text(NO_FILENAME.format(handle=handle), is_error=True)
+        try:
+            relative = (
+                self.artifacts_root.resolve().relative_to(self.environment.root.resolve()) / name
+            )
+            target = self.environment.resolve(relative.as_posix())
+        except (PathRejected, ValueError) as exc:
+            return ToolResult.text(str(exc), is_error=True)
+        upserts: list[AgentspacePathFact] = []
+        async with self.scheduler.hold(PathAccess(path=str(target), kind="write")):
+            if blocked := agentspace_integrity_refusal(self.environment):
+                return blocked
+            try:
+                kind = self.environment.stat_kind(target)
+                if kind == "file":
+                    if self.environment.read_bytes(target) != admitted.content:
+                        return ToolResult.text(
+                            OCCUPIED.format(name=name, handle=handle), is_error=True
+                        )
+                elif kind != "missing":
+                    return ToolResult.text(OCCUPIED.format(name=name, handle=handle), is_error=True)
+                else:
+                    self.environment.write_bytes(target, admitted.content)
+                    upserts.append(
+                        _written_path_fact(self.environment.root, target, admitted.content)
+                    )
+            except (AgentspaceQuotaExceeded, PathRejected, OSError) as exc:
+                return ToolResult.text(str(exc), is_error=True)
+        declared = await self._restore_sources(admitted.sources, runtime, upserts)
+        effects = ToolEffects(
+            workspace_inventory=AgentspaceInventoryFacts(upserts=tuple(upserts))
+            if upserts
+            else None
+        )
+        return name, effects, declared
+
+    async def _pre_attest_sealed(
+        self, path: str, sources: tuple[str, ...]
+    ) -> tuple[frozenset[str], dict[tuple[str, str, str | None], SealedVerdict | None]]:
+        """Run sealed attestation BEFORE prose scanning so only attested-sealed bytes are exempt."""
+        if not self.sealed_artifacts or self.protected_index is None:
+            return frozenset(), {}
+        names = {contract.name.casefold() for contract in self.sealed_artifacts}
+        html_root = is_html_path(path)
+        pre_candidates: list[tuple[str, str, bytes]] = []
+        page_pre: bytes | None = None
+        page_pre_digest: str | None = None
+        async with self.scheduler.hold(AgentspaceAccess()):
+            if html_root:
+                try:
+                    page_data, _st = read_confined_file(
+                        self.artifacts_root,
+                        parse_relative_parts(path),
+                        max_bytes=self.limits.max_file_bytes,
+                    )
+                    if len(page_data) <= self.limits.max_file_bytes:
+                        page_pre = page_data
+                        page_pre_digest = hashlib.sha256(page_data).hexdigest()
+                except OSError, PathRejected, ValueError:
+                    page_pre = None
+            seen_rel: set[str] = set()
+            for raw in (path, *sources):
+                try:
+                    parts = parse_relative_parts(raw)
+                except PathRejected, ValueError:
+                    continue
+                rel = "/".join(parts)
+                if rel in seen_rel:
+                    continue
+                seen_rel.add(rel)
+                p = PurePosixPath(rel)
+                if p.name.casefold() not in names and p.suffix.lower() != ".zip":
+                    continue
+                try:
+                    data, _st = read_confined_file(
+                        self.artifacts_root,
+                        parts,
+                        max_bytes=self.limits.max_file_bytes,
+                    )
+                except OSError, PathRejected:
+                    continue
+                if len(data) <= self.limits.max_file_bytes:
+                    pre_candidates.append((rel, hashlib.sha256(data).hexdigest(), data))
+        exempt: set[str] = set()
+        cached: dict[tuple[str, str, str | None], SealedVerdict | None] = {}
+        for rel, digest, data in pre_candidates:
+            verdict = await asyncio.to_thread(
+                attest_bytes,
+                data,
+                rel,
+                self.sealed_artifacts,
+                size_limit=self.limits.max_file_bytes,
+                page_bytes=page_pre if html_root else None,
+            )
+            cached[(rel, digest, page_pre_digest if html_root else None)] = verdict
+            if verdict is not None and verdict.sealed:
+                exempt.add(hashlib.sha256(verdict.payload).hexdigest())
+        return frozenset(exempt), cached
+
+    async def _stage_and_read_candidates(
+        self,
+        *,
+        path: str,
+        label: str,
+        sources: tuple[str, ...],
+        exempt_digests: frozenset[str],
+        effects: ToolEffects,
+    ) -> tuple[ArtifactAttachment, bytes | None, list[tuple[str, str, bytes]]] | ToolResult:
+        read_by = {
+            contract.skill: contract for contract in self.sealed_artifacts if contract.readers
+        }
+        async with self.scheduler.hold(AgentspaceAccess()):
+            try:
+                attachment = await run_artifact_check(
+                    prepare_artifact_attachment,
+                    self.artifacts_root,
+                    path=path,
+                    label=label,
+                    sources=sources,
+                    limits=self.limits,
+                    protected_digests=self.protected_digests,
+                    protected_index=self.protected_index,
+                    protected_text_exempt_digests=exempt_digests,
+                )
+            except ArtifactValidationError as exc:
+                return ToolResult.text(
+                    f"{exc.kind}: {exc.description}", is_error=True, effects=effects
+                )
+            sealed_candidates: list[tuple[str, str, bytes]] = []
+            unjudged: SealedVerdict | None = None
+            html_root = attachment.presentation == "html"
+            page: bytes | None = None
+            page_error: str | None = None
+            if html_root and (self.sealed_artifacts or (self.page_reading is not None and read_by)):
+                try:
+                    page, _st = read_confined_file(
+                        self.artifacts_root, parse_relative_parts(attachment.relative_path)
+                    )
+                except OSError, PathRejected:
+                    page_error = UNREADABLE
+                else:
+                    if hashlib.sha256(page).hexdigest() != attachment.content_digest:
+                        page = None
+                        page_error = CHANGED
+            if self.sealed_artifacts:
+                names = {contract.name.casefold() for contract in self.sealed_artifacts}
+                for relative, digest in attachment.files.items():
+                    suffix = PurePosixPath(relative).suffix.lower()
+                    if PurePosixPath(relative).name.casefold() not in names and suffix != ".zip":
+                        continue
+                    try:
+                        data, _st = read_confined_file(
+                            self.artifacts_root, parse_relative_parts(relative)
+                        )
+                    except OSError, PathRejected:
+                        unjudged = unjudged or attest_refused(
+                            relative, self.sealed_artifacts, UNREADABLE
+                        )
+                        continue
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        unjudged = unjudged or attest_refused(
+                            relative, self.sealed_artifacts, CHANGED
+                        )
+                        continue
+                    if html_root and page_error is not None:
+                        unjudged = unjudged or attest_refused(
+                            relative, self.sealed_artifacts, page_error, data=data
+                        )
+                        continue
+                    sealed_candidates.append((relative, digest, data))
+        if unjudged is not None:
+            return self._refuse_sealed(unjudged, effects)
+        return attachment, page, sealed_candidates
+
+    async def _attest_candidates(
+        self,
+        candidates: list[tuple[str, str, bytes]],
+        *,
+        html_root: bool,
+        page: bytes | None,
+        cached: Mapping[tuple[str, str, str | None], SealedVerdict | None],
+        effects: ToolEffects,
+    ) -> tuple[dict[str, str], dict[str, bytes]] | ToolResult:
+        page_digest = hashlib.sha256(page).hexdigest() if html_root and page is not None else None
+        attested: dict[str, str] = {}
+        judged: dict[str, bytes] = {}
+        for relative, digest, data in candidates:
+            cache_key = (relative, digest, page_digest)
+            if cache_key in cached:
+                verdict = cached[cache_key]
+            else:
+                verdict = await asyncio.to_thread(
+                    attest_bytes,
+                    data,
+                    relative,
+                    self.sealed_artifacts,
+                    size_limit=self.limits.max_file_bytes,
+                    page_bytes=page if html_root else None,
+                )
+            if verdict is None:
+                # An ordinary unsealed file under a reserved name (or zip carrying one) was NOT
+                # attested and must still pass ADR 0046 reproduction scanning.
+                try:
+                    await asyncio.to_thread(
+                        _refuse_unattested_prose,
+                        relative,
+                        data,
+                        protected_digests=self.protected_digests,
+                        protected_index=self.protected_index,
+                    )
+                except ProtectedFileError as exc:
+                    return ToolResult.text(
+                        f"protected_content: {exc}", is_error=True, effects=effects
+                    )
+                continue
+            if not verdict.sealed:
+                return self._refuse_sealed(verdict, effects)
+            attested[relative] = verdict.skill
+            judged[relative] = verdict.payload
+        return attested, judged
+
+    async def execute(self, args: BaseModel, runtime: ToolRuntime) -> ToolResult:
+        attachment_args = cast(AttachArtifactArgs, args)
+        await runtime.emit_update(
+            ToolResult.text("", subject=attachment_args.path or attachment_args.resource_id)
+        )
+        path, effects, restored = attachment_args.path, ToolEffects(), ""
+        sources = tuple(attachment_args.sources)
+        if attachment_args.resource_id is not None:
+            outcome = await self._restore(attachment_args.resource_id, runtime)
+            if isinstance(outcome, ToolResult):
+                return outcome
+            path, effects, back = outcome
+            sources = (*back.restored, *back.kept)
+            restored = f"restored {attachment_args.resource_id} to artifacts/{path}"
+            if back.restored:
+                restored += f", with {', '.join(back.restored)}"
+            if back.kept:
+                restored += f"; kept the workspace's own {', '.join(back.kept)}"
+            if back.unreadable:
+                restored += f"; could not read back {', '.join(back.unreadable)}"
+            restored += "; "
+        exempt_digests, pre_verdicts = await self._pre_attest_sealed(cast(str, path), sources)
+        staged = await self._stage_and_read_candidates(
+            path=cast(str, path),
+            label=attachment_args.label or "",
+            sources=sources,
+            exempt_digests=exempt_digests,
+            effects=effects,
+        )
+        if isinstance(staged, ToolResult):
+            return staged
+        attachment, page, sealed_candidates = staged
+        html_root = attachment.presentation == "html"
+        verdicts = await self._attest_candidates(
+            sealed_candidates,
+            html_root=html_root,
+            page=page,
+            cached=pre_verdicts,
+            effects=effects,
+        )
+        if isinstance(verdicts, ToolResult):
+            return verdicts
+        attested, judged = verdicts
+        read_note = ""
+        read_by = {
+            contract.skill: contract for contract in self.sealed_artifacts if contract.readers
+        }
+        owed = next((rel for rel, skill in attested.items() if skill in read_by), None)
+        if self.page_reading is not None and html_root and owed is not None:
+            if page is None:
+                read_note = NO_READER
+            else:
+                reading = await self.page_reading.of(
+                    page,
+                    contract=read_by[attested[owed]],
+                    artifact=judged[owed],
+                    sealed_digest=attachment.files[owed],
+                    call=runtime.intent_id.value,
+                )
+                effects = _with_written(effects, reading.written)
+                if reading.refusal:
+                    return _review_return(reading.refusal, effects)
+                read_note = reading.note
+        for relative, digest in attachment.files.items():
+            resource_id, skill = artifact_resource_id(relative), attested.get(relative)
+            await runtime.emit_update(
+                ToolResult.text(
+                    "",
+                    details={
+                        FACT_ATTACHED_FILE: resource_id,
+                        FACT_ATTACHED_DIGEST: digest,
+                        **({FACT_SEALED_SKILL: skill} if skill else {}),
+                    },
+                )
+            )
+            if skill and self.delivery_ledger is not None:
+                self.delivery_ledger.record_sealed_attestation(skill, resource_id)
+        link = artifact_link(attachment)
+        resource_id = artifact_resource_id(attachment.relative_path)
+        read_call = artifact_read_call(attachment.relative_path)
+        built_from = (
+            f" It ships with the {len(attachment.sources)} file(s) it was built from — "
+            f"{', '.join(attachment.sources)} — so a later turn that reopens it gets them back "
+            "and can run them again."
+            if attachment.sources
+            else ""
+        )
+        record = ""
+        if self.delivery_ledger is not None:
+            self.delivery_ledger.record_attachment(attachment.relative_path)
+            record = self.delivery_ledger.preview_text(
+                page=_page_provenance(self.artifacts_root, attachment.relative_path),
+                changed_files=_changed_skill_files(self.environment, self.delivery_ledger),
+            )
+            unattested = self.delivery_ledger.no_skill_delivery()
+            if unattested:
+                record = f"{record}\n\n{' '.join(unattested)}"
+        return ToolResult.text(
+            f"{restored}attached {attachment.relative_path} ({attachment.size_bytes} bytes); "
+            f"place it with {link}; a later turn continues from this published version "
+            f"with {read_call}.{built_from}{read_note}{record}",
+            details={
+                "artifact_attachment": {
+                    "relative_path": attachment.relative_path,
+                    "label": attachment.label,
+                    "content_digest": attachment.content_digest,
+                    "size_bytes": attachment.size_bytes,
+                    "presentation": attachment.presentation,
+                    "resource_id": resource_id,
+                    "sources": list(attachment.sources),
+                }
+            },
+            effects=effects,
+        )
+
+
 def attach_artifact_tool(
     artifacts_root: Path,
     *,
@@ -188,314 +690,19 @@ def attach_artifact_tool(
     the artifact's Skill declares, and what they found stops that attach, as does a number that moved
     between the two readings without having been named (ADR 0138).
     """
-
-    async def restore_sources(
-        sources: tuple[DeclaredSource, ...],
-        runtime: ToolRuntime,
-        upserts: list[AgentspacePathFact],
-    ) -> RestoredSources:
-        """Bring back what the earlier product was built from, under artifacts/.
-
-        A path the workspace already holds is left alone: the Run that asked to reopen a
-        product may have written its own copy of a source already, and that copy is its work.
-        A source retention has dropped is skipped so the product still opens, and it is
-        reported rather than counted, because a kit that came back short is not the kit that
-        was published.
-        """
-        if environment is None or admitted_bytes_reader is None:
-            return RestoredSources(unreadable=tuple(source.path for source in sources))
-        artifacts_relative = artifacts_root.resolve().relative_to(environment.root.resolve())
-        restored: list[str] = []
-        kept: list[str] = []
-        unreadable: list[str] = []
-        for source in sources:
-            try:
-                target = environment.resolve((artifacts_relative / source.path).as_posix())
-            except PathRejected, ValueError:
-                unreadable.append(source.path)
-                continue
-            if environment.stat_kind(target) == "file":
-                kept.append(source.path)
-                continue
-            admitted = await admitted_bytes_reader(source.resource_id, runtime)
-            if isinstance(admitted, ToolResult):
-                unreadable.append(source.path)
-                continue
-            if hashlib.sha256(admitted.content).hexdigest() in protected_digests:
-                unreadable.append(source.path)
-                continue
-            inventory = await replace_agentspace_file(
-                environment, scheduler, target, admitted.content
-            )
-            if isinstance(inventory, ToolResult):
-                unreadable.append(source.path)
-                continue
-            upserts.extend(inventory.upserts)
-            restored.append(source.path)
-        return RestoredSources(tuple(restored), tuple(kept), tuple(unreadable))
-
-    async def restore(
-        handle: str, runtime: ToolRuntime
-    ) -> tuple[str, ToolEffects, RestoredSources] | ToolResult:
-        """Copy an earlier Artifact's bytes back to artifacts/, and the files built it."""
-        if environment is None or admitted_bytes_reader is None:
-            return ToolResult.text(NO_EARLIER, is_error=True)
-        if not handle.startswith(PUBLISHED_ARTIFACT_HANDLE_PREFIX):
-            return ToolResult.text(
-                NOT_AN_ARTIFACT.format(prefix=PUBLISHED_ARTIFACT_HANDLE_PREFIX), is_error=True
-            )
-        if blocked := agentspace_integrity_refusal(environment):
-            return blocked
-        admitted = await admitted_bytes_reader(handle, runtime)
-        if isinstance(admitted, ToolResult):
-            return admitted
-        if hashlib.sha256(admitted.content).hexdigest() in protected_digests:
-            # Refused before the copy, so a refused attach does not leave the document in the
-            # workspace it was refused from.
-            return ToolResult.text(
-                "protected_content: That earlier Artifact is a Skill document, which is its "
-                "author's to publish and not this Run's.",
-                is_error=True,
-            )
-        name = PurePosixPath(admitted.filename or "").name
-        if not name:
-            return ToolResult.text(NO_FILENAME.format(handle=handle), is_error=True)
-        try:
-            # The environment's root is the resolved workspace; compare like with like, or a
-            # workspace reached through a symlink would refuse every restore.
-            relative = artifacts_root.resolve().relative_to(environment.root.resolve()) / name
-            target = environment.resolve(relative.as_posix())
-        except (PathRejected, ValueError) as exc:
-            return ToolResult.text(str(exc), is_error=True)
-        async with scheduler.hold(PathAccess(path=str(target), kind="read")):
-            present = environment.stat_kind(target) == "file"
-            if present and environment.read_bytes(target) != admitted.content:
-                return ToolResult.text(OCCUPIED.format(name=name, handle=handle), is_error=True)
-        upserts: list[AgentspacePathFact] = []
-        if not present:
-            inventory = await replace_agentspace_file(
-                environment, scheduler, target, admitted.content
-            )
-            if isinstance(inventory, ToolResult):
-                return inventory
-            upserts.extend(inventory.upserts)
-        declared = await restore_sources(admitted.sources, runtime, upserts)
-        effects = ToolEffects(
-            workspace_inventory=AgentspaceInventoryFacts(upserts=tuple(upserts))
-            if upserts
-            else None
-        )
-        return name, effects, declared
-
-    async def execute(args: BaseModel, runtime: ToolRuntime) -> ToolResult:
-        attachment_args = cast(AttachArtifactArgs, args)
-        await runtime.emit_update(
-            ToolResult.text("", subject=attachment_args.path or attachment_args.resource_id)
-        )
-        path, effects, restored = attachment_args.path, ToolEffects(), ""
-
-        def refuse(verdict: SealedVerdict) -> ToolResult:
-            """A sealed claim the gate did not attest: recorded for the label, refused to the model."""
-            if delivery_ledger is not None:
-                delivery_ledger.record_sealed_refusal(
-                    verdict.skill, verdict.artifact, verdict.reasons
-                )
-            return ToolResult.text(verdict.refusal(), is_error=True, effects=effects)
-
-        sources = tuple(attachment_args.sources)
-        if attachment_args.resource_id is not None:
-            outcome = await restore(attachment_args.resource_id, runtime)
-            if isinstance(outcome, ToolResult):
-                return outcome
-            path, effects, back = outcome
-            # What came back is re-declared, so the next turn publishes the same kit again; a
-            # source left in place is the workspace's own copy, and one that could not be read
-            # back is named rather than counted, because a short kit is not the kit that shipped.
-            sources = (*back.restored, *back.kept)
-            restored = f"restored {attachment_args.resource_id} to artifacts/{path}"
-            if back.restored:
-                restored += f", with {', '.join(back.restored)}"
-            if back.kept:
-                restored += f"; kept the workspace's own {', '.join(back.kept)}"
-            if back.unreadable:
-                restored += f"; could not read back {', '.join(back.unreadable)}"
-            restored += "; "
-        async with scheduler.hold(AgentspaceAccess()):
-            try:
-                # A built-in Skill's declared sealed artifact is machine data: the exact-byte
-                # digest gate still protects it, but the engine/verifier prose it carries is not a
-                # reader-facing copy of the Skill document. Every other file is text-scanned.
-                machine_names = frozenset(contract.name.casefold() for contract in sealed_artifacts)
-                # The check scans the Agent Workspace and decodes the file.
-                attachment = await run_artifact_check(
-                    prepare_artifact_attachment,
-                    artifacts_root,
-                    path=cast(str, path),
-                    label=attachment_args.label or "",
-                    sources=sources,
-                    limits=limits,
-                    protected_digests=protected_digests,
-                    protected_index=protected_index,
-                    protected_text_exempt_names=machine_names,
-                )
-            except ArtifactValidationError as exc:
-                return ToolResult.text(
-                    f"{exc.kind}: {exc.description}",
-                    is_error=True,
-                    effects=effects,
-                )
-            sealed_candidates: list[tuple[str, bytes]] = []
-            unjudged = None
-            read_by = {
-                contract.skill: contract for contract in sealed_artifacts if contract.readers
-            }
-            html_root = PurePosixPath(attachment.relative_path).suffix.lower() in {".html", ".htm"}
-            page: bytes | None = None
-            page_error: str | None = None
-            if html_root and (sealed_artifacts or (page_reading is not None and read_by)):
-                try:
-                    page, _st = read_confined_file(
-                        artifacts_root, parse_relative_parts(attachment.relative_path)
-                    )
-                except OSError, PathRejected:
-                    page_error = UNREADABLE
-                else:
-                    if hashlib.sha256(page).hexdigest() != attachment.content_digest:
-                        page = None
-                        page_error = CHANGED
-            if sealed_artifacts:
-                # Inside the same hold: the gate must judge the bytes the check accepted, not a
-                # later read a parallel tool could have changed. A read that fails after the check
-                # already read the file is a host fault; under a reserved name (or a zip that may
-                # carry one) it is a refusal, not a way around the gate.
-                names = {contract.name.casefold() for contract in sealed_artifacts}
-                for relative, digest in attachment.files.items():
-                    suffix = PurePosixPath(relative).suffix.lower()
-                    if PurePosixPath(relative).name.casefold() not in names and suffix != ".zip":
-                        continue
-                    try:
-                        data, _st = read_confined_file(
-                            artifacts_root, parse_relative_parts(relative)
-                        )
-                    except OSError, PathRejected:
-                        unjudged = unjudged or attest_refused(
-                            relative, sealed_artifacts, UNREADABLE
-                        )
-                        continue
-                    if hashlib.sha256(data).hexdigest() != digest:
-                        unjudged = unjudged or attest_refused(relative, sealed_artifacts, CHANGED)
-                        continue
-                    if html_root and page_error is not None:
-                        unjudged = unjudged or attest_refused(
-                            relative, sealed_artifacts, page_error, data=data
-                        )
-                        continue
-                    sealed_candidates.append((relative, data))
-        if unjudged is not None:
-            return refuse(unjudged)
-        refused = None
-        attested: dict[str, str] = {}
-        judged: dict[str, bytes] = {}
-        for relative, data in sealed_candidates:
-            # The gate is a small read-only Skill script over a temporary copy of the bytes; it
-            # answers for the bytes, so a later turn re-attaching an already sealed Artifact gets
-            # the same answer. The whole publication closure is gated, not only the root.
-            verdict = await asyncio.to_thread(
-                attest_bytes,
-                data,
-                relative,
-                sealed_artifacts,
-                size_limit=limits.max_file_bytes,
-                page_bytes=page if html_root else None,
-            )
-            if verdict is None:
-                continue
-            if not verdict.sealed:
-                refused = verdict
-                break
-            attested[relative] = verdict.skill
-            judged[relative] = verdict.payload
-        if refused is not None:
-            return refuse(refused)
-        read_note = ""
-        owed = next((path for path, skill in attested.items() if skill in read_by), None)
-        if page_reading is not None and html_root and owed is not None:
-            if page is None:
-                read_note = NO_READER
-            else:
-                reading = await page_reading.of(
-                    page,
-                    contract=read_by[attested[owed]],
-                    artifact=judged[owed],
-                    sealed_digest=attachment.files[owed],
-                    call=runtime.intent_id.value,
-                )
-                effects = _with_written(effects, reading.written)
-                if reading.refusal:
-                    return _review_return(reading.refusal, effects)
-                read_note = reading.note
-        for relative, digest in attachment.files.items():
-            resource_id, skill = artifact_resource_id(relative), attested.get(relative)
-            # Only a live update reaches the durable ``tool_progress`` event, and that event is the
-            # record settlement holds the published bytes to and a resumed attempt's ledger reads
-            # the gate's conclusion back from. A file it fails to record does not publish, the root
-            # excepted, whose row carries its digest too.
-            await runtime.emit_update(
-                ToolResult.text(
-                    "",
-                    details={
-                        FACT_ATTACHED_FILE: resource_id,
-                        FACT_ATTACHED_DIGEST: digest,
-                        **({FACT_SEALED_SKILL: skill} if skill else {}),
-                    },
-                )
-            )
-            if skill and delivery_ledger is not None:
-                # A gate attestation is stronger evidence than this attempt's own load history, so
-                # the reader's label can follow the fact instead of an older attempt's missing read.
-                delivery_ledger.record_sealed_attestation(skill, resource_id)
-        link = artifact_link(attachment)
-        resource_id = artifact_resource_id(attachment.relative_path)
-        read_call = artifact_read_call(attachment.relative_path)
-        built_from = (
-            f" It ships with the {len(attachment.sources)} file(s) it was built from — "
-            f"{', '.join(attachment.sources)} — so a later turn that reopens it gets them back "
-            "and can run them again."
-            if attachment.sources
-            else ""
-        )
-        record = ""
-        if delivery_ledger is not None:
-            delivery_ledger.record_attachment(attachment.relative_path)
-            record = delivery_ledger.preview_text(
-                page=_page_provenance(artifacts_root, attachment.relative_path),
-                changed_files=_changed_skill_files(environment, delivery_ledger),
-            )
-            # A delivery no Skill stands behind still has a reader record. Say it while the Run can
-            # correct it, instead of leaving the attachment accepted and the reader met by an
-            # unattested record after the Run settles.
-            unattested = delivery_ledger.no_skill_delivery()
-            if unattested:
-                record = f"{record}\n\n{' '.join(unattested)}"
-        return ToolResult.text(
-            f"{restored}attached {attachment.relative_path} ({attachment.size_bytes} bytes); "
-            f"place it with {link}; a later turn continues from this published version "
-            f"with {read_call}.{built_from}{read_note}{record}",
-            details={
-                "artifact_attachment": {
-                    "relative_path": attachment.relative_path,
-                    "label": attachment.label,
-                    "content_digest": attachment.content_digest,
-                    "size_bytes": attachment.size_bytes,
-                    "presentation": attachment.presentation,
-                    "resource_id": resource_id,
-                    "sources": list(attachment.sources),
-                }
-            },
-            effects=effects,
-        )
-
-    return attach_artifact_declaration().bind(execute)
+    context = _AttachContext(
+        artifacts_root=artifacts_root,
+        scheduler=scheduler,
+        limits=limits,
+        environment=environment,
+        admitted_bytes_reader=admitted_bytes_reader,
+        protected_digests=protected_digests,
+        protected_index=protected_index,
+        delivery_ledger=delivery_ledger,
+        sealed_artifacts=sealed_artifacts,
+        page_reading=page_reading,
+    )
+    return attach_artifact_declaration().bind(context.execute)
 
 
 def _review_return(message: str, effects: ToolEffects) -> ToolResult:
@@ -546,7 +753,7 @@ def _page_provenance(artifacts_root: Path, relative_path: str) -> PageProvenance
     ``report-source`` is the block html-report writes into every document it builds (ADR 0038). An unreadable file is no finding: the report is already validated by the time this
     runs, and a preview that failed an attachment would be the gate this one is not.
     """
-    if not relative_path.lower().endswith((".html", ".htm")):
+    if not is_html_path(relative_path):
         return None
     try:
         data, _st = read_confined_file(artifacts_root, parse_relative_parts(relative_path))

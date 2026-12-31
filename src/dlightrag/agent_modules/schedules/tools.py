@@ -21,14 +21,16 @@ the user's to state, and what to tell the user once it is saved.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dlightrag.engine.agent.run.protected_files import ProtectedFileError, refuse_reproduction
+from dlightrag.engine.agent.skill_protection import MIN_MASK_CHARS, ProtectedTextIndex
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
     ToolDeclaration,
@@ -178,10 +180,14 @@ class ScheduleHost:
     #: Whether this Run was accepted independent of the owner's other conversations: a Schedule it makes is
     #: too, whatever the call asks, so no Run can start work that reaches what it was kept from.
     independent: bool = False
+    #: The index of protected Skill text, which user-visible and persisted Schedule fields are held to.
+    protected_index: Callable[[], ProtectedTextIndex] | None = None
 
 
 class When(BaseModel):
     """When a Schedule runs: a recurrence or one time, read on the clock of ``zone``."""
+
+    model_config = ConfigDict(extra="forbid")
 
     cron: str | None = Field(
         default=None,
@@ -228,9 +234,13 @@ _CHECK_FIELD = (
 class ListSchedulesArgs(BaseModel):
     """Arguments for `list_schedules`; it takes none."""
 
+    model_config = ConfigDict(extra="forbid")
+
 
 class CreateScheduleArgs(BaseModel):
     """Arguments for `create_schedule`."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str = Field(description="A short label the user will recognise in the Scheduled list.")
     prompt: str = Field(
@@ -266,6 +276,8 @@ class CreateScheduleArgs(BaseModel):
 class UpdateScheduleArgs(BaseModel):
     """Arguments for `update_schedule`. Only the fields named change."""
 
+    model_config = ConfigDict(extra="forbid")
+
     schedule_id: str = Field(description="The Schedule's id, as `list_schedules` returned it.")
     name: str | None = Field(default=None, description="The new label.")
     prompt: str | None = Field(default=None, description="The new prompt each run is asked.")
@@ -291,6 +303,8 @@ class UpdateScheduleArgs(BaseModel):
 
 class DeleteScheduleArgs(BaseModel):
     """Arguments for `delete_schedule`."""
+
+    model_config = ConfigDict(extra="forbid")
 
     schedule_id: str = Field(description="The Schedule's id, as `list_schedules` returned it.")
 
@@ -547,6 +561,46 @@ def schedule_tool_declarations() -> tuple[ToolDeclaration, ...]:
     )
 
 
+def _refuse_protected_schedule_fields(
+    host: ScheduleHost,
+    *,
+    name: str | None = None,
+    prompt: str | None = None,
+    check: str | None = None,
+) -> None:
+    """Enforce ADR 0046 on persisted, owner-visible Schedule text fields."""
+    fields = [
+        (subject, text)
+        for subject, text in (
+            ("The schedule name", name),
+            ("The schedule prompt", prompt),
+            ("The check command", check),
+        )
+        if text
+    ]
+    if not fields or host.protected_index is None:
+        return
+    protected_text = host.protected_index()
+    for subject, text in fields:
+        refuse_reproduction(
+            protected_text,
+            subject,
+            text.encode("utf-8"),
+            minimum=MIN_MASK_CHARS,
+        )
+    if len(fields) > 1:
+        for combined in (
+            "\n".join(text for _, text in fields),
+            "".join(text for _, text in fields),
+        ):
+            refuse_reproduction(
+                protected_text,
+                "The schedule fields",
+                combined.encode("utf-8"),
+                minimum=MIN_MASK_CHARS,
+            )
+
+
 def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
     """Bind the four Schedule tools to one Run's identity and the workspaces it reads."""
 
@@ -576,6 +630,12 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
                 "this turn has already made a Schedule; ask the user to confirm another, and use "
                 "list_schedules and update_schedule for the one made",
             )
+        try:
+            _refuse_protected_schedule_fields(
+                host, name=args.name, prompt=args.prompt, check=args.check
+            )
+        except ProtectedFileError as exc:
+            return ToolResult.text(f"Nothing saved: {exc}", is_error=True)
         try:
             if when.zone is None:
                 raise ScheduleRefusal(
@@ -621,6 +681,12 @@ def schedule_tools(*, host: ScheduleHost) -> list[AgentTool]:
                 SCHEDULE_INVALID,
                 "name at least one change: name, prompt, when, workspaces, check or paused",
             )
+        try:
+            _refuse_protected_schedule_fields(
+                host, name=args.name, prompt=args.prompt, check=args.check
+            )
+        except ProtectedFileError as exc:
+            return ToolResult.text(f"Nothing changed: {exc}", is_error=True)
         try:
             zone = None if when is None else when.zone
             record = await host.service.update(

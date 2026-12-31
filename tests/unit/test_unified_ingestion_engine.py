@@ -4574,3 +4574,87 @@ async def test_metadata_only_update_preserves_routing_for_same_locator(
     assert saved[SOURCE_RETRIEVAL_OPTIONS_FIELD] == expected_options
     assert saved["title"] == "Updated title"
     deps["lightrag"].apipeline_enqueue_documents.assert_not_awaited()
+
+
+async def test_process_enqueued_bounds_stuck_stale_redrives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A permanently stuck active status row fails cleanly instead of spinning forever."""
+    from dlightrag.engine.rag.corpus.ingestion import engine as engine_module
+
+    monkeypatch.setattr(engine_module, "_STATUS_POLL_INITIAL_SECONDS", 0.001)
+    monkeypatch.setattr(engine_module, "_STATUS_POLL_MAX_SECONDS", 0.002)
+    monkeypatch.setattr(engine_module, "_MAX_STALE_QUEUE_REDRIVES", 3)
+
+    engine, deps = _make_engine()
+    deps["lightrag"].apipeline_process_enqueue_documents.return_value = None
+    deps["stores"].get_full_doc_statuses.side_effect = lambda _ids: {
+        "doc-stuck": {"status": "pending"}
+    }
+
+    settled: list[str] = []
+
+    async def settle(doc_id: str) -> None:
+        settled.append(doc_id)
+
+    with pytest.raises(RuntimeError, match="made no progress"):
+        await asyncio.wait_for(engine._process_enqueued(["doc-stuck"], settle), timeout=2)
+
+    assert settled == []
+    assert deps["lightrag"].apipeline_process_enqueue_documents.await_count == 3
+
+
+async def test_process_enqueued_resets_stale_redrive_counter_on_status_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cohort status transitions reset the stale counter so progressing ingests succeed."""
+    from dlightrag.engine.rag.corpus.ingestion import engine as engine_module
+
+    monkeypatch.setattr(engine_module, "_STATUS_POLL_INITIAL_SECONDS", 0.001)
+    monkeypatch.setattr(engine_module, "_STATUS_POLL_MAX_SECONDS", 0.002)
+    monkeypatch.setattr(engine_module, "_MAX_STALE_QUEUE_REDRIVES", 2)
+
+    engine, deps = _make_engine()
+    deps["lightrag"].apipeline_process_enqueue_documents.return_value = None
+    transitions = iter(
+        [
+            {"doc-1": {"status": "pending"}},
+            {"doc-1": {"status": "parsing"}},
+            {"doc-1": {"status": "analyzing"}},
+            {"doc-1": {"status": "processed"}},
+        ]
+    )
+    deps["stores"].get_full_doc_statuses.side_effect = lambda _ids: next(transitions)
+    settled: list[str] = []
+
+    async def settle(doc_id: str) -> None:
+        settled.append(doc_id)
+
+    await asyncio.wait_for(engine._process_enqueued(["doc-1"], settle), timeout=2)
+    assert settled == ["doc-1"]
+
+
+async def test_ingest_locks_evict_idle_entries_after_ingest(tmp_path: Path) -> None:
+    """Per-doc locks are evicted once released so long-running processes do not leak per doc_id."""
+    engine, deps = _make_engine()
+    for index in range(10):
+        source = tmp_path / f"doc-{index}.pdf"
+        source.write_bytes(f"payload-{index}".encode())
+        deps["stores"].get_doc_status.return_value = {
+            "chunks_list": [f"c-{index}"],
+            "content_hash": _lightrag_content_hash(source.read_bytes()),
+            "status": "processed",
+        }
+        deps["metadata_index"].get.return_value = {
+            "filename": source.name,
+            "filename_stem": source.stem,
+            "file_extension": "pdf",
+            "source_uri": f"local://{source.name}",
+            "download_locator": str(source.resolve()),
+            "custom_metadata": {},
+            _FINALIZATION_COMPLETE_KEY: True,
+            PARSER_INPUT_SHA256_FIELD: _sha256(source.read_bytes()),
+        }
+        await _ingest_one(engine, source, replace=False)
+
+    assert len(engine._ingest_locks) == 0

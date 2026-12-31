@@ -130,6 +130,14 @@ def mock_mcp_application(monkeypatch, test_config: DlightragConfig):
         outcome="cancelled", run=_run_record(status="cancelled")
     )
 
+    async def _empty_events(**_kwargs: Any) -> Any:
+        if False:
+            yield None
+
+    application.runs.subscribe.side_effect = _empty_events
+    application.runs.load_tool_call_arguments.return_value = ()
+    application.runs.session_skill_records.return_value = ()
+
     async def _published_artifact(
         *, owner_id: str, run_id: str, resource_id: str
     ) -> Mapping[str, Any] | None:
@@ -151,7 +159,7 @@ def mock_mcp_application(monkeypatch, test_config: DlightragConfig):
     answers.runs.follow_up.return_value = None
     answers.runs.fork.return_value = None
     answers.observation.transcript_tail.return_value = None
-    monkeypatch.setattr(mcp_server, "_ensure_application", AsyncMock(return_value=application))
+    monkeypatch.setattr(mcp_server, "ensure_application", AsyncMock(return_value=application))
     monkeypatch.setattr(mcp_server, "create_application", AsyncMock(return_value=application))
     return application
 
@@ -328,6 +336,14 @@ async def test_list_answer_artifacts_uses_canonical_semantic_descriptors(
         "data_url": None,
         "download_url": None,
         "presentation_url": None,
+        "attestation": {
+            "status": "unattested",
+            "skill": None,
+            "verifier": None,
+            "reason": "no_skill_loaded",
+            "basis": None,
+            "required_reads_missing": None,
+        },
     }
     assert payload["artifact_outcome"] == {"status": "partial", "issues": []}
     assert "kind" not in descriptor
@@ -356,8 +372,37 @@ async def test_list_answer_artifacts_does_not_invent_an_in_flight_outcome(
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
     assert _tool_text(result) == (
-        "Error: Answer artifacts are not available until the run has a stored result"
+        "Error: Answer artifacts are not available until the run has succeeded"
     )
+
+
+async def test_list_answer_artifacts_rejects_failed_run_with_usage_result(
+    mock_mcp_application: Any,
+) -> None:
+    mock_mcp_application.runs.get.return_value = _run_record(
+        status="failed",
+        result={"usage": {"input_tokens": 12}},
+    )
+
+    result = await mcp_server.mcp_app.call_tool("list_answer_artifacts", {"run_id": _RUN_ID})
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert _tool_text(result) == (
+        "Error: Answer artifacts are not available until the run has succeeded"
+    )
+    mock_mcp_application.answers.artifacts.list.assert_not_awaited()
+
+
+async def test_mcp_list_runs_rejects_malformed_after_cursor(
+    mock_mcp_application: Any,
+) -> None:
+    result = await mcp_server.mcp_app.call_tool("list_runs", {"after": "not-a-uuid"})
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert "after" in _tool_text(result)
+    mock_mcp_application.runs.list.assert_not_awaited()
 
 
 async def test_mcp_v2_client_lists_and_calls_tools(mock_mcp_application: Any) -> None:
@@ -669,7 +714,7 @@ async def test_management_tools_cannot_be_called_through_mcp(
     tool_name: str, mock_mcp_application: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ensure_application = AsyncMock(return_value=mock_mcp_application)
-    monkeypatch.setattr(mcp_server, "_ensure_application", ensure_application)
+    monkeypatch.setattr(mcp_server, "ensure_application", ensure_application)
 
     async with Client(mcp_server.mcp_app) as client:
         result = await client.call_tool(tool_name, {})
@@ -1434,6 +1479,14 @@ async def test_mcp_artifacts_use_stable_uris_without_browser_cookie_urls(
     assert artifact["uri"].startswith("dlightrag://answer/")
     assert artifact["data_url"] is None
     assert artifact["download_url"] is None
+    assert artifact["attestation"] == {
+        "status": "unattested",
+        "skill": None,
+        "verifier": None,
+        "reason": "no_skill_loaded",
+        "basis": None,
+        "required_reads_missing": None,
+    }
     assert body["result"]["parts"][0]["text"] == stored["answer"]
     assert body["result"]["parts"][1]["artifact"]["resource_id"] == "artifact-1"
 

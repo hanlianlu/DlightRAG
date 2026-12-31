@@ -13,14 +13,18 @@ from __future__ import annotations
 import ctypes
 import io
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from pypdfium2 import PdfDocument
+from typing import Any
 
 _PDFIUM = threading.Lock()
+
+
+def _pdfium() -> Any:
+    """Import pypdfium2 lazily so a process that opens no PDF does not load its engine."""
+    import pypdfium2 as pdfium  # pyright: ignore[reportMissingTypeStubs]
+
+    return pdfium
 
 
 class PdfUnreadable(Exception):
@@ -43,14 +47,13 @@ class NoSuchPage(Exception):
 
 
 @contextmanager
-def _opened(content: bytes) -> Iterator[PdfDocument]:
+def _opened(content: bytes) -> Generator[Any]:
     """A document, opened and closed under the lock; what is done with it takes the lock itself."""
-    # The library carries a rendering engine: a process that opens no PDF does not pay for it.
-    import pypdfium2 as pdfium
+    pdfium = _pdfium()
 
     try:
         with _PDFIUM:
-            document = pdfium.PdfDocument(content)
+            document: Any = pdfium.PdfDocument(content)
         try:
             yield document
         finally:
@@ -72,7 +75,7 @@ def read_pages(content: bytes, *, past_edges: bool = False) -> Iterator[str]:
     With ``past_edges``, those too that a page holds outside what it shows, which can still be
     copied out of the file. A page that fails raises ``PageUnreadable`` after the pages before it.
     """
-    import pypdfium2 as pdfium
+    pdfium = _pdfium()
 
     with _opened(content) as document:
         with _PDFIUM:
@@ -80,10 +83,12 @@ def read_pages(content: bytes, *, past_edges: bool = False) -> Iterator[str]:
         for number in range(pages):
             try:
                 with _PDFIUM:
-                    page = document[number]
+                    page: Any = document[number]
                     try:
-                        text = page.get_textpage()
-                        words = text.get_text_range() if past_edges else text.get_text_bounded()
+                        text: Any = page.get_textpage()
+                        words = str(
+                            text.get_text_range() if past_edges else text.get_text_bounded()
+                        )
                     finally:
                         page.close()
             # The library steps over a character without text by calling itself: a page that
@@ -95,10 +100,10 @@ def read_pages(content: bytes, *, past_edges: bool = False) -> Iterator[str]:
 
 def cut_pages(content: bytes, numbers: Sequence[int]) -> bytes:
     """A PDF of these pages alone, in the order given."""
-    import pypdfium2 as pdfium
+    pdfium = _pdfium()
 
     with _opened(content) as document, _PDFIUM:
-        part = pdfium.PdfDocument.new()
+        part: Any = pdfium.PdfDocument.new()
         try:
             part.import_pages(document, list(numbers))
             part.save(cut := io.BytesIO())
@@ -113,10 +118,9 @@ def draw_page(content: bytes, number: int, scale: Callable[[float, float], float
     with _opened(content) as document, _PDFIUM:
         if not 0 <= number < len(document):
             raise NoSuchPage(len(document))
-        page = document[number]
+        page: Any = document[number]
         try:
-            # PDFium accepts a fractional scale; its Python annotation says int.
-            bitmap = page.render(scale=scale(*page.get_size()))  # pyright: ignore[reportArgumentType]
+            bitmap: Any = page.render(scale=scale(*page.get_size()))
             try:
                 with bitmap.to_pil() as image:
                     image.save(drawn := io.BytesIO(), format="PNG")

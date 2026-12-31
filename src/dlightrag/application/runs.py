@@ -2,10 +2,10 @@
 """Admission, the owner-scoped service, and views for the common durable Run lifecycle."""
 
 import datetime
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, TypeAlias
+from typing import Any, Literal, Protocol, TypeAlias, cast
 from uuid import uuid7
 
 from dlightrag.application.errors import (
@@ -23,6 +23,7 @@ from dlightrag.engine.runtime.records import (
     PreparedRunEnvelope,
     RunAccessScope,
     SessionWorkBusyError,
+    parse_run_id,
     require_prepared_input_bounds,
 )
 from dlightrag.engine.runtime.records import (
@@ -67,12 +68,18 @@ def _human_wait_view(record: RuntimeRunRecord) -> HumanWaitView | None:
     raw = record.checkpoint.get("human_wait")
     if not isinstance(raw, Mapping):
         return None
-    wait_id = str(raw.get("wait_id") or "")
-    wait_kind = str(raw.get("wait_kind") or "")
+    wait_map = cast(Mapping[str, Any], raw)
+    wait_id = str(wait_map.get("wait_id") or "")
+    wait_kind = str(wait_map.get("wait_kind") or "")
     if not wait_id or wait_kind not in {"ask_user", "browser_takeover"}:
         return None
-    prompt = dict(raw["prompt"]) if isinstance(raw.get("prompt"), Mapping) else {}
-    expires_raw = raw.get("expires_at")
+    raw_prompt = wait_map.get("prompt")
+    prompt: dict[str, Any] = (
+        {str(key): value for key, value in cast(Mapping[Any, Any], raw_prompt).items()}
+        if isinstance(raw_prompt, Mapping)
+        else {}
+    )
+    expires_raw = wait_map.get("expires_at")
     expires_at: datetime.datetime | None = None
     if isinstance(expires_raw, datetime.datetime):
         expires_at = expires_raw
@@ -285,7 +292,7 @@ class RunAdmissionScheduler(Protocol):
 
 
 @contextmanager
-def _public_refusals() -> Iterator[None]:
+def _public_refusals() -> Generator[None]:
     """Name the store's refusals in the Application's words; the store's own stay the cause."""
     try:
         yield
@@ -429,6 +436,15 @@ class RunScheduler(Protocol):
     ) -> AsyncIterator[RuntimeRunEvent]: ...
 
 
+def validate_run_cursor(after_run_id: str | None) -> str | None:
+    """Reject a non-empty cursor that is not a valid run id instead of resetting to page 1."""
+    if not after_run_id:
+        return None
+    if parse_run_id(after_run_id) is None:
+        raise ApplicationInputError("Invalid 'after' cursor: expected a valid run id")
+    return after_run_id
+
+
 class RunService:
     """The sole generic lifecycle authority exposed by Application.
 
@@ -464,9 +480,10 @@ class RunService:
         limit: int = 50,
         newest_first: bool = False,
     ) -> tuple[RunView, ...]:
+        cursor = validate_run_cursor(after_run_id)
         records = await self._store.list_runs(
             owner_id=owner_id,
-            after_run_id=after_run_id,
+            after_run_id=cursor,
             limit=limit,
             newest_first=newest_first,
         )
@@ -561,4 +578,5 @@ __all__ = [
     "RunStatus",
     "RunToolCall",
     "RunView",
+    "validate_run_cursor",
 ]

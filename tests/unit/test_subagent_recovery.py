@@ -639,3 +639,69 @@ async def test_child_session_summary_surfaces_sanitized_provider_rejection_only(
     )
     assert outcome_internal.status == "failed"
     assert outcome_internal.summary == "Child session failed."
+
+
+async def test_durable_child_usage_ignores_boolean_values() -> None:
+    store = SimpleNamespace(
+        list_child_sessions=AsyncMock(
+            return_value=[
+                {
+                    "operation_usage": [
+                        {"input_tokens": 10, "cached": True, "skipped": False},
+                        {"input_tokens": 5, "output_tokens": 3},
+                    ]
+                }
+            ]
+        )
+    )
+    total = await durable_child_usage(store.list_child_sessions, owner_id="owner", run_id="run-1")
+    assert total == {"input_tokens": 15, "output_tokens": 3}
+
+
+async def test_child_lease_renewal_uses_shorter_backoff_after_transient_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dlightrag.engine.agent.run.children import runner as runner_module
+
+    monkeypatch.setattr(runner_module, "_CHILD_LEASE_HEARTBEAT_SECONDS", 20.0)
+    monkeypatch.setattr(runner_module, "_CHILD_LEASE_RETRY_INITIAL_SECONDS", 1.0)
+    recorded_sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+    recovered = asyncio.Event()
+
+    async def fake_sleep(delay: float) -> None:
+        recorded_sleeps.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(runner_module.asyncio, "sleep", fake_sleep)
+
+    attempts = 0
+
+    async def renew(**_kwargs: Any) -> bool:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise RuntimeError("transient db blip")
+        recovered.set()
+        return True
+
+    async def slow_drive(**_kwargs: Any) -> str:
+        await recovered.wait()
+        await real_sleep(0)
+        return "done"
+
+    fake_runtime = SimpleNamespace(drive=AsyncMock(side_effect=slow_drive))
+    result = await runner_module._drive_child_with_lease_renewal(
+        cast(Any, fake_runtime),
+        owner_id="owner",
+        run_id="run-1",
+        session_id=SessionId.new(),
+        operation_id=OperationId.new(),
+        child_fencing_epoch=1,
+        renew_child=renew,
+    )
+    assert result == "done"
+    # Initial normal cadence (20s), then shorter exponential backoff (1s, 2s), then reset (20s).
+    assert recorded_sleeps[:3] == [20.0, 1.0, 2.0]
+    if len(recorded_sleeps) >= 4:
+        assert recorded_sleeps[3] == 20.0

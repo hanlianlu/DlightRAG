@@ -184,56 +184,74 @@ class UnifiedRetriever:
                     # direct engine callers. Application retrieval never uses it.
                     visual_task = asyncio.create_task(self._visual.search(query_image_blocks))
 
+            all_tasks: list[asyncio.Task[Any]] = [
+                task for task in (lightrag_task, bm25_task, visual_task) if task is not None
+            ]
             lightrag_error: Exception | None = None
+            bm25_error: Exception | None = None
+            visual_error: Exception | None = None
             separated_legs: tuple[list[ContextRow], list[ContextRow]] | None = None
             try:
-                raw_backend_output = await lightrag_task
-                if use_separated_legs:
-                    lightrag_result = raw_backend_output.result
-                    separated_legs = (
-                        raw_backend_output.vector_chunks,
-                        raw_backend_output.kg_chunks,
-                    )
-                else:
-                    lightrag_result = raw_backend_output
-            except MODEL_CALL_REFUSALS:
-                # No degradation answers a model call that was refused: the Run ends or defers.
-                pending = [task for task in (bm25_task, visual_task) if task is not None]
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                raise
-            except Exception as exc:
-                lightrag_error = exc
-                if bm25_task is None:
-                    logger.error(
-                        "LightRAG retrieval failed and BM25 is disabled",
-                        exc_info=True,
-                    )
-                else:
+                try:
+                    raw_backend_output = await lightrag_task
+                    if use_separated_legs:
+                        lightrag_result = raw_backend_output.result
+                        separated_legs = (
+                            raw_backend_output.vector_chunks,
+                            raw_backend_output.kg_chunks,
+                        )
+                    else:
+                        lightrag_result = raw_backend_output
+                except MODEL_CALL_REFUSALS:
+                    # No degradation answers a model call that was refused: the Run ends or defers.
+                    raise
+                except Exception as exc:
+                    lightrag_error = exc
+                    if bm25_task is None:
+                        logger.error(
+                            "LightRAG retrieval failed and BM25 is disabled",
+                            exc_info=True,
+                        )
+                        raise
                     logger.warning(
                         "LightRAG retrieval failed; falling back to BM25-only",
                         exc_info=True,
                     )
-                lightrag_result = RetrievalResult(
-                    trace={
-                        "lightrag_error": True,
-                        "lightrag_error_type": type(exc).__name__,
-                    },
-                )
-            bm25_error: Exception | None = None
-            try:
-                bm25_chunks = await bm25_task if bm25_task is not None else []
-            except Exception as exc:
-                bm25_error = exc
-                bm25_chunks = []
-                logger.warning("BM25 retrieval failed; continuing without BM25", exc_info=True)
-            visual_chunks = await visual_task if visual_task is not None else []
-            if lightrag_error is not None:
-                if bm25_task is None:
-                    raise lightrag_error
-                if bm25_error is not None:
+                    lightrag_result = RetrievalResult(
+                        trace={
+                            "lightrag_error": True,
+                            "lightrag_error_type": type(exc).__name__,
+                        },
+                    )
+
+                try:
+                    bm25_chunks = await bm25_task if bm25_task is not None else []
+                except MODEL_CALL_REFUSALS:
+                    raise
+                except Exception as exc:
+                    bm25_error = exc
+                    bm25_chunks = []
+                    logger.warning("BM25 retrieval failed; continuing without BM25", exc_info=True)
+
+                if lightrag_error is not None and bm25_error is not None:
                     raise lightrag_error from bm25_error
+
+                try:
+                    visual_chunks = await visual_task if visual_task is not None else []
+                except MODEL_CALL_REFUSALS:
+                    raise
+                except Exception as exc:
+                    visual_error = exc
+                    visual_chunks = []
+                    logger.warning(
+                        "Direct visual retrieval failed; continuing without visual leg",
+                        exc_info=True,
+                    )
+            finally:
+                for task in all_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*all_tasks, return_exceptions=True)
 
         trace.update(getattr(lightrag_result, "trace", {}) or {})
         trace["bm25_enabled"] = self._bm25 is not None
@@ -258,6 +276,8 @@ class UnifiedRetriever:
         trace["metadata_candidate_shortfall"] = shortfall or None
         if bm25_error is not None:
             trace["bm25_error_type"] = type(bm25_error).__name__
+        if visual_error is not None:
+            trace["direct_visual_error_type"] = type(visual_error).__name__
         trace["bm25_chunk_count"] = len(bm25_chunks)
         trace["direct_visual_chunk_count"] = len(visual_chunks)
         lightrag_mix_chunks = lightrag_result.contexts.get("chunks", [])

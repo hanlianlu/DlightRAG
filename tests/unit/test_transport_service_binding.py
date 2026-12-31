@@ -43,7 +43,7 @@ async def test_mcp_lifespan_binds_and_closes_exactly_one_application(
     monkeypatch.setattr(mcp_server, "_application", None)
 
     async with mcp_server._mcp_lifespan(mcp_server.mcp_app):
-        assert await mcp_server._ensure_application() is application
+        assert await mcp_server.ensure_application() is application
 
     create_application.assert_awaited_once_with()
     application.aclose.assert_awaited_once_with()
@@ -59,7 +59,7 @@ async def test_mcp_tool_fails_fast_without_a_lifespan_bound_application(
     monkeypatch.setattr(mcp_server, "_application", None)
 
     with pytest.raises(ApplicationClosedError, match="not bound to this MCP transport"):
-        await mcp_server._ensure_application()
+        await mcp_server.ensure_application()
 
     result = await mcp_server.mcp_app.call_tool("retrieve", {"query": "why"})
 

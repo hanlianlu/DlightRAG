@@ -673,3 +673,205 @@ async def test_acceptance_reserve_covers_blocks_whose_records_carry_a_scope(
     assert estimate_tokens(render_auto_recall(result)) <= estimate_tokens(
         reserved_auto_recall_text()
     )
+
+
+async def test_pg_store_exact_leg_returns_normalized_match_without_bm25_or_embeddings() -> None:
+    """PostgresMemoryStore.search emits leg='exact' candidates on normalized_body match."""
+    from contextlib import asynccontextmanager
+
+    from dlightrag_memory._storage.pg import _SELECT_EXACT, PostgresMemoryStore
+    from dlightrag_memory.normalize import normalized_body
+
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    exact_row = {
+        "owner_id": "alpha",
+        "memory_id": "00000000-0000-0000-0000-000000000001",
+        "kind": "fact",
+        "body": "Lives in  Berlin.",
+        "normalized_body": normalized_body("Lives in Berlin."),
+        "origin_kind": "management",
+        "origin_id": "seed",
+        "run_id": None,
+        "session_id": None,
+        "status": "active",
+        "supersedes_id": None,
+        "embedding_fingerprint": None,
+        "created_at": now,
+        "updated_at": now,
+        "quote": None,
+        "scope": "travel",
+    }
+    queries: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _Conn:
+        async def fetch(self, sql: str, *args: Any) -> list[Any]:
+            queries.append((sql, args))
+            if sql == _SELECT_EXACT:
+                return [exact_row]
+            return []
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    store = PostgresMemoryStore(pool=_Pool())
+    candidates = await store.search(
+        owner_id="alpha",
+        query="  LIVES   in Berlin. ",
+        limit=5,
+        scopes=("travel",),
+    )
+    assert len(candidates) == 1
+    assert candidates[0].leg == "exact"
+    assert candidates[0].score == 1.0
+    assert candidates[0].record.memory_id == exact_row["memory_id"]
+    assert queries[0] == (
+        _SELECT_EXACT,
+        ("alpha", normalized_body("Lives in Berlin."), 5, ["travel"]),
+    )
+
+
+async def test_pg_store_pool_creation_is_serialized_under_concurrency() -> None:
+    """Concurrent first calls share one pool_factory invocation and never leak a second pool."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from dlightrag_memory._storage.pg import PostgresMemoryStore
+
+    created = 0
+
+    class _Conn:
+        async def fetchval(self, _sql: str, *_args: Any) -> int:
+            return 3
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    async def factory() -> _Pool:
+        nonlocal created
+        await asyncio.sleep(0.02)
+        created += 1
+        return _Pool()
+
+    store = PostgresMemoryStore(pool_factory=factory)
+    results = await asyncio.gather(*(store.count_active(owner_id="alpha") for _ in range(8)))
+    assert results == [3] * 8
+    assert created == 1
+
+
+async def test_pg_store_apply_operation_replays_before_calling_embedder() -> None:
+    """An idempotent replay returns its journaled receipt even when the embedder is down."""
+    import json
+    from collections.abc import Sequence
+    from contextlib import asynccontextmanager
+
+    from dlightrag_memory._storage.pg import _SELECT_OPERATION, PostgresMemoryStore
+    from dlightrag_memory.errors import EmbeddingUnavailableError
+    from dlightrag_memory.store import operation_change_id, operation_fingerprint
+
+    op = _operation()
+    change_id = operation_change_id(op)
+    fingerprint = operation_fingerprint(op)
+    receipt_json = json.dumps(
+        {
+            "action": "remember",
+            "body": op.body,
+            "change_id": change_id,
+            "created_at": _WRITTEN.isoformat(),
+            "kind": "fact",
+            "memory_ids": ["00000000-0000-0000-0000-000000000002"],
+            "mutation_scope": None,
+            "outcome": "changed",
+            "provenance": {
+                "origin_kind": op.provenance.origin_kind,
+                "origin_id": op.provenance.origin_id,
+                "run_id": op.provenance.run_id,
+                "session_id": op.provenance.session_id,
+            },
+            "supersedes_id": None,
+            "target_change_id": None,
+        }
+    )
+
+    class _FailingEmbedder:
+        dim = 4
+        relevance_floor = 0.5
+        embedding_fingerprint = "test:4"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def embed_documents(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
+            self.calls += 1
+            raise EmbeddingUnavailableError("embedder down")
+
+        async def embed_query(self, text: str) -> tuple[float, ...]:
+            raise EmbeddingUnavailableError("embedder down")
+
+    class _Conn:
+        async def fetchrow(self, sql: str, *_args: Any) -> Any:
+            if sql == _SELECT_OPERATION:
+                return {
+                    "request_fingerprint": fingerprint,
+                    "receipt": receipt_json,
+                    "before_records": "[]",
+                    "undone_by": None,
+                }
+            return None
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    embedder = _FailingEmbedder()
+    store = PostgresMemoryStore(pool=_Pool(), embedder=cast(Any, embedder))
+    store._column_dim = 4
+
+    receipt = await store.apply_operation(op)
+    assert receipt.change_id == change_id
+    assert receipt.outcome == "changed"
+    assert embedder.calls == 0
+
+
+async def test_memory_consolidation_lock_fails_explicitly_when_store_lacks_support() -> None:
+    from dlightrag_memory import ConsolidationStore
+    from dlightrag_memory._storage.pg import PostgresMemoryStore
+
+    assert isinstance(PostgresMemoryStore(dsn="postgresql://unused"), ConsolidationStore)
+
+    memory = Memory(cast(Any, _FakeStore((), ())))
+    with pytest.raises(NotImplementedError, match="consolidation locks"):
+        async with memory.consolidation_lock(owner_id="alpha"):
+            pass
+    with pytest.raises(NotImplementedError, match="consolidation leases"):
+        await memory.renew_consolidation_lease(owner_id="alpha", holder="h1")
+    with pytest.raises(NotImplementedError, match="consolidation tracking"):
+        await memory.mark_consolidated(owner_id="alpha", memory_ids=("m1",))
+
+
+def test_planned_write_from_json_validates_kind_and_handles_missing_quote_or_null_targets() -> None:
+    from dlightrag_memory.consolidation import PlannedWrite
+
+    parsed = PlannedWrite.from_json(
+        {"action": "add", "kind": "fact", "body": "Lives in Munich.", "target_ids": None}
+    )
+    assert parsed == PlannedWrite(
+        action="add",
+        kind="fact",
+        body="Lives in Munich.",
+        target_ids=(),
+        quote=None,
+        scope=None,
+    )
+
+    with pytest.raises(ValueError, match="kind"):
+        PlannedWrite.from_json({"action": "add", "kind": "bogus", "body": "x"})
+
+    with pytest.raises(ValueError, match="target_ids"):
+        PlannedWrite.from_json(
+            {"action": "update", "kind": "fact", "body": "x", "target_ids": "not-a-list"}
+        )

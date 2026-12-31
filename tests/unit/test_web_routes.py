@@ -388,8 +388,12 @@ async def test_without_an_execution_environment_the_list_and_the_admission_offer
     mock_application.web_conversations.start_answer.return_value = None
 
     async def admitted(name: str) -> bool:
+        from dlightrag.adapters.http.browser.auth import CSRF_HEADER, WEB_CSRF_COOKIE
+
+        headers = {CSRF_HEADER: csrf} if (csrf := client.cookies.get(WEB_CSRF_COOKIE)) else {}
         response = await client.post(
             "/web/api/answer",
+            headers=headers,
             json={
                 "query": "Check this plan",
                 "workspaces": ["default"],
@@ -479,7 +483,13 @@ async def test_turning_an_owners_skill_off_takes_only_its_own_name_out_of_comple
         {"name": "review", "description": "Global review.", "source": "global"}
     )
 
-    on = await client.put("/web/api/skills/mine/weekly-report/enabled", json={"enabled": True})
+    from dlightrag.adapters.http.browser.auth import CSRF_HEADER, WEB_CSRF_COOKIE
+
+    on = await client.put(
+        "/web/api/skills/mine/weekly-report/enabled",
+        headers={CSRF_HEADER: client.cookies[WEB_CSRF_COOKIE]},
+        json={"enabled": True},
+    )
 
     assert on.json() == {"name": "weekly-report", "description": "Weekly report.", "enabled": True}
     # The name an owner holds is theirs to offer; `review` is the operator's either way.
@@ -520,7 +530,12 @@ async def test_the_owner_reads_a_skill_document_as_text_and_deletes_a_skill_with
     assert document.text == (mine / "review" / "SKILL.md").read_text(encoding="utf-8")
     assert "MINE" in document.text and "GLOBAL" not in document.text
 
-    deleted = await client.delete("/web/api/skills/mine/review")
+    from dlightrag.adapters.http.browser.auth import CSRF_HEADER, WEB_CSRF_COOKIE
+
+    deleted = await client.delete(
+        "/web/api/skills/mine/review",
+        headers={CSRF_HEADER: client.cookies[WEB_CSRF_COOKIE]},
+    )
 
     assert deleted.status_code == 204 and deleted.content == b""
     assert not mine.joinpath("review").exists()

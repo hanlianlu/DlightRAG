@@ -6,8 +6,10 @@ this is where the corpus meets the Answer. Every Answer that reads the knowledge
 beside them, maps a ``RetrievalResult`` here and nowhere else.
 """
 
+from __future__ import annotations
+
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 from dlightrag.engine.evidence.model import (
     CORPUS,
@@ -48,7 +50,11 @@ def _passage(row: Mapping[str, Any]) -> PassageItem | None:
     if not chunk_id:
         return None
     document_id = row.get("full_doc_id")
-    metadata = row.get("metadata")
+    raw_metadata = row.get("metadata")
+    metadata: tuple[tuple[str, Any], ...] = ()
+    if isinstance(raw_metadata, Mapping):
+        metadata_map = cast(Mapping[object, Any], raw_metadata)
+        metadata = tuple((str(name), value) for name, value in metadata_map.items())
     workspace = row.get("_workspace")
     return PassageItem(
         chunk_id=str(chunk_id),
@@ -60,11 +66,7 @@ def _passage(row: Mapping[str, Any]) -> PassageItem | None:
             document_id=document_id
             if isinstance(document_id, str) and document_id.strip()
             else None,
-            metadata=(
-                tuple((str(name), value) for name, value in metadata.items())
-                if isinstance(metadata, Mapping)
-                else ()
-            ),
+            metadata=metadata,
         ),
         page=_integer(row.get("page_number")),
         relevance=_number(row.get("relevance_score")),
@@ -75,12 +77,13 @@ def _passage(row: Mapping[str, Any]) -> PassageItem | None:
 
 def _visual(row: Mapping[str, Any]) -> VisualRef | None:
     mime_type = row.get("image_mime_type")
-    sidecar = row.get("sidecar")
+    raw_sidecar = row.get("sidecar")
     pixels = bool(row.get("image_data"))
     recorded = bool(row.get("_has_visual_asset"))
-    sidecar_type = sidecar.get("type") if isinstance(sidecar, Mapping) else None
-    sidecar_id = sidecar.get("id") if isinstance(sidecar, Mapping) else None
-    if not (pixels or recorded or mime_type is not None or isinstance(sidecar, Mapping)):
+    sidecar = cast(Mapping[object, Any], raw_sidecar) if isinstance(raw_sidecar, Mapping) else None
+    sidecar_type = sidecar.get("type") if sidecar is not None else None
+    sidecar_id = sidecar.get("id") if sidecar is not None else None
+    if not (pixels or recorded or mime_type is not None or sidecar is not None):
         return None
     return VisualRef(
         mime_type=None if mime_type is None else str(mime_type),

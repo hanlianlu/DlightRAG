@@ -90,12 +90,12 @@ async def test_the_mcp_answer_tool_passes_its_zone_to_the_run() -> None:
         return_value=RunCreation(run=run_record(), replayed=False)
     )
     with (
-        patch.object(mcp_server, "_ensure_application", AsyncMock(return_value=application)),
+        patch.object(mcp_server, "ensure_application", AsyncMock(return_value=application)),
         patch.object(
-            mcp_server, "_resolve_authorized_query_workspaces", AsyncMock(return_value=["w"])
+            mcp_server, "resolve_authorized_query_workspaces", AsyncMock(return_value=["w"])
         ),
-        patch.object(mcp_server, "_owner_id", return_value=ANSWER_OWNER),
-        patch.object(mcp_server, "_run_descriptor", return_value={}),
+        patch.object(mcp_server, "owner_id", return_value=ANSWER_OWNER),
+        patch.object(mcp_server, "run_descriptor", return_value={}),
         patch("dlightrag.adapters.mcp.tools.answer_runs.current_request_scope"),
     ):
         # Called as a function, a parameter with no argument holds its Field, so the rest are named.

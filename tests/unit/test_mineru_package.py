@@ -1025,3 +1025,61 @@ def test_a_non_posix_host_is_refused(
     monkeypatch.setattr(os, "name", "nt")
     assert cli.main(command) == 64
     assert "macOS, Linux, and WSL2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw_enable", ["TRUE", " True ", "true"])
+def test_title_aided_enable_flag_is_case_and_whitespace_insensitive(
+    tmp_path: Path, raw_enable: str
+) -> None:
+    target = tmp_path / "mineru.json"
+    code = title_aided.from_environment(
+        environ={
+            "MINERU_TITLE_AIDED_ENABLE": raw_enable,
+            "MINERU_TITLE_AIDED_API_KEY": "sk-test",
+            "MINERU_TITLE_AIDED_BASE_URL": "https://api.example.com/v1",
+            "MINERU_TITLE_AIDED_MODEL": "deepseek-chat",
+        },
+        target=target,
+        report=lambda _lines: None,
+    )
+    assert code == 0
+    saved = json.loads(target.read_text(encoding="utf-8"))
+    assert saved[title_aided.CONFIG_SECTION][title_aided.TITLE_SECTION]["enable"] is True
+
+
+def test_install_write_atomically_succeeds_even_with_stale_tmp_file(tmp_path: Path) -> None:
+    destination = tmp_path / "launcher.py"
+    stale_tmp = tmp_path / ".launcher.py.tmp"
+    stale_tmp.write_text("stale from prior sigkill", encoding="utf-8")
+
+    install._write_atomically(destination, "print('ok')\n")
+
+    assert destination.read_text(encoding="utf-8") == "print('ok')\n"
+    assert destination.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("bad_value", ["inf", "-inf", "Infinity", "nan", "NaN", "0", "-5", "abc"])
+def test_shim_positive_float_env_rejects_non_finite_and_non_positive_values(
+    monkeypatch: pytest.MonkeyPatch, bad_value: str
+) -> None:
+    import types
+
+    shim_source = (Path(install.__file__).parent / "_shim" / "_dlightrag_mineru_shim.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(shim_source)
+    func_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_positive_float_env"
+    )
+    module_ns: dict[str, object] = {"math": __import__("math"), "os": os, "sys": sys}
+    code = compile(ast.Module(body=[func_node], type_ignores=[]), "<shim>", "exec")
+    exec(code, module_ns)
+    positive_float_env = module_ns["_positive_float_env"]
+    assert isinstance(positive_float_env, types.FunctionType)
+
+    monkeypatch.setenv("MINERU_TEST_FLOAT", bad_value)
+    assert positive_float_env("MINERU_TEST_FLOAT", 42.0) == 42.0
+    monkeypatch.setenv("MINERU_TEST_FLOAT", "12.5")
+    assert positive_float_env("MINERU_TEST_FLOAT", 42.0) == 12.5

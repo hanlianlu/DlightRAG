@@ -364,3 +364,48 @@ async def test_a_run_recorded_before_activations_is_not_judged_on_its_reads(
 
     assert listed.json()["artifacts"][0]["attestation"] is None
     assert presented.json()["artifacts"][0]["attestation"] is None
+
+
+async def test_rest_run_status_stamps_attestation_and_reuses_attestation_cache(
+    client: AsyncClient, application: Any
+) -> None:
+    from dataclasses import replace
+
+    from dlightrag.application.access.principal import owner_id_from_user
+
+    _replays(application, *_verifier_events())
+    owner_id = owner_id_from_user(_ANON)
+    settled = replace(_settled_run(), submitted_by=owner_id, access_scope_id=owner_id)
+    application.runs.get.return_value = settled
+    application.runs.get_global.return_value = settled
+    application.web_conversations.turn_for_run.return_value = linked_turn(settled)
+
+    listed = await client.get(f"/answer/{RUN_ID}/artifacts")
+    status_resp = await client.get(f"/runs/{RUN_ID}")
+    web_pres = await client.get(f"/web/api/answer/{RUN_ID}/artifacts/{_RESOURCE}/presentation")
+
+    assert listed.status_code == 200
+    assert status_resp.status_code == 200
+    assert web_pres.status_code == 200
+    expected = listed.json()["artifacts"][0]["attestation"]
+    assert status_resp.json()["result"]["artifacts"][0]["attestation"] == expected
+    assert web_pres.json()["artifacts"][0]["attestation"] == expected
+    # Cached once across all three endpoints for the same settled Run.
+    assert application.runs.subscribe.call_count == 1
+
+
+async def test_rest_artifact_list_rejects_failed_run_with_usage_result_and_avoids_double_lookup(
+    client: AsyncClient, application: Any
+) -> None:
+    application.runs.get.return_value = answer_run(
+        status="failed",
+        result={"usage": {"input_tokens": 10}},
+    )
+
+    response = await client.get(f"/answer/{RUN_ID}/artifacts")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "Answer artifacts are not available until the run has succeeded"
+    )
+    application.answers.artifacts.list.assert_not_awaited()

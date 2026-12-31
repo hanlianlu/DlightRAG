@@ -26,9 +26,11 @@ A Module says of each tool, where it declares it (`DeclaredTool`, `engine/agent/
 default, so a new tool does not compile until somebody has decided:
 
 - a `ToolGroup`, the line it is listed under: a tool most Runs never call. These are every tool of a Connection, the four
-  Schedule tools of a turn a person started, and `browser`;
+  Schedule tools of a turn a person started, `browser`, and the three personal-Skill publishing tools (`publish_skill`,
+  `delete_skill`, `set_skill_enabled`).
 - `EVERY_REQUEST`: most Runs call it, or a Run that had to ask for it first would do worse than its definition costs. These are
-  the others, and the `update_schedule` of a Run a clock started, which is how that Run paces or ends itself.
+  the others (including `load_skill` and `materialize_skill`), and the `update_schedule` of a Run a clock started, which is how
+  that Run paces or ends itself.
 
 ### 2. The loader
 
@@ -78,7 +80,8 @@ hold that are loaded when wanted.
   time both ways; the cases that need one were right 109 times in 114 with every tool declared and 106 times loaded, and the
   eight cases that had failed, ten times each, 72 and 71 times in 80. Loading costs one more model turn and about two seconds.
   With alphaXiv's own tools a request went from 42,000 tokens to 19,800. It saves room in the context, hardly any money:
-  most of what it leaves out is read from the provider's cache.
+  most of what it leaves out is read from the provider's cache. Note: those 2026-12-27 counts preceded moving the three
+  personal-Skill publishing tools into `ToolGroup` (follow-up eval pending).
 - Before going back to a release without this decision, let the Runs accepted with a loader end.
 - Chat Completions, Anthropic and Gemini declare every tool. OpenAI's Responses API takes the same items by its documents; its models are
   added to `can_load_tools` when they have been run through the comparison.

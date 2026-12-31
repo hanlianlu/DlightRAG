@@ -8,8 +8,9 @@ research. Web and REST serve personal management, operations, and child control.
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Annotated, Any
 
 from mcp import MCPError
@@ -19,7 +20,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
-from mcp.types import CallToolResult, InputRequiredResult, TextContent
+from mcp.types import INVALID_REQUEST, CallToolResult, InputRequiredResult, TextContent
 from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp
@@ -82,6 +83,8 @@ from dlightrag.engine.agent.skill_protection import ReaderView
 from dlightrag.engine.ai.bindings import NoModelConfiguredError
 
 logger = logging.getLogger(__name__)
+# Set only while run_stdio() is active so Streamable HTTP always fails closed even if config says stdio.
+_STDIO_TRANSPORT: ContextVar[bool] = ContextVar("mcp_stdio_transport", default=False)
 
 QueryImagesParam = Annotated[
     list[QueryImage],
@@ -135,7 +138,7 @@ IdempotencyKeyParam = Annotated[
 ]
 
 
-def _owner_id() -> str:
+def owner_id() -> str:
     """Project the current MCP principal into the shared run owner namespace."""
     scope = current_request_scope()
     return owner_id_from_principal(
@@ -145,7 +148,7 @@ def _owner_id() -> str:
     )
 
 
-def _run_descriptor(record: RunView) -> dict[str, Any]:
+def run_descriptor(record: RunView) -> dict[str, Any]:
     """Project one run's lifecycle and continuation lineage."""
     accepted = record.request_input()
     return {
@@ -175,7 +178,7 @@ _REJECTIONS: tuple[type[BaseException], ...] = (
 )
 
 
-def _parse_args[M: BaseModel](model: type[M], values: object, *, within: str | None = None) -> M:
+def parse_args[M: BaseModel](model: type[M], values: object, *, within: str | None = None) -> M:
     """Validate a tool's own arguments, refusing them by field and never by value.
 
     Only a caller's arguments go through here; a stored record that fails its model
@@ -251,6 +254,15 @@ class DlightRAGMCPServer(MCPServer):
         if unknown:
             raise ToolRejection(f"Unexpected argument(s) for {name}: {', '.join(unknown)}")
 
+    def configure_http_auth(
+        self,
+        auth: AuthSettings | None,
+        token_verifier: DlightRAGTokenVerifier | None,
+    ) -> None:
+        """Bind or clear Streamable HTTP authentication against the active configuration."""
+        self.settings.auth = auth
+        self._token_verifier = token_verifier
+
 
 class DlightRAGRequestScopeMiddleware:
     """Project an MCP OAuth principal into DlightRAG's request scope."""
@@ -260,26 +272,30 @@ class DlightRAGRequestScopeMiddleware:
         ctx: ServerRequestContext[Any, Any],
         call_next: CallNext,
     ) -> HandlerResult:
+        config = current_config()
         access_token = get_access_token()
-        scope = current_request_scope()
         if access_token is not None:
             scope = RequestScope(
                 user_id=access_token.subject or access_token.client_id,
-                auth_mode=_get_config().access.auth_mode,
+                auth_mode=config.access.auth_mode,
                 claims=dict(access_token.claims or {}),
             )
+        elif config.access.auth_mode == "none" or _STDIO_TRANSPORT.get():
+            scope = current_request_scope()
+        else:
+            raise MCPError(INVALID_REQUEST, "Authentication required")
         with request_scope_context(scope):
             return await call_next(ctx)
 
 
-def _get_config() -> DlightragConfig:
+def current_config() -> DlightragConfig:
     return get_config()
 
 
 _application: Application | None = None
 
 
-async def _ensure_application() -> Application:
+async def ensure_application() -> Application:
     """Return the lifespan-bound Application; never compose a fallback service."""
     if _application is None:
         raise ApplicationClosedError("Application is not bound to this MCP transport")
@@ -294,7 +310,7 @@ async def _close_application() -> None:
 
 
 @asynccontextmanager
-async def _mcp_lifespan(_: MCPServer[Any]) -> AsyncIterator[None]:
+async def _mcp_lifespan(_: MCPServer[Any]) -> AsyncGenerator[None]:
     global _application
     if _application is not None:
         raise RuntimeError("Application is already bound to this MCP transport")
@@ -307,8 +323,12 @@ async def _mcp_lifespan(_: MCPServer[Any]) -> AsyncIterator[None]:
 
 def _http_auth(
     config: DlightragConfig,
+    *,
+    for_http: bool = False,
 ) -> tuple[AuthSettings | None, DlightRAGTokenVerifier | None]:
-    if config.interfaces.mcp.transport != "streamable-http" or config.access.auth_mode == "none":
+    if (not for_http and config.interfaces.mcp.transport != "streamable-http") or (
+        config.access.auth_mode == "none"
+    ):
         return None, None
     resource = config.interfaces.mcp.resource_server_url
     auth = AuthSettings.model_validate(
@@ -320,7 +340,7 @@ def _http_auth(
     return auth, DlightRAGTokenVerifier(config, resource=resource)
 
 
-_auth, _token_verifier = _http_auth(_get_config())
+_auth, _token_verifier = _http_auth(current_config())
 mcp_app = DlightRAGMCPServer(
     "dlightrag",
     version=dlightrag.__version__,
@@ -333,7 +353,7 @@ mcp_app = DlightRAGMCPServer(
 )
 
 
-def _normalize_workspace_argument(args: CreateWorkspaceInput) -> tuple[str, str]:
+def normalize_workspace_argument(args: CreateWorkspaceInput) -> tuple[str, str]:
     from dlightrag.application.corpus_admin.service import validate_workspace_name
 
     label = validate_workspace_name(args.workspace)
@@ -341,49 +361,49 @@ def _normalize_workspace_argument(args: CreateWorkspaceInput) -> tuple[str, str]
     return workspace_id_for_name(label), display_name
 
 
-async def _enforce_access(
+async def enforce_access(
     action: str,
     workspace: str | None = None,
     *,
     application: Application,
 ) -> None:
     try:
-        await _access_gate(application).check(action, workspace=workspace)
+        await access_gate(application).check(action, workspace=workspace)
     except AccessDeniedError as exc:
         raise ToolRejection(str(exc)) from None
 
 
-def _access_gate(application: Application) -> AccessGate:
+def access_gate(application: Application) -> AccessGate:
     return AccessGate(application.access_control, current_request_scope())
 
 
-async def _request_reader(application: Application) -> ReaderView:
+async def request_reader(application: Application) -> ReaderView:
     """What the calling principal is shown of a protected Skill's text (ADR 0046)."""
     return await reader_view(
         application.skill_protection, application.access_control, current_request_scope()
     )
 
 
-async def _filter_workspace_records(
+async def filter_workspace_records(
     records: list[WorkspaceRecord],
     *,
     application: Application,
 ) -> list[WorkspaceRecord]:
-    return await _access_gate(application).filter_workspace_records(
+    return await access_gate(application).filter_workspace_records(
         AccessAction.WORKSPACE_QUERY, records
     )
 
 
-async def _authorized_workspace_names(
+async def authorized_workspace_names(
     action: str,
     workspaces: list[str],
     *,
     application: Application,
 ) -> set[str]:
-    return await _access_gate(application).authorized_workspace_ids(action, workspaces)
+    return await access_gate(application).authorized_workspace_ids(action, workspaces)
 
 
-async def _resolve_authorized_query_workspaces(
+async def resolve_authorized_query_workspaces(
     application: Application,
     *,
     workspaces: list[str] | None,
@@ -391,7 +411,7 @@ async def _resolve_authorized_query_workspaces(
 ) -> list[str]:
     """Resolve MCP query targets after applying the current request ACL."""
     try:
-        return await _access_gate(application).resolve_query_workspaces(
+        return await access_gate(application).resolve_query_workspaces(
             application.corpora,
             default_workspace=application.config.deployment.workspace_id,
             workspaces=workspace_ids_for_names(workspaces) if workspaces is not None else None,
@@ -403,7 +423,7 @@ async def _resolve_authorized_query_workspaces(
         raise ToolRejection(str(exc)) from None
 
 
-def _workspace_id(application: Application, workspace: str | None) -> str:
+def workspace_id(application: Application, workspace: str | None) -> str:
     """The canonical id for a workspace argument, or the deployment's own."""
     if not workspace:
         return application.config.deployment.workspace_id
@@ -428,7 +448,9 @@ def create_mcp_http_app() -> ASGIApp:
     """Create the production Streamable HTTP ASGI app."""
     from mcp.server.transport_security import TransportSecuritySettings
 
-    config = _get_config()
+    config = current_config()
+    auth, verifier = _http_auth(config, for_http=True)
+    mcp_app.configure_http_auth(auth, verifier)
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=list(config.interfaces.mcp.allowed_hosts),
@@ -459,14 +481,18 @@ def create_mcp_http_app() -> ASGIApp:
 
 async def run_stdio() -> None:
     """Run MCP server over stdio transport."""
-    await mcp_app.run_stdio_async()
+    token = _STDIO_TRANSPORT.set(True)
+    try:
+        await mcp_app.run_stdio_async()
+    finally:
+        _STDIO_TRANSPORT.reset(token)
 
 
 async def run_streamable_http() -> None:
     """Run the MCP 2.0 Streamable HTTP server."""
     import uvicorn
 
-    config = _get_config()
+    config = current_config()
     uvicorn_config = uvicorn.Config(
         create_mcp_http_app(),
         host=config.interfaces.mcp.host,
@@ -478,7 +504,7 @@ async def run_streamable_http() -> None:
 
 def run() -> None:
     """Run the configured MCP transport."""
-    config = _get_config()
+    config = current_config()
     logging.basicConfig(
         level=getattr(logging, config.observability.log_level.upper(), logging.INFO)
     )

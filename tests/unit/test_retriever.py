@@ -667,3 +667,98 @@ async def test_unified_retriever_fuses_separated_vector_kg_and_bm25_legs_indepen
     assert result.trace["fused_multi_source_count"] == 1
     assert backend.calls[0]["hl_keywords"] == ("theme",)
     assert backend.calls[0]["ll_keywords"] == ("entity",)
+
+
+async def test_unified_retriever_visual_leg_failure_degrades_gracefully(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing direct-visual leg degrades to LightRAG + BM25 instead of crashing retrieval."""
+    from dlightrag.engine.rag.retrieval.results import RetrievalResult
+
+    backend = AsyncMock()
+    backend.aretrieve.return_value = RetrievalResult(
+        contexts={"chunks": [{"chunk_id": "semantic-a"}], "entities": [], "relationships": []}
+    )
+    bm25 = AsyncMock()
+    bm25.search.return_value = [{"chunk_id": "bm25-a"}]
+    visual = AsyncMock()
+    visual.search.side_effect = RuntimeError("visual vector store down")
+    retriever = UnifiedRetriever(backend=backend, bm25=bm25, stores=AsyncMock(), visual=visual)
+
+    with caplog.at_level(logging.WARNING, logger="dlightrag.engine.rag.retrieval.retriever"):
+        result = await retriever.aretrieve(
+            "query", top_k=5, query_image_blocks=[{"type": "image_url"}]
+        )
+
+    assert {c["chunk_id"] for c in result.contexts["chunks"]} == {"semantic-a", "bm25-a"}
+    assert result.trace["direct_visual_chunk_count"] == 0
+    assert result.trace["direct_visual_error_type"] == "RuntimeError"
+    assert "Direct visual retrieval failed; continuing without visual leg" in caplog.text
+
+
+async def test_unified_retriever_cancels_visual_task_immediately_on_fatal_lightrag_error() -> None:
+    """When BM25 is disabled and LightRAG fails, visual_task is cancelled instead of awaited."""
+    import asyncio
+
+    visual_cancelled = asyncio.Event()
+
+    async def slow_visual(_blocks: Any) -> list[dict[str, Any]]:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            visual_cancelled.set()
+            raise
+        return []
+
+    backend = AsyncMock()
+    backend.aretrieve.side_effect = RuntimeError("semantic down")
+    visual = AsyncMock()
+    visual.search.side_effect = slow_visual
+    retriever = UnifiedRetriever(backend=backend, bm25=None, stores=AsyncMock(), visual=visual)
+
+    with pytest.raises(RuntimeError, match="semantic down"):
+        await asyncio.wait_for(
+            retriever.aretrieve("query", top_k=5, query_image_blocks=[{"type": "image_url"}]),
+            timeout=1.0,
+        )
+
+    assert visual_cancelled.is_set()
+
+
+async def test_unified_retriever_cancellation_cleans_up_all_leg_tasks() -> None:
+    """External cancellation of aretrieve cancels and awaits lightrag, bm25, and visual tasks."""
+    import asyncio
+
+    started = asyncio.Event()
+    cancelled: set[str] = set()
+
+    def make_slow(name: str) -> Any:
+        async def _slow(*_args: Any, **_kwargs: Any) -> Any:
+            if name == "lightrag":
+                started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled.add(name)
+                raise
+
+        return _slow
+
+    backend = AsyncMock()
+    backend.aretrieve.side_effect = make_slow("lightrag")
+    bm25 = AsyncMock()
+    bm25.search.side_effect = make_slow("bm25")
+    visual = AsyncMock()
+    visual.search.side_effect = make_slow("visual")
+    retriever = UnifiedRetriever(backend=backend, bm25=bm25, stores=AsyncMock(), visual=visual)
+
+    task = asyncio.create_task(
+        retriever.aretrieve("query", top_k=5, query_image_blocks=[{"type": "image_url"}])
+    )
+    await started.wait()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+
+    assert cancelled == {"lightrag", "bm25", "visual"}

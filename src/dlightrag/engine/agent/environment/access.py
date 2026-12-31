@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -48,7 +48,7 @@ class AccessScheduler:
         self._searches = 0
 
     @asynccontextmanager
-    async def hold(self, access: ToolAccess) -> AsyncIterator[None]:
+    async def hold(self, access: ToolAccess) -> AsyncGenerator[None]:
         """Wait until ``access`` is compatible, then occupy it until exit."""
         async with self._changed:
             while self._conflicts(access):

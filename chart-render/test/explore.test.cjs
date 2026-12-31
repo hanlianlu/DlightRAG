@@ -268,3 +268,50 @@ test('a return needs an input, a price to reach and its words', () => {
   assert.throws(() => Explore.read(block({returns: {solve: 'nothing', name: 'r', below: 'b', above: 'a'}})), /returns\.solve/);
   assert.throws(() => Explore.read(block({returns: {solve: 'margin'}})), /`returns` needs/);
 });
+
+test('a vertical contour (x = const) keeps points across y instead of collapsing to a single dot', () => {
+  // Result depends only on x (growth): value = 10 * growth, independent of margin.
+  const verticalModel = Explore.read({
+    inputs: [
+      {id: 'growth', levels: [1, 2, 3], start: 1},
+      {id: 'margin', levels: [10, 20, 30], start: 1},
+    ],
+    results: [{weight: 1, rows: [10, 10, 10, 20, 20, 20, 30, 30, 30]}],
+    compare: 20,
+  });
+  const line = Explore.seriesData(verticalModel, Explore.startState(verticalModel), {
+    contour: {x: 'growth', y: 'margin', target: 'compare'},
+  });
+  assert.ok(line.length >= 2, `expected vertical contour with >=2 points, got ${JSON.stringify(line)}`);
+  close(line[0][0], 2);
+  close(line[0][1], 10);
+  close(line.at(-1)[0], 2);
+  close(line.at(-1)[1], 30);
+});
+
+test('Explore.read reports clean diagnostics instead of raw TypeError for null or non-object fields', () => {
+  const cases = [
+    [{chance: null}, /`chance` must be an object/],
+    [{returns: null}, /`returns` must be an object/],
+    [{bar: null}, /`bar` must be an object/],
+    [{bar: {end: 100, ticks: null}}, /`bar` needs/],
+    [{charts: 'bad'}, /`charts` must be a list/],
+    [{settings: 'bad'}, /`settings` must be a list/],
+    [{format: null}, /`format` must be an object/],
+    [{calls: 'bad'}, /`calls` must be a list/],
+    [{charts: [{chart: 'a', series: 's', contour: null}]}, /contour names two inputs/],
+    [{charts: [{chart: 'a', series: 's', curve: null}]}, /curve names an input/],
+    [{charts: [{chart: 'a', series: 's', point: null}]}, /point names an input/],
+    [{charts: [{chart: 'a', series: 's', inputs: 'margin', rows: []}]}, /inputs names inputs/],
+    [{charts: [{chart: 'a', series: 's', inputs: ['margin'], of: 'mix', rows: null}]}, /needs a table/],
+    [{charts: [null, {chart: 'a', series: 's', solved: 0}]}, /charts\[0\]/],
+    [{charts: [{chart: 'a', series: 's', solved: 0}]}, /another entry/],
+  ];
+  for (const [override, pattern] of cases) {
+    assert.throws(
+      () => Explore.read(block(override)),
+      (err) => err instanceof Error && !(err instanceof TypeError) && pattern.test(err.message),
+      `override=${JSON.stringify(override)}`,
+    );
+  }
+});

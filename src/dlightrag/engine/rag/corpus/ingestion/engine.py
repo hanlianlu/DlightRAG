@@ -6,22 +6,27 @@ import hashlib
 import logging
 import os
 import shutil
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from weakref import WeakValueDictionary
 
-from lightrag.constants import FULL_DOCS_FORMAT_PENDING_PARSE
-from lightrag.parser.routing import (
+from lightrag.constants import FULL_DOCS_FORMAT_PENDING_PARSE  # pyright: ignore[reportMissingTypeStubs]
+from lightrag.parser.routing import (  # pyright: ignore[reportMissingTypeStubs]
     chunk_strategy_key,
     encode_parse_engine,
     resolve_chunk_options,
     resolve_parser_directives,
 )
-from lightrag.utils import compute_mdhash_id
-from lightrag.utils_pipeline import normalize_document_file_path, resolve_sidecar_uri
+from lightrag.utils import compute_mdhash_id  # pyright: ignore[reportMissingTypeStubs]
+from lightrag.utils_pipeline import (  # pyright: ignore[reportMissingTypeStubs]
+    normalize_document_file_path,
+    resolve_sidecar_uri,
+)
 
 from dlightrag.engine.ai.telemetry import Telemetry, safe_log_text
 from dlightrag.engine.dependencies import ParserUnavailableError, defer_cancellation
@@ -74,6 +79,10 @@ _STATUS_POLL_INITIAL_SECONDS = 0.05
 _STATUS_POLL_MAX_SECONDS = 1.0
 #: An ingest ends when this many reads of its cohort's status fail in a row.
 _MAX_FAILED_STATUS_READS = 5
+#: Cap consecutive queue re-drives and wall-clock stall time with no cohort status progress,
+#: so a permanently stuck LightRAG row fails cleanly instead of spinning forever.
+_MAX_STALE_QUEUE_REDRIVES = 3600
+_STALE_REDRIVE_DEADLINE_SECONDS = 3600.0
 
 
 @dataclass(frozen=True)
@@ -188,7 +197,7 @@ class UnifiedIngestionEngine:
         self._bm25_language_classifier = bm25_language_classifier
         self._image_margin = normalize_image_margin(image_margin)
         self._telemetry = telemetry
-        self._ingest_locks: dict[str, asyncio.Lock] = {}
+        self._ingest_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def _process_enqueued(
         self,
@@ -225,6 +234,9 @@ class UnifiedIngestionEngine:
             pending = list(dict.fromkeys(doc_ids))
             delay = _STATUS_POLL_INITIAL_SECONDS
             failed_reads = 0
+            last_snapshot: tuple[tuple[str, str | None], ...] | None = None
+            last_progress = time.monotonic()
+            stale_redrives = 0
             queue_run = asyncio.create_task(self._lightrag.apipeline_process_enqueue_documents())
             try:
                 while True:
@@ -247,21 +259,37 @@ class UnifiedIngestionEngine:
                     else:
                         failed_reads = 0
                         active: list[str] = []
+                        active_snapshot: list[tuple[str, str | None]] = []
                         for doc_id in pending:
                             status = statuses.get(doc_id)
-                            if (
-                                status is not None
-                                and lightrag_status(status) in _ACTIVE_INGEST_STATUSES
-                            ):
+                            normalized_status = (
+                                lightrag_status(status) if status is not None else None
+                            )
+                            if normalized_status in _ACTIVE_INGEST_STATUSES:
                                 active.append(doc_id)
+                                active_snapshot.append((doc_id, normalized_status))
                             else:
                                 await settled(doc_id)
                         pending = active
                         if not pending:
                             break
+                        snapshot = tuple(active_snapshot)
+                        if snapshot != last_snapshot:
+                            last_snapshot = snapshot
+                            last_progress = time.monotonic()
+                            stale_redrives = 0
                     delay = min(delay * 2, _STATUS_POLL_MAX_SECONDS)
                     if queue_run.done():
                         queue_run.result()
+                        stale_redrives += 1
+                        if (
+                            stale_redrives >= _MAX_STALE_QUEUE_REDRIVES
+                            or (time.monotonic() - last_progress) >= _STALE_REDRIVE_DEADLINE_SECONDS
+                        ):
+                            raise RuntimeError(
+                                "LightRAG ingest queue made no progress for "
+                                f"{len(pending)} pending document(s)"
+                            )
                         # A prior owner can abort after restoring its cohort to
                         # PENDING. Re-drive the queue so this waiter does not depend
                         # on a future, unrelated ingest to provide LightRAG's next
@@ -429,170 +457,18 @@ class UnifiedIngestionEngine:
                     results_by_index[entry.index] = result
 
                 for entry in deferred_finalizations:
-                    parse_engine, process_options = _required_enqueue_fields(entry)
-                    external_ids = tuple(
-                        dict.fromkeys(
-                            doc_id for doc_id in entry.replacement_doc_ids if doc_id != entry.doc_id
-                        )
-                    )
-                    recovered_snapshots: dict[
-                        str, tuple[dict[str, Any] | None, dict[str, Any] | None]
-                    ] = {}
-                    try:
-                        if external_ids:
-                            await self._validate_candidate_ownership_if_present(entry)
-                        present_external_ids: list[str] = []
-                        for external_id in external_ids:
-                            current = await self._metadata_index.get(external_id)
-                            if current is None:
-                                if await self._stores.get_doc_status(external_id) is not None:
-                                    raise RuntimeError("replacement document ownership changed")
-                                continue
-                            await self._validate_replacement_ownership(entry, external_id)
-                            present_external_ids.append(external_id)
-                        for external_id in present_external_ids:
-                            recovered_snapshots[external_id] = await self._cleanup_partial_doc(
-                                external_id,
-                                allow_metadata_tombstone=True,
-                            )
-                        durable_result = await self._finalize_ingested_document(
-                            doc_id=entry.doc_id,
-                            metadata_record=entry.metadata_record,
-                            parse_engine=parse_engine,
-                            process_options=process_options,
-                            commit_complete=not present_external_ids,
-                        )
-                        for external_id in present_external_ids:
-                            await self._metadata_index.delete(external_id)
-                            recovered_snapshots.pop(external_id, None)
-                        if present_external_ids:
-                            await self._commit_finalization_complete(
-                                entry.doc_id,
-                                entry.metadata_record,
-                            )
-                        results_by_index[entry.index] = durable_result
-                    except BaseException as error:
-                        await self._restore_cleanup_after_error(
-                            recovered_snapshots,
-                            error,
-                        )
-                        raise
-                    # An ingest that stopped before the document settled left its
-                    # parser input, which LightRAG may have parsed and archived
-                    # since; the document has settled, so neither is read again.
-                    await asyncio.to_thread(
-                        discard_parser_input,
-                        parser_input_path(self._input_root, entry.parser_path),
-                    )
+                    results_by_index[entry.index] = await self._run_deferred_finalization(entry)
 
                 if validated_to_enqueue:
-                    enqueue_entries = [entry for entry, _decision in validated_to_enqueue]
-                    chunk_options = self._batch_chunk_options(enqueue_entries)
-                    for entry in enqueue_entries:
-                        await self._metadata_index.upsert(entry.doc_id, entry.metadata_record)
-                    # The cleanup above deleted each old version's document, so its
-                    # own copy gives way to the new one, and its archive name is
-                    # freed for LightRAG to archive the new parser input under.
-                    await asyncio.to_thread(
-                        _ready_for_enqueue,
-                        [placed[entry.index] for entry in enqueue_entries],
-                    )
-                    await self._lightrag.apipeline_enqueue_documents(
-                        input=[""] * len(enqueue_entries),
-                        file_paths=[
-                            str(placed[entry.index].parser_input) for entry in enqueue_entries
-                        ],
-                        docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
-                        parse_engine=[entry.parse_engine for entry in enqueue_entries],
-                        process_options=[entry.process_options for entry in enqueue_entries],
-                        chunk_options=chunk_options,
+                    parser_outage = await self._enqueue_and_finalize_batch(
+                        validated_to_enqueue=validated_to_enqueue,
+                        placed=placed,
+                        cleanup_snapshots=cleanup_snapshots,
+                        cleanup_ids_by_entry=cleanup_ids_by_entry,
+                        results_by_index=results_by_index,
+                        failures_by_index=failures_by_index,
                         track_id=track_id,
                     )
-
-                    async def finalize(entry: _PendingDocumentIngest) -> None:
-                        nonlocal parser_outage
-                        cleanup_ids = cleanup_ids_by_entry.get(entry.index, ())
-                        try:
-                            parse_engine, process_options = _required_enqueue_fields(entry)
-                            external_cleanup_ids = tuple(
-                                cleanup_doc_id
-                                for cleanup_doc_id in cleanup_ids
-                                if cleanup_doc_id != entry.doc_id
-                            )
-                            durable_result = await self._finalize_ingested_document(
-                                doc_id=entry.doc_id,
-                                metadata_record=entry.metadata_record,
-                                parse_engine=parse_engine,
-                                process_options=process_options,
-                                commit_complete=not external_cleanup_ids,
-                            )
-                            for cleanup_doc_id in cleanup_ids:
-                                if cleanup_doc_id != entry.doc_id:
-                                    await self._metadata_index.delete(cleanup_doc_id)
-                                cleanup_snapshots.pop(cleanup_doc_id, None)
-                            if external_cleanup_ids:
-                                # Replacement completion is authoritative only
-                                # after every old locator owner is retired.
-                                await self._commit_finalization_complete(
-                                    entry.doc_id,
-                                    entry.metadata_record,
-                                )
-                            # Publish only after old locator metadata retirement
-                            # and the final completion marker commit.
-                            results_by_index[entry.index] = durable_result
-                        except BaseException as error:
-                            entry_snapshots = {
-                                cleanup_doc_id: cleanup_snapshots[cleanup_doc_id]
-                                for cleanup_doc_id in cleanup_ids
-                                if cleanup_doc_id in cleanup_snapshots
-                            }
-                            await self._settle_failed_replacement(entry, entry_snapshots, error)
-                            for cleanup_doc_id in entry_snapshots:
-                                cleanup_snapshots.pop(cleanup_doc_id, None)
-                            if isinstance(error, asyncio.CancelledError):
-                                raise
-                            filename = _entry_filename(entry)
-                            if isinstance(error, ParserUnavailableError):
-                                parser_outage = True
-                                logger.warning(
-                                    "The document parser was unavailable for %s", filename
-                                )
-                            else:
-                                logger.warning(
-                                    "Document finalization failed for %s", filename, exc_info=True
-                                )
-                            failures_by_index[entry.index] = (
-                                f"{filename}: document processing failed"
-                            )
-
-                    enqueued = {entry.doc_id: entry for entry in enqueue_entries}
-                    # Undoing a failed replacement of other documents deletes it
-                    # through LightRAG, which refuses while its queue runs: such a
-                    # replacement is finalized once the queue run has ended.
-                    replaces_others = {
-                        entry.doc_id
-                        for entry in enqueue_entries
-                        if any(
-                            cleanup_doc_id != entry.doc_id
-                            for cleanup_doc_id in cleanup_ids_by_entry.get(entry.index, ())
-                        )
-                    }
-
-                    async def settle(doc_id: str) -> None:
-                        entry = enqueued[doc_id]
-                        # LightRAG parses none of a settled document again. The copy
-                        # of one that had not settled when the ingest stopped stays,
-                        # since recovery may parse it.
-                        await asyncio.to_thread(
-                            discard_parser_input, placed[entry.index].parser_input
-                        )
-                        if doc_id not in replaces_others:
-                            await finalize(entry)
-
-                    await self._process_enqueued(list(enqueued), settle)
-                    for entry in enqueue_entries:
-                        if entry.doc_id in replaces_others:
-                            await finalize(entry)
             except BaseException as error:
                 # Enqueue/process can partially create candidate rows before it
                 # raises. Settle every affected replacement, rather than merely
@@ -620,6 +496,173 @@ class UnifiedIngestionEngine:
             "errors": [*errors, *(failures_by_index[index] for index in sorted(failures_by_index))],
             "results": [results_by_index[index] for index in sorted(results_by_index)],
         }
+
+    async def _run_deferred_finalization(
+        self,
+        entry: _PendingDocumentIngest,
+    ) -> dict[str, Any]:
+        parse_engine, process_options = _required_enqueue_fields(entry)
+        external_ids = tuple(
+            dict.fromkeys(doc_id for doc_id in entry.replacement_doc_ids if doc_id != entry.doc_id)
+        )
+        recovered_snapshots: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+        try:
+            if external_ids:
+                await self._validate_candidate_ownership_if_present(entry)
+            present_external_ids: list[str] = []
+            for external_id in external_ids:
+                current = await self._metadata_index.get(external_id)
+                if current is None:
+                    if await self._stores.get_doc_status(external_id) is not None:
+                        raise RuntimeError("replacement document ownership changed")
+                    continue
+                await self._validate_replacement_ownership(entry, external_id)
+                present_external_ids.append(external_id)
+            for external_id in present_external_ids:
+                recovered_snapshots[external_id] = await self._cleanup_partial_doc(
+                    external_id,
+                    allow_metadata_tombstone=True,
+                )
+            durable_result = await self._finalize_ingested_document(
+                doc_id=entry.doc_id,
+                metadata_record=entry.metadata_record,
+                parse_engine=parse_engine,
+                process_options=process_options,
+                commit_complete=not present_external_ids,
+            )
+            for external_id in present_external_ids:
+                await self._metadata_index.delete(external_id)
+                recovered_snapshots.pop(external_id, None)
+            if present_external_ids:
+                await self._commit_finalization_complete(
+                    entry.doc_id,
+                    entry.metadata_record,
+                )
+        except BaseException as error:
+            await self._restore_cleanup_after_error(
+                recovered_snapshots,
+                error,
+            )
+            raise
+        # An ingest that stopped before the document settled left its
+        # parser input, which LightRAG may have parsed and archived
+        # since; the document has settled, so neither is read again.
+        await asyncio.to_thread(
+            discard_parser_input,
+            parser_input_path(self._input_root, entry.parser_path),
+        )
+        return durable_result
+
+    async def _enqueue_and_finalize_batch(
+        self,
+        *,
+        validated_to_enqueue: list[tuple[_PendingDocumentIngest, _DocumentIngestDecision]],
+        placed: dict[int, _PlacedInput],
+        cleanup_snapshots: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]],
+        cleanup_ids_by_entry: dict[int, tuple[str, ...]],
+        results_by_index: dict[int, dict[str, Any]],
+        failures_by_index: dict[int, str],
+        track_id: str | None,
+    ) -> bool:
+        parser_outage = False
+        enqueue_entries = [entry for entry, _decision in validated_to_enqueue]
+        chunk_options = self._batch_chunk_options(enqueue_entries)
+        for entry in enqueue_entries:
+            await self._metadata_index.upsert(entry.doc_id, entry.metadata_record)
+        # The cleanup above deleted each old version's document, so its
+        # own copy gives way to the new one, and its archive name is
+        # freed for LightRAG to archive the new parser input under.
+        await asyncio.to_thread(
+            _ready_for_enqueue,
+            [placed[entry.index] for entry in enqueue_entries],
+        )
+        await self._lightrag.apipeline_enqueue_documents(
+            input=[""] * len(enqueue_entries),
+            file_paths=[str(placed[entry.index].parser_input) for entry in enqueue_entries],
+            docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
+            parse_engine=[entry.parse_engine for entry in enqueue_entries],
+            process_options=[entry.process_options for entry in enqueue_entries],
+            chunk_options=chunk_options,
+            track_id=track_id,
+        )
+
+        async def finalize(entry: _PendingDocumentIngest) -> None:
+            nonlocal parser_outage
+            cleanup_ids = cleanup_ids_by_entry.get(entry.index, ())
+            try:
+                parse_engine, process_options = _required_enqueue_fields(entry)
+                external_cleanup_ids = tuple(
+                    cleanup_doc_id
+                    for cleanup_doc_id in cleanup_ids
+                    if cleanup_doc_id != entry.doc_id
+                )
+                durable_result = await self._finalize_ingested_document(
+                    doc_id=entry.doc_id,
+                    metadata_record=entry.metadata_record,
+                    parse_engine=parse_engine,
+                    process_options=process_options,
+                    commit_complete=not external_cleanup_ids,
+                )
+                for cleanup_doc_id in cleanup_ids:
+                    if cleanup_doc_id != entry.doc_id:
+                        await self._metadata_index.delete(cleanup_doc_id)
+                    cleanup_snapshots.pop(cleanup_doc_id, None)
+                if external_cleanup_ids:
+                    # Replacement completion is authoritative only
+                    # after every old locator owner is retired.
+                    await self._commit_finalization_complete(
+                        entry.doc_id,
+                        entry.metadata_record,
+                    )
+                # Publish only after old locator metadata retirement
+                # and the final completion marker commit.
+                results_by_index[entry.index] = durable_result
+            except BaseException as error:
+                entry_snapshots = {
+                    cleanup_doc_id: cleanup_snapshots[cleanup_doc_id]
+                    for cleanup_doc_id in cleanup_ids
+                    if cleanup_doc_id in cleanup_snapshots
+                }
+                await self._settle_failed_replacement(entry, entry_snapshots, error)
+                for cleanup_doc_id in entry_snapshots:
+                    cleanup_snapshots.pop(cleanup_doc_id, None)
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                filename = _entry_filename(entry)
+                if isinstance(error, ParserUnavailableError):
+                    parser_outage = True
+                    logger.warning("The document parser was unavailable for %s", filename)
+                else:
+                    logger.warning("Document finalization failed for %s", filename, exc_info=True)
+                failures_by_index[entry.index] = f"{filename}: document processing failed"
+
+        enqueued = {entry.doc_id: entry for entry in enqueue_entries}
+        # Undoing a failed replacement of other documents deletes it
+        # through LightRAG, which refuses while its queue runs: such a
+        # replacement is finalized once the queue run has ended.
+        replaces_others = {
+            entry.doc_id
+            for entry in enqueue_entries
+            if any(
+                cleanup_doc_id != entry.doc_id
+                for cleanup_doc_id in cleanup_ids_by_entry.get(entry.index, ())
+            )
+        }
+
+        async def settle(doc_id: str) -> None:
+            entry = enqueued[doc_id]
+            # LightRAG parses none of a settled document again. The copy
+            # of one that had not settled when the ingest stopped stays,
+            # since recovery may parse it.
+            await asyncio.to_thread(discard_parser_input, placed[entry.index].parser_input)
+            if doc_id not in replaces_others:
+                await finalize(entry)
+
+        await self._process_enqueued(list(enqueued), settle)
+        for entry in enqueue_entries:
+            if entry.doc_id in replaces_others:
+                await finalize(entry)
+        return parser_outage
 
     async def _parser_path(self, source: Path, padded_inputs: list[Path]) -> Path:
         """What LightRAG parses for ``source``: an image source gets page context.
@@ -759,10 +802,12 @@ class UnifiedIngestionEngine:
     ) -> _DocumentIngestDecision | None:
         if lightrag_status(existing_status) != "processed":
             return None
-        persisted = await self._metadata_index.get(entry.doc_id)
+        persisted_raw = await self._metadata_index.get(entry.doc_id)
+        if not isinstance(persisted_raw, Mapping):
+            return None
+        persisted = cast(Mapping[str, Any], persisted_raw)
         if (
-            not isinstance(persisted, Mapping)
-            or persisted.get(PARSER_INPUT_SHA256_FIELD)
+            persisted.get(PARSER_INPUT_SHA256_FIELD)
             != entry.metadata_record[PARSER_INPUT_SHA256_FIELD]
         ):
             return None
@@ -771,11 +816,9 @@ class UnifiedIngestionEngine:
         # Metadata-only edits do not silently discard accepted routing. An
         # explicitly declared choice (including SDK discovery) still replaces
         # it, while a changed locator starts with its own options.
-        if (
-            isinstance(persisted, Mapping)
-            and not entry.metadata_record[SOURCE_RETRIEVAL_OPTIONS_FIELD]
-            and entry.metadata_record["download_locator"] == persisted.get("download_locator")
-        ):
+        if not entry.metadata_record[SOURCE_RETRIEVAL_OPTIONS_FIELD] and entry.metadata_record[
+            "download_locator"
+        ] == persisted.get("download_locator"):
             entry.metadata_record[SOURCE_RETRIEVAL_OPTIONS_FIELD] = (
                 deepcopy(persisted.get(SOURCE_RETRIEVAL_OPTIONS_FIELD)) or {}
             )
@@ -947,11 +990,12 @@ class UnifiedIngestionEngine:
             return
         if not isinstance(current, Mapping):
             raise RuntimeError("replacement candidate ownership changed")
+        current_map = cast(Mapping[str, Any], current)
         expected_locator = entry.metadata_record.get("download_locator")
         expected_source = entry.metadata_record.get("source_uri")
         if (
-            current.get("download_locator") != expected_locator
-            or current.get("source_uri") != expected_source
+            current_map.get("download_locator") != expected_locator
+            or current_map.get("source_uri") != expected_source
         ):
             await self._collapse_safe_external_tombstones(entry)
             raise RuntimeError("replacement candidate ownership changed")
@@ -991,8 +1035,10 @@ class UnifiedIngestionEngine:
         current = await self._metadata_index.get(doc_id)
         if not isinstance(current, Mapping):
             raise RuntimeError("replacement document ownership changed")
+        current_map = cast(Mapping[str, Any], current)
         if not any(
-            current.get("download_locator") == locator and current.get("source_uri") == source_uri
+            current_map.get("download_locator") == locator
+            and current_map.get("source_uri") == source_uri
             for locator, source_uri in accepted
         ):
             raise RuntimeError("replacement document ownership changed")
@@ -1042,17 +1088,23 @@ class UnifiedIngestionEngine:
         """Remove a document, accepting only a validated metadata-only tombstone."""
         status_snapshot = await self._stores.get_doc_status(doc_id)
         metadata_snapshot = await self._metadata_index.get(doc_id)
+        metadata_dict = (
+            dict(cast(Mapping[str, Any], metadata_snapshot))
+            if isinstance(metadata_snapshot, Mapping)
+            else None
+        )
         # Publication must stop before the first destructive upstream effect.
         await self._metadata_index.upsert(
             doc_id,
             {_FINALIZATION_COMPLETE_KEY: False},
         )
         if not isinstance(status_snapshot, Mapping):
-            if allow_metadata_tombstone and isinstance(metadata_snapshot, Mapping):
+            if allow_metadata_tombstone and metadata_dict is not None:
                 # A prior owner committed deletion but crashed before enqueue.
                 # Ownership was revalidated under this doc lock by the caller.
-                return None, dict(metadata_snapshot)
+                return None, metadata_dict
             raise RuntimeError("document status snapshot is unavailable")
+        status_dict = dict(cast(Mapping[str, Any], status_snapshot))
         full_doc = await self._stores.get_full_doc(doc_id)
         sidecar_uri = _mapping_get(full_doc, "sidecar_location")
 
@@ -1062,14 +1114,7 @@ class UnifiedIngestionEngine:
             current_status = await self._stores.get_doc_status(doc_id)
             if current_status is not None:
                 await self._restore_cleanup_after_error(
-                    {
-                        doc_id: (
-                            dict(status_snapshot),
-                            dict(metadata_snapshot)
-                            if isinstance(metadata_snapshot, Mapping)
-                            else None,
-                        )
-                    },
+                    {doc_id: (status_dict, metadata_dict)},
                     error,
                 )
             raise
@@ -1080,18 +1125,8 @@ class UnifiedIngestionEngine:
                 # Pinned LightRAG deletes doc_status first at its final stage and
                 # intentionally treats a later retry as already deleted. Never
                 # recreate that row as a zombie.
-                return (
-                    None,
-                    dict(metadata_snapshot) if isinstance(metadata_snapshot, Mapping) else None,
-                )
-            await self._restore_cleanup_snapshots(
-                {
-                    doc_id: (
-                        dict(status_snapshot),
-                        dict(metadata_snapshot) if isinstance(metadata_snapshot, Mapping) else None,
-                    )
-                }
-            )
+                return None, metadata_dict
+            await self._restore_cleanup_snapshots({doc_id: (status_dict, metadata_dict)})
             raise RuntimeError("LightRAG document deletion was not acknowledged")
 
         # Keep source metadata until the replacement record is durably written.
@@ -1099,10 +1134,7 @@ class UnifiedIngestionEngine:
         artifact_dir = resolve_sidecar_uri(sidecar_uri)
         if artifact_dir is not None:
             await asyncio.to_thread(_remove_sidecar_dir, artifact_dir)
-        return (
-            dict(status_snapshot),
-            dict(metadata_snapshot) if isinstance(metadata_snapshot, Mapping) else None,
-        )
+        return status_dict, metadata_dict
 
     async def _finalize_ingested_document(
         self,
@@ -1113,17 +1145,23 @@ class UnifiedIngestionEngine:
         process_options: str,
         commit_complete: bool = True,
     ) -> dict[str, Any]:
-        doc_status = await self._stores.get_doc_status(doc_id)
-        if lightrag_status(doc_status) != "processed":
-            if parser_unavailable_recorded(doc_status):
+        doc_status_raw: Any = await self._stores.get_doc_status(doc_id)
+        doc_status: Mapping[str, Any] = (
+            cast(Mapping[str, Any], doc_status_raw) if isinstance(doc_status_raw, Mapping) else {}
+        )
+        if (
+            lightrag_status(doc_status if isinstance(doc_status_raw, Mapping) else doc_status_raw)
+            != "processed"
+        ):
+            if parser_unavailable_recorded(
+                doc_status if isinstance(doc_status_raw, Mapping) else doc_status_raw
+            ):
                 raise ParserUnavailableError()
-            error_summary = (doc_status or {}).get("error_msg") or (doc_status or {}).get(
-                "content_summary"
-            )
+            error_summary: Any = doc_status.get("error_msg") or doc_status.get("content_summary")
             raise RuntimeError(str(error_summary or "LightRAG document processing failed"))
 
         full_doc = await self._stores.get_full_doc(doc_id)
-        light_chunks = list((doc_status or {}).get("chunks_list") or [])
+        light_chunks: list[str] = list(doc_status.get("chunks_list") or [])
         finalized_metadata = dict(metadata_record)
         finalized_metadata[_FINALIZATION_COMPLETE_KEY] = commit_complete
         visual_trace = await self._overwrite_sidecar_image_vectors(
@@ -1477,7 +1515,7 @@ def _overlay_metadata(
 
 def _mapping_get(value: Any, key: str) -> Any:
     if isinstance(value, Mapping):
-        return value.get(key)
+        return cast(Mapping[str, Any], value).get(key)
     return getattr(value, key, None)
 
 

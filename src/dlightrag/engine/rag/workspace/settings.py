@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Self, TypedDict
+from typing import Any, ClassVar, Literal, Self, TypedDict, cast
 
 from pydantic import Field, field_serializer, field_validator, model_validator
 
@@ -148,16 +148,17 @@ class ParserSidecarsSettings(FrozenSettings):
     @classmethod
     def _select_parser(cls, value: Any) -> Any:
         if isinstance(value, dict):
-            value = dict(value)
-            if value.get("mineru") is not None and value.get("docling") is not None:
+            normalized: dict[str, Any] = dict(cast(dict[str, Any], value))
+            if normalized.get("mineru") is not None and normalized.get("docling") is not None:
                 # One parser serves the corpus; the other block would be silently ignored.
                 raise ValueError("configure one parser sidecar, mineru or docling, not both")
-            if value.get("mineru") is not None and "docling" not in value:
-                value["docling"] = None
-            elif value.get("docling") is not None and "mineru" not in value:
-                value["mineru"] = None
-            elif value.get("mineru") is None and value.get("docling") is None:
-                value["mineru"] = {}
+            if normalized.get("mineru") is not None and "docling" not in normalized:
+                normalized["docling"] = None
+            elif normalized.get("docling") is not None and "mineru" not in normalized:
+                normalized["mineru"] = None
+            elif normalized.get("mineru") is None and normalized.get("docling") is None:
+                normalized["mineru"] = {}
+            return normalized
         return value
 
     @property

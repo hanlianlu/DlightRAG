@@ -899,6 +899,7 @@ async def attest_projected_artifacts(
     owner_id: str,
     run_id: str,
     records_pruned: bool = False,
+    cache: RunAttestationCache | None = None,
 ) -> dict[str, Any]:
     """The one projection entry point a transport calls, with its attestations on it.
 
@@ -913,6 +914,7 @@ async def attest_projected_artifacts(
         owner_id=owner_id,
         run_id=run_id,
         records_pruned=records_pruned,
+        cache=cache,
     )
     return stamp_projected_artifacts(projected, verdict=verdict)
 

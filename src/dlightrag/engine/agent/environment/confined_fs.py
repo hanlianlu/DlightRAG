@@ -16,7 +16,7 @@ import errno
 import os
 import secrets
 import stat
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -128,7 +128,7 @@ def _classify_open_error(exc: OSError, name: str, dir_fd: int, *, expect_dir: bo
 
 
 @contextmanager
-def open_root_dir(root: Path) -> Iterator[int]:
+def open_root_dir(root: Path) -> Generator[int]:
     """Open the trusted workspace root directory itself as a pinned descriptor."""
     fd = os.open(os.fspath(root), _OPEN_ROOT_FLAGS)
     try:
@@ -144,7 +144,7 @@ def open_confined_dir(
     *,
     create: bool = False,
     created: list[tuple[str, ...]] | None = None,
-) -> Iterator[int]:
+) -> Generator[int]:
     """Walk ``parts`` beneath ``root`` opening every directory with ``O_DIRECTORY | O_NOFOLLOW``.
 
     When ``create`` is true, missing directories are created step-by-step via ``mkdirat`` and

@@ -378,18 +378,25 @@ _MACHINE_DOCUMENT = DOCUMENT
 
 
 def test_a_declared_machine_artifact_is_not_scanned_as_reader_prose(tmp_path: Path) -> None:
-    """The built-in sealed ``case.json`` is machine data: its exact bytes stay digest-gated, and
-    the engine/verifier prose it carries does not refuse its own publication. A page is scanned."""
+    """Only exact attested-sealed payload digests skip reader-prose scanning; bare filenames do not."""
     root = _root(tmp_path)
-    (root / "case.json").write_text(
-        '{"audit": {"detail": ' + __import__("json").dumps(_MACHINE_DOCUMENT) + "}}",
-        encoding="utf-8",
+    payload = ('{"audit": {"detail": ' + __import__("json").dumps(_MACHINE_DOCUMENT) + "}}").encode(
+        "utf-8"
     )
+    (root / "case.json").write_bytes(payload)
+    payload_digest = hashlib.sha256(payload).hexdigest()
+
+    # Without an attested digest, even a file named case.json is text-scanned and refused.
+    with pytest.raises(ArtifactValidationError) as unattested:
+        prepare_artifact_attachment(root, path="case.json", protected_index=_index)
+    assert unattested.value.kind == "protected_content"
+
+    # With its attested digest, the sealed artifact passes while an unattested page is refused.
     attachment = prepare_artifact_attachment(
         root,
         path="case.json",
         protected_index=_index,
-        protected_text_exempt_names=("case.json",),
+        protected_text_exempt_digests=(payload_digest,),
     )
     assert attachment.relative_path == "case.json"
 
@@ -402,7 +409,7 @@ def test_a_declared_machine_artifact_is_not_scanned_as_reader_prose(tmp_path: Pa
             root,
             path="report.html",
             protected_index=_index,
-            protected_text_exempt_names=("case.json",),
+            protected_text_exempt_digests=(payload_digest,),
         )
     assert raised.value.kind == "protected_content"
 
@@ -411,26 +418,27 @@ def test_the_machine_exemption_keeps_the_exact_digest_gate(tmp_path: Path) -> No
     root = _root(tmp_path)
     protected_bytes = _MACHINE_DOCUMENT.encode("utf-8")
     (root / "case.json").write_bytes(protected_bytes)
-    protected_digests = frozenset({hashlib.sha256(protected_bytes).hexdigest()})
+    digest = hashlib.sha256(protected_bytes).hexdigest()
+    protected_digests = frozenset({digest})
     with pytest.raises(ArtifactValidationError) as raised:
         prepare_artifact_attachment(
             root,
             path="case.json",
             protected_digests=protected_digests,
             protected_index=_index,
-            protected_text_exempt_names=("case.json",),
+            protected_text_exempt_digests=(digest,),
         )
     assert raised.value.kind == "protected_content"
 
 
 def test_only_the_declared_member_of_a_container_is_exempt(tmp_path: Path) -> None:
-    """A zip carrying ``case.json`` is published; a copied reference passage elsewhere in it is not."""
+    """A zip carrying attested ``case.json`` is published; other members and non-zip containers are scanned."""
     root = _root(tmp_path)
+    case_bytes = ('{"audit": ' + __import__("json").dumps(_MACHINE_DOCUMENT) + "}").encode("utf-8")
+    case_digest = hashlib.sha256(case_bytes).hexdigest()
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr(
-            "case.json", '{"audit": ' + __import__("json").dumps(_MACHINE_DOCUMENT) + "}"
-        )
+        archive.writestr("case.json", case_bytes)
         archive.writestr("report.html", f"<html><body><p>{_MACHINE_DOCUMENT}</p></body></html>")
     (root / "delivery.zip").write_bytes(buffer.getvalue())
     with pytest.raises(ArtifactValidationError) as raised:
@@ -438,38 +446,93 @@ def test_only_the_declared_member_of_a_container_is_exempt(tmp_path: Path) -> No
             root,
             path="delivery.zip",
             protected_index=_index,
-            protected_text_exempt_names=("case.json",),
+            protected_text_exempt_digests=(case_digest,),
         )
     assert raised.value.kind == "protected_content"
 
     clean = io.BytesIO()
     with zipfile.ZipFile(clean, "w") as archive:
-        archive.writestr(
-            "case.json", '{"audit": ' + __import__("json").dumps(_MACHINE_DOCUMENT) + "}"
-        )
+        archive.writestr("case.json", case_bytes)
         archive.writestr("README.md", "Delivery archive.")
     (root / "delivery.zip").write_bytes(clean.getvalue())
     attachment = prepare_artifact_attachment(
         root,
         path="delivery.zip",
         protected_index=_index,
-        protected_text_exempt_names=("case.json",),
+        protected_text_exempt_digests=(case_digest,),
     )
     assert attachment.relative_path == "delivery.zip"
+
+
+def test_non_zip_containers_and_nested_archives_never_exempt_case_json(tmp_path: Path) -> None:
+    """A ``case.json`` inside ``.tar``, ``.docx``, ``.xlsx``, ``.pptx`` or nested in a ``.zip`` is always scanned."""
+    import tarfile
+
+    root = _root(tmp_path)
+    case_bytes = ('{"audit": ' + __import__("json").dumps(_MACHINE_DOCUMENT) + "}").encode("utf-8")
+    case_digest = hashlib.sha256(case_bytes).hexdigest()
+
+    # 1. .tar carrying case.json
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        info = tarfile.TarInfo("case.json")
+        info.size = len(case_bytes)
+        tf.addfile(info, io.BytesIO(case_bytes))
+    (root / "bundle.tar").write_bytes(tar_buf.getvalue())
+    with pytest.raises(ArtifactValidationError) as tar_err:
+        prepare_artifact_attachment(
+            root,
+            path="bundle.tar",
+            protected_index=_index,
+            protected_text_exempt_digests=(case_digest,),
+        )
+    assert tar_err.value.kind == "protected_content"
+
+    # 2. .docx / .xlsx / .pptx carrying a case.json member
+    for ext, prefix in ((".docx", "word/"), (".xlsx", "xl/"), (".pptx", "ppt/")):
+        office = io.BytesIO()
+        with zipfile.ZipFile(office, "w") as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr(f"{prefix}doc.xml", "<root>ok</root>")
+            zf.writestr("case.json", case_bytes)
+        filename = f"deck{ext}"
+        (root / filename).write_bytes(office.getvalue())
+        with pytest.raises(ArtifactValidationError) as office_err:
+            prepare_artifact_attachment(
+                root,
+                path=filename,
+                protected_index=_index,
+                protected_text_exempt_digests=(case_digest,),
+            )
+        assert office_err.value.kind == "protected_content", filename
+
+    # 3. outer.zip -> inner.tar -> case.json
+    nested = io.BytesIO()
+    with zipfile.ZipFile(nested, "w") as zf:
+        zf.writestr("inner.tar", tar_buf.getvalue())
+    (root / "nested.zip").write_bytes(nested.getvalue())
+    with pytest.raises(ArtifactValidationError) as nested_err:
+        prepare_artifact_attachment(
+            root,
+            path="nested.zip",
+            protected_index=_index,
+            protected_text_exempt_digests=(case_digest,),
+        )
+    assert nested_err.value.kind == "protected_content"
 
 
 def test_terminal_publication_accepts_the_machine_artifact_with_its_exemption(
     tmp_path: Path,
 ) -> None:
     root = _root(tmp_path)
-    (root / "case.json").write_text(
-        '{"audit": ' + __import__("json").dumps(_MACHINE_DOCUMENT) + "}", encoding="utf-8"
-    )
+    case_bytes = ('{"audit": ' + __import__("json").dumps(_MACHINE_DOCUMENT) + "}").encode("utf-8")
+    case_digest = hashlib.sha256(case_bytes).hexdigest()
+    (root / "case.json").write_bytes(case_bytes)
     attachment = prepare_artifact_attachment(
         root,
         path="case.json",
         protected_index=_index,
-        protected_text_exempt_names=("case.json",),
+        protected_text_exempt_digests=(case_digest,),
     )
     plan = validate_publication(
         root,

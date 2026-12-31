@@ -1046,10 +1046,12 @@ class PGConnectionsStore(PostgresOperationRunner):
         key_id: str,
         envelope: str,
     ) -> None:
-        """Replace a locked head's credential without publishing a catalogue.
+        """Install a new credential on a locked head, advancing its generation without a catalogue.
 
-        The head keeps its generation, so its published catalogue stays what it was until the
-        refresh this command asks for reads the endpoint again with the new credential.
+        Retires prior grants, inserts the new grant, advances ``head_generation`` to
+        ``head_generation + 1`` with an empty catalogue, sets ``enabled=FALSE``
+        (``observed_status='disabled'``), and schedules an immediate refresh to discover the
+        endpoint with the new credential.
         """
 
         async def operation(conn: Any) -> None:

@@ -24,7 +24,7 @@ import hashlib
 from datetime import date, datetime
 from enum import Enum
 from pathlib import PurePath
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 from uuid import UUID
 
 type PrivacyClass = Literal["private", "exportable"]
@@ -84,6 +84,9 @@ REDACTED: Final[str] = "[redacted]"
 
 #: What inline media is replaced by, everywhere, regardless of its key.
 IMAGE_OMITTED: Final[str] = "[image omitted]"
+
+#: What a cyclic container reference becomes so masking never hits RecursionError.
+CIRCULAR_REFERENCE: Final[str] = "[circular reference]"
 
 #: The bound one exported string carries when the caller states none.
 MAX_TEXT: Final[int] = 4000
@@ -170,7 +173,7 @@ def _private_shape(key: object, value: object) -> PrivateShape | None:
         return "path"
     if isinstance(value, bytes | bytearray | memoryview):
         return "bytes"
-    if isinstance(value, dict) and value.get("type") == "image_url":
+    if isinstance(value, dict) and cast(dict[Any, Any], value).get("type") == "image_url":
         return "media"
     return None
 
@@ -203,7 +206,7 @@ def private_placeholder(value: object, *, label: str | None = None) -> str:
     """
     name = "private" if label is None else f"private {label}"
     if isinstance(value, bytes | bytearray | memoryview):
-        raw = bytes(value)
+        raw = bytes(cast(bytes | bytearray | memoryview, value))
         return f"[{name}: {len(raw)} bytes, sha256:{digest(raw)}]"
     try:
         text = str(value)
@@ -263,36 +266,72 @@ def _wire_form(value: Any) -> Any:
     if isinstance(value, UUID | datetime | date | Enum | PurePath):
         return str(value)
     if isinstance(value, set | frozenset | tuple):
-        return list(value)
+        return list(cast(set[Any] | frozenset[Any] | tuple[Any, ...], value))
     return value
 
 
 def mask_payload(data: Any) -> Any:
     """Mask a payload before export: secrets, media, bytes, and long text."""
-    data = _wire_form(data)
-    if data is None or isinstance(data, bool | int | float):
-        return data
-    if isinstance(data, dict):
-        if data.get("type") == "image_url":
+    return _mask_payload(data, seen=set())
+
+
+def _container_id(value: object) -> int | None:
+    if isinstance(value, dict | list | tuple | set | frozenset):
+        return id(cast(object, value))
+    return None
+
+
+def _mask_payload(data: Any, *, seen: set[int]) -> Any:
+    container_id = _container_id(data)
+    if container_id is not None and container_id in seen:
+        return CIRCULAR_REFERENCE
+    wire = _wire_form(data)
+    if wire is None or isinstance(wire, bool | int | float):
+        return wire
+    if isinstance(wire, dict):
+        mapping = cast(dict[Any, Any], wire)
+        if mapping.get("type") == "image_url":
             return {"type": "image_url", "image_url": IMAGE_OMITTED}
-        masked: dict[Any, Any] = {}
-        for key, value in data.items():
-            readable = _readable_key(key)
-            item = _wire_form(value)
-            masked[readable] = (
-                _masked_value(readable, item)
-                if classify(readable, item) == "private"
-                else mask_payload(item)
-            )
-        return masked
-    if isinstance(data, list):
-        return [mask_payload(item) for item in data]
-    if isinstance(data, bytes | bytearray | memoryview):
-        return f"[bytes omitted: {len(bytes(data))}]"
-    if isinstance(data, str):
-        return bounded_text(data)
+        if container_id is not None:
+            seen.add(container_id)
+        try:
+            masked: dict[Any, Any] = {}
+            for key, value in mapping.items():
+                readable = _readable_key(key)
+                child_id = _container_id(value)
+                if child_id is not None and child_id in seen:
+                    masked[readable] = (
+                        _masked_value(readable, value)
+                        if classify(readable, value) == "private"
+                        else CIRCULAR_REFERENCE
+                    )
+                    continue
+                item = _wire_form(value)
+                masked[readable] = (
+                    _masked_value(readable, item)
+                    if classify(readable, item) == "private"
+                    else _mask_payload(value, seen=seen)
+                )
+            return masked
+        finally:
+            if container_id is not None:
+                seen.discard(container_id)
+    if isinstance(wire, list):
+        items = cast(list[Any], wire)
+        if container_id is not None:
+            seen.add(container_id)
+        try:
+            return [_mask_payload(item, seen=seen) for item in items]
+        finally:
+            if container_id is not None:
+                seen.discard(container_id)
+    if isinstance(wire, bytes | bytearray | memoryview):
+        raw = bytes(cast(bytes | bytearray | memoryview, wire))
+        return f"[bytes omitted: {len(raw)}]"
+    if isinstance(wire, str):
+        return bounded_text(wire)
     # Fail closed: a type nobody listed becomes a placeholder, never the value.
-    return private_placeholder(data)
+    return private_placeholder(wire)
 
 
 def _masked_value(key: object, value: object) -> Any:
@@ -313,7 +352,8 @@ def _masked_value(key: object, value: object) -> Any:
     if shape == "bytes" and isinstance(value, bytes | bytearray | memoryview):
         # The isinstance narrows the value the classifier already called bytes; the
         # rule that decided it is the classifier's, and only the type is read here.
-        return f"[bytes omitted: {len(bytes(value))}]"
+        raw = bytes(cast(bytes | bytearray | memoryview, value))
+        return f"[bytes omitted: {len(raw)}]"
     if shape == "path":
         return private_path_placeholder(value)
     return private_placeholder(value)

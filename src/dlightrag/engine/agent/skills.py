@@ -421,11 +421,12 @@ def owner_skill_root(base: Path, owner_id: str) -> Path:
 
 
 class SkillCatalog:
-    """Merged built-in/global/owner catalog in increasing precedence.
+    """Merged built-in/global/owner catalog in decreasing precedence (built-in > global > owner).
 
-    Only Skills that can be loaded are in it. The owner's Skills that are turned off are
-    left out of the merge, so a lower tier's same-named Skill shows through, and those
-    that no lower tier replaces are kept by name in ``disabled``.
+    Only Skills that can be loaded are in it. A name already served by a stronger tier is a
+    conflict, not an override (ADR 0046). The owner's Skills that are turned off are left out
+    of the merge, and those not already served by a stronger tier are kept by name in
+    ``disabled``.
     """
 
     def __init__(
@@ -1981,8 +1982,7 @@ def delete_skill_declaration() -> ToolDeclaration:
     return ToolDeclaration(
         name="delete_skill",
         description="Delete one durable Agent Skill owned by the current user, never a global "
-        "or built-in one. Idempotent. A same-named lower-tier skill becomes visible on "
-        "the next answer run.",
+        "or built-in one. Idempotent. Removed from the catalog on the next answer run.",
         input_model=DeleteSkillInput,
         replay_policy="never",
     )
@@ -2004,8 +2004,7 @@ def delete_skill_tool(owner_root: Path | None) -> AgentTool:
             return ToolResult.text(f"Agent Skill '{args.name}' does not exist; nothing to delete.")
         return ToolResult.text(
             f"Deleted Agent Skill '{args.name}'. It can no longer be loaded and leaves the "
-            "catalog from your next answer run; a same-named lower-tier skill, if any, "
-            "takes its place."
+            "catalog from your next answer run."
         )
 
     return delete_skill_declaration().bind(execute)
@@ -2016,7 +2015,7 @@ def set_skill_enabled_declaration() -> ToolDeclaration:
         name="set_skill_enabled",
         description="Turn one durable Agent Skill owned by the current user on or off without "
         "deleting it, never a global or built-in one. Idempotent. A skill that is off cannot be "
-        "loaded; a same-named lower-tier skill, if any, takes its place.",
+        "loaded.",
         input_model=SetSkillEnabledInput,
         replay_policy="never",
     )
@@ -2042,8 +2041,7 @@ def set_skill_enabled_tool(owner_root: Path | None) -> AgentTool:
         if not skill.enabled:
             return ToolResult.text(
                 f"Agent Skill '{args.name}' is now disabled. It can no longer be loaded and the "
-                "catalog marks it disabled from your next answer run; a same-named lower-tier "
-                "skill, if any, takes its place."
+                "catalog marks it disabled from your next answer run."
             )
         return ToolResult.text(
             f"Agent Skill '{args.name}' is now enabled. It can be loaded again with load_skill "

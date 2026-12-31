@@ -17,7 +17,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from dlightrag_mineru import env
 
@@ -70,7 +70,7 @@ class Request:
     base_url: str = ""
     model: str = ""
     enable_thinking: bool = False
-    extra_body: dict[str, Any] = field(default_factory=dict)
+    extra_body: dict[str, Any] = field(default_factory=dict[str, Any])
 
 
 def from_environment(
@@ -94,7 +94,7 @@ def from_environment(
     request carries none and the provider's default applies. Returns the exit code.
     """
     values = env.effective(TITLE_KEYS, environ=environ)
-    enabled = values.get("MINERU_TITLE_AIDED_ENABLE", "true") == "true"
+    enabled = _is_true(values.get("MINERU_TITLE_AIDED_ENABLE", "true"))
     destination = target if target is not None else DEFAULT_TARGET
 
     if disable or not enabled:
@@ -143,12 +143,12 @@ def load_existing(path: Path) -> tuple[dict[str, Any], str | None]:
         raw = path.read_text(encoding="utf-8").strip()
         if not raw:
             return {}, None
-        parsed = json.loads(raw)
+        parsed: Any = json.loads(raw)
     except (json.JSONDecodeError, OSError) as exc:
         return {}, f"WARNING: could not parse {path} — starting fresh ({exc})"
     if not isinstance(parsed, dict):
         return {}, f"WARNING: could not parse {path} — starting fresh (not a JSON object)"
-    return parsed, None
+    return cast(dict[str, Any], parsed), None
 
 
 def write_config(request: Request) -> list[str]:

@@ -42,13 +42,13 @@ import logging
 import math
 import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
-import asyncpg
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 
 from dlightrag_memory._storage.pg_bm25 import (
     bm25_query_text,
@@ -65,11 +65,14 @@ from dlightrag_memory.models import (
     STANDING_KINDS,
     MemoryKind,
     MemoryOperation,
+    MemoryOperationAction,
+    MemoryOperationOutcome,
     MemoryOperationReceipt,
     MemoryOriginKind,
     MemoryProvenance,
     MemoryRecord,
     MemoryRunChange,
+    MemoryStatus,
 )
 from dlightrag_memory.normalize import normalized_body
 from dlightrag_memory.ports import (
@@ -287,6 +290,7 @@ class PostgresMemoryStore:
         self._pool = pool
         self._pool_factory = pool_factory
         self._owned_pool: Any = None
+        self._pool_lock = asyncio.Lock()
         self._embedder = embedder
         self._languages = languages
         # The dimension of the column the dense leg lives in, once the schema says: it is created
@@ -316,14 +320,20 @@ class PostgresMemoryStore:
 
     async def _acquire_context(self) -> Any:
         """Return one pool acquire context, creating an owned pool when needed."""
-        if self._pool is None:
-            if self._pool_factory is not None:
-                self._pool = await self._pool_factory()
-            else:
-                if self._owned_pool is None:
-                    self._owned_pool = await asyncpg.create_pool(self._dsn)
-                self._pool = self._owned_pool
-        return self._pool.acquire()
+        pool = self._pool
+        if pool is None:
+            async with self._pool_lock:
+                pool = self._pool
+                if pool is None:
+                    if self._pool_factory is not None:
+                        pool = await self._pool_factory()
+                    else:
+                        if self._owned_pool is None:
+                            asyncpg_mod: Any = asyncpg
+                            self._owned_pool = await asyncpg_mod.create_pool(self._dsn)
+                        pool = self._owned_pool
+                    self._pool = pool
+        return pool.acquire()
 
     async def initialize(self) -> None:
         async def operation(conn: PGConnection) -> None:
@@ -512,21 +522,41 @@ class PostgresMemoryStore:
     ) -> MemoryOperationReceipt:
         """Atomically settle one operation, its receipt, journal, and mutation cap."""
         change_id = operation_change_id(operation)
+        change_uuid = _uuid(change_id, label="change_id")
         fingerprint = operation_fingerprint(operation)
-        embedding = (
-            await self._embedding(operation.body.strip())
-            if operation.action in ("remember", "fuse") and self._dense
-            else None
-        )
+        needs_embedding = operation.action in ("remember", "fuse") and self._dense
+
+        if needs_embedding:
+            # Check for an already-settled replay before calling the embedder so
+            # idempotent retries return their journaled receipt immediately even
+            # during an embedding outage (and without holding a DB connection
+            # open across HTTP).
+            async def check_replay(conn: PGConnection) -> MemoryOperationReceipt | None:
+                replay = await conn.fetchrow(_SELECT_OPERATION, operation.owner_id, change_uuid)
+                if replay is None:
+                    return None
+                if guard is not None:
+                    async with conn.transaction():
+                        await conn.fetchval(_LOCK_OWNER, operation.owner_id)
+                        await guard(conn)
+                if str(replay["request_fingerprint"]) != fingerprint:
+                    raise MemoryWriteRejectedError(
+                        "Memory idempotency key was reused with different input."
+                    )
+                return _receipt_row(replay)
+
+            replayed = await self._read(check_replay)
+            if replayed is not None:
+                return replayed
+
+        embedding = await self._embedding(operation.body.strip()) if needs_embedding else None
 
         async def settle(conn: PGConnection) -> MemoryOperationReceipt:
             async with conn.transaction():
                 await conn.fetchval(_LOCK_OWNER, operation.owner_id)
                 if guard is not None:
                     await guard(conn)
-                replay = await conn.fetchrow(
-                    _SELECT_OPERATION, operation.owner_id, _uuid(change_id, label="change_id")
-                )
+                replay = await conn.fetchrow(_SELECT_OPERATION, operation.owner_id, change_uuid)
                 if replay is not None:
                     if str(replay["request_fingerprint"]) != fingerprint:
                         raise MemoryWriteRejectedError(
@@ -692,7 +722,13 @@ class PostgresMemoryStore:
             quote=quote,
             scope=scope,
         )
-        await _insert_record(self, conn, record=record, embedding=embedding, change_id=change_id)
+        await _insert_record(
+            conn,
+            record=record,
+            embedding=embedding,
+            change_id=change_id,
+            language_of=self._languages.language_of,
+        )
         return (
             operation_receipt(
                 operation,
@@ -1060,7 +1096,13 @@ class PostgresMemoryStore:
             quote=operation.quote if operation.quote is not None else inherited_quote,
             scope=next(iter(scopes)),
         )
-        await _insert_record(self, conn, record=record, embedding=embedding, change_id=change_id)
+        await _insert_record(
+            conn,
+            record=record,
+            embedding=embedding,
+            change_id=change_id,
+            language_of=self._languages.language_of,
+        )
         return (
             operation_receipt(
                 operation,
@@ -1477,7 +1519,7 @@ class PostgresMemoryStore:
         owner_id: str,
         holder: str | None = None,
         lease_seconds: float = DEFAULT_CONSOLIDATION_LEASE_SECONDS,
-    ) -> AsyncIterator[bool]:
+    ) -> AsyncGenerator[bool]:
         """Acquire a short-lived PostgreSQL lease row for profile consolidation.
 
         Acquires and releases the row in brief transactions so ZERO database connections are held
@@ -1572,13 +1614,19 @@ class PostgresMemoryStore:
         cap = max(1, min(int(limit), 100))
         floor = self._embedder.relevance_floor if self._dense else None
         in_scope = _scope_param(scopes)
+        exact_key = normalized_body(query)
         text = bm25_query_text(query)
 
-        async def sparse_operation(conn: PGConnection) -> list[SearchCandidate]:
+        async def lexical_operation(conn: PGConnection) -> list[SearchCandidate]:
+            candidates: list[SearchCandidate] = []
+            # Exact normalized-body match runs on the active-body unique index so
+            # exact recall works even without pg_textsearch or embeddings.
+            if exact_key:
+                for hit in await conn.fetch(_SELECT_EXACT, owner_id, exact_key, cap, in_scope):
+                    candidates.append(SearchCandidate(record=_row(hit), leg="exact", score=1.0))
             # Each language the owner writes in, under its own analyzer: a Chinese question
             # naming Python still meets an English fact. Each language keeps its own rank order
             # (ranking="sparse:<lang>") so RRF fuses ranks without mixing cross-index BM25 scales.
-            sparse: list[SearchCandidate] = []
             for row in await conn.fetch(_OWNER_LANGUAGES, owner_id):
                 language = str(row["bm25_language"])
                 if language not in self._bm25_languages:
@@ -1592,7 +1640,7 @@ class PostgresMemoryStore:
                     score = float(raw_score)
                     if not math.isfinite(score) or score <= 0.0:
                         continue
-                    sparse.append(
+                    candidates.append(
                         SearchCandidate(
                             record=_row(hit),
                             leg="sparse",
@@ -1600,7 +1648,7 @@ class PostgresMemoryStore:
                             ranking=f"sparse:{language}",
                         )
                     )
-            return sparse
+            return candidates
 
         async def dense_operation(
             conn: PGConnection, embedded: _Embedded, min_score: float
@@ -1640,12 +1688,12 @@ class PostgresMemoryStore:
             return dense_candidates
 
         if floor is None:
-            return tuple(await self._read(sparse_operation))
+            return tuple(await self._read(lexical_operation))
 
         min_score = floor
         embed_task = asyncio.create_task(self._bounded_query_embedding(query))
         try:
-            candidates = await self._read(sparse_operation)
+            candidates = await self._read(lexical_operation)
             queried = await embed_task
         except BaseException:
             if not embed_task.done():
@@ -1654,9 +1702,11 @@ class PostgresMemoryStore:
             raise
 
         if queried is not None:
-            candidates.extend(
-                await self._read(lambda conn: dense_operation(conn, queried, min_score))
-            )
+
+            async def run_dense(conn: PGConnection) -> list[SearchCandidate]:
+                return await dense_operation(conn, queried, min_score)
+
+            candidates.extend(await self._read(run_dense))
         return tuple(candidates)
 
     async def _bounded_query_embedding(self, query: str) -> _Embedded | None:
@@ -1743,18 +1793,18 @@ async def _restores_an_active_body(
 
 
 async def _insert_record(
-    store: PostgresMemoryStore,
     conn: PGConnection,
     *,
     record: MemoryRecord,
     embedding: _Embedded | None,
     change_id: str,
+    language_of: Callable[[str], str],
 ) -> None:
     params = _insert_params(
-        store,
         record=record,
         change_id=change_id,
         space=None if embedding is None else embedding.space,
+        language_of=language_of,
     )
     if embedding is None:
         inserted = await conn.fetchval(_INSERT, *params)
@@ -1766,6 +1816,67 @@ async def _insert_record(
         # An idempotency key reused after its journal row aged out derives an
         # id another record already holds; never report its body as stored.
         raise ValueError("memory id already exists with different content")
+
+
+def _decode_kind(value: object) -> MemoryKind:
+    text = str(value)
+    if text == "preference":
+        return "preference"
+    if text == "fact":
+        return "fact"
+    if text == "experience":
+        return "experience"
+    raise ValueError(f"unknown memory kind: {text!r}")
+
+
+def _decode_status(value: object) -> MemoryStatus:
+    text = str(value)
+    if text == "active":
+        return "active"
+    if text == "superseded":
+        return "superseded"
+    if text == "forgotten":
+        return "forgotten"
+    raise ValueError(f"unknown memory status: {text!r}")
+
+
+def _decode_origin_kind(value: object) -> MemoryOriginKind:
+    text = str(value)
+    if text == "answer_run":
+        return "answer_run"
+    if text == "management":
+        return "management"
+    if text == "mcp":
+        return "mcp"
+    if text == "undo":
+        return "undo"
+    if text == "session_pass":
+        return "session_pass"
+    raise ValueError(f"unknown memory origin_kind: {text!r}")
+
+
+def _decode_action(value: object) -> MemoryOperationAction:
+    text = str(value)
+    if text == "remember":
+        return "remember"
+    if text == "forget":
+        return "forget"
+    if text == "undo":
+        return "undo"
+    if text == "fuse":
+        return "fuse"
+    raise ValueError(f"unknown memory action: {text!r}")
+
+
+def _decode_outcome(value: object) -> MemoryOperationOutcome:
+    text = str(value)
+    if text == "changed":
+        return "changed"
+    if text == "unchanged":
+        return "unchanged"
+    if text == "conflict":
+        return "conflict"
+    raise ValueError(f"unknown memory outcome: {text!r}")
 
 
 def _receipt_json(receipt: MemoryOperationReceipt) -> dict[str, Any]:
@@ -1788,11 +1899,11 @@ def _receipt_row(row: Any) -> MemoryOperationReceipt:
     value = _json_object(row["receipt"])
     return MemoryOperationReceipt(
         change_id=str(value["change_id"]),
-        action=str(value["action"]),  # type: ignore[arg-type]
-        outcome=str(value["outcome"]),  # type: ignore[arg-type]
+        action=_decode_action(value["action"]),
+        outcome=_decode_outcome(value["outcome"]),
         memory_ids=tuple(str(item) for item in value.get("memory_ids", [])),
         provenance=_provenance_from_json(value["provenance"]),
-        kind=str(value["kind"]) if value.get("kind") is not None else None,  # type: ignore[arg-type]
+        kind=_decode_kind(value["kind"]) if value.get("kind") is not None else None,
         body=str(value.get("body") or ""),
         supersedes_id=(
             str(value["supersedes_id"]) if value.get("supersedes_id") is not None else None
@@ -1829,10 +1940,10 @@ def _records_json(value: Any) -> tuple[MemoryRecord, ...]:
         MemoryRecord(
             owner_id=str(row["owner_id"]),
             memory_id=str(row["memory_id"]),
-            kind=str(row["kind"]),  # type: ignore[arg-type]
+            kind=_decode_kind(row["kind"]),
             body=str(row["body"]),
             provenance=_provenance_from_json(row["provenance"]),
-            status=str(row["status"]),  # type: ignore[arg-type]
+            status=_decode_status(row["status"]),
             supersedes_id=(
                 str(row["supersedes_id"]) if row.get("supersedes_id") is not None else None
             ),
@@ -1858,7 +1969,7 @@ def _provenance_json(provenance: MemoryProvenance) -> dict[str, Any]:
 def _provenance_from_json(value: Any) -> MemoryProvenance:
     row = _json_object(value)
     return MemoryProvenance(
-        origin_kind=str(row["origin_kind"]),  # type: ignore[arg-type]
+        origin_kind=_decode_origin_kind(row["origin_kind"]),
         origin_id=str(row["origin_id"]),
         run_id=str(row["run_id"]) if row.get("run_id") is not None else None,
         session_id=str(row["session_id"]) if row.get("session_id") is not None else None,
@@ -1866,17 +1977,20 @@ def _provenance_from_json(value: Any) -> MemoryProvenance:
 
 
 def _json_object(value: Any) -> dict[str, Any]:
-    parsed = json.loads(value) if isinstance(value, str) else value
+    parsed: Any = json.loads(value) if isinstance(value, str) else value
     if not isinstance(parsed, dict):
         raise ValueError("Memory operation receipt is not an object")
-    return parsed
+    return cast(dict[str, Any], parsed)
 
 
 def _json_array(value: Any) -> list[dict[str, Any]]:
-    parsed = json.loads(value) if isinstance(value, str) else value
-    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+    parsed: Any = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(parsed, list):
         raise ValueError("Memory operation before-records is not an array")
-    return parsed
+    items = cast(list[Any], parsed)
+    if not all(isinstance(item, dict) for item in items):
+        raise ValueError("Memory operation before-records is not an array")
+    return cast(list[dict[str, Any]], items)
 
 
 def _datetime_value(value: Any) -> datetime | None:
@@ -1890,7 +2004,11 @@ def _command_count(tag: Any) -> int:
 
 
 def _insert_params(
-    store: PostgresMemoryStore, *, record: MemoryRecord, change_id: str, space: str | None
+    *,
+    record: MemoryRecord,
+    change_id: str,
+    space: str | None,
+    language_of: Callable[[str], str],
 ) -> tuple[Any, ...]:
     return (
         record.owner_id,
@@ -1907,7 +2025,7 @@ def _insert_params(
         space,
         record.created_at,
         record.updated_at,
-        store._languages.language_of(record.body),
+        language_of(record.body),
         _uuid(change_id, label="change_id"),
         record.quote,
         record.scope,
@@ -2452,6 +2570,15 @@ WHERE owner_id = $1
   AND consolidated_at IS NULL
 """
 
+_SELECT_EXACT = f"""
+SELECT {_RECORD_COLUMNS}
+FROM dlightrag_memory_records
+WHERE owner_id = $1 AND status = 'active'
+  AND normalized_body = $2
+  AND {_in_scope(4)}
+LIMIT $3
+"""  # noqa: S608 - interpolates only the trusted _RECORD_COLUMNS constant
+
 _SEARCH_DENSE = f"""
 SELECT {_RECORD_COLUMNS}, 1 - (embedding <=> $3::halfvec) AS score
 FROM dlightrag_memory_records
@@ -2475,15 +2602,15 @@ def _row(row: Any) -> MemoryRecord:
     return MemoryRecord(
         owner_id=str(row["owner_id"]),
         memory_id=str(row["memory_id"]),
-        kind=str(row["kind"]),  # type: ignore[arg-type]
+        kind=_decode_kind(row["kind"]),
         body=str(row["body"]),
         provenance=MemoryProvenance(
-            origin_kind=str(row["origin_kind"]),  # type: ignore[arg-type]
+            origin_kind=_decode_origin_kind(row["origin_kind"]),
             origin_id=str(row["origin_id"]),
             run_id=str(row["run_id"]) if row["run_id"] is not None else None,
             session_id=str(row["session_id"]) if row["session_id"] is not None else None,
         ),
-        status=str(row["status"]),  # type: ignore[arg-type]
+        status=_decode_status(row["status"]),
         supersedes_id=str(row["supersedes_id"]) if row["supersedes_id"] is not None else None,
         created_at=row["created_at"],
         updated_at=row["updated_at"],

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 from typing import Annotated, Any
 
 from mcp.server import MCPServer
@@ -29,6 +30,16 @@ from dlightrag_memory.policy import (
 from dlightrag_memory.postgres import PostgresMemoryStore
 
 SERVER_NAME = "dlightrag-memory"
+_IDEMPOTENCY_KEY_LIMIT = 255
+
+
+def _mcp_idempotency_key(subject: str, idempotency_key: str) -> str:
+    """Scope an MCP idempotency key to ``subject`` within the 255-char store bound."""
+    prefixed = f"mcp:{subject}:{idempotency_key}"
+    if len(prefixed) <= _IDEMPOTENCY_KEY_LIMIT:
+        return prefixed
+    digest = hashlib.sha256(f"{len(subject)}:{subject}:{idempotency_key}".encode()).hexdigest()
+    return f"mcp:sha256:{digest}"
 
 
 def _listed(records: tuple[MemoryRecord, ...]) -> list[dict[str, str | None]]:
@@ -70,7 +81,7 @@ async def _remember(
         body=body,
         provenance=_provenance(idempotency_key),
         supersedes_id=supersedes_id,
-        idempotency_key=f"mcp:{subject}:{idempotency_key}",
+        idempotency_key=_mcp_idempotency_key(subject, idempotency_key),
     )
     return _receipt(receipt)
 
@@ -88,7 +99,7 @@ async def _forget(
         memory_id=memory_id,
         body=body,
         provenance=_provenance(idempotency_key),
-        idempotency_key=f"mcp:{subject}:{idempotency_key}",
+        idempotency_key=_mcp_idempotency_key(subject, idempotency_key),
     )
     return _receipt(receipt)
 
@@ -108,7 +119,7 @@ async def _fuse(
         body=body,
         kind=kind,
         provenance=_provenance(idempotency_key),
-        idempotency_key=f"mcp:{subject}:{idempotency_key}",
+        idempotency_key=_mcp_idempotency_key(subject, idempotency_key),
     )
     return _receipt(receipt)
 
@@ -120,14 +131,15 @@ async def _undo(
     change_id: str,
     idempotency_key: str,
 ) -> dict[str, Any]:
+    scoped_key = _mcp_idempotency_key(subject, idempotency_key)
     receipt = await memory.undo(
         owner_id=subject,
         change_id=change_id,
         provenance=MemoryProvenance(
             origin_kind="undo",
-            origin_id=f"mcp:{subject}:{idempotency_key}",
+            origin_id=scoped_key,
         ),
-        idempotency_key=f"mcp:{subject}:{idempotency_key}",
+        idempotency_key=scoped_key,
     )
     return _receipt(receipt)
 

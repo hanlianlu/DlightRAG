@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -84,7 +84,7 @@ class VerdictWrite(BaseModel):
         description="One third-person statement, never an instruction.",
     )
     targets: list[int] = Field(
-        default_factory=list,
+        default_factory=list[int],
         description="Numbers of the listed memories this replaces; empty for add.",
     )
     # No length bound here: a quote that is too long or not the owner's is dropped by the host, and
@@ -110,7 +110,9 @@ class ConsolidationVerdict(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    writes: list[VerdictWrite] = Field(default_factory=list, max_length=VERDICT_OPERATION_LIMIT)
+    writes: list[VerdictWrite] = Field(
+        default_factory=list[VerdictWrite], max_length=VERDICT_OPERATION_LIMIT
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,19 +149,30 @@ class PlannedWrite:
 
     @classmethod
     def from_json(cls, value: Any) -> PlannedWrite:
-        if not isinstance(value, dict):
+        if not isinstance(value, Mapping):
             raise ValueError("a planned write is an object")
-        action = str(value["action"])
-        if action not in ("add", "update", "fuse"):
-            raise ValueError("a planned write names add, update or fuse")
+        raw = cast(Mapping[str, Any], value)
+        action = _parse_verdict_action(raw.get("action"))
+        kind = _parse_memory_kind(raw.get("kind"))
+        if "body" not in raw or raw["body"] is None:
+            raise ValueError("a planned write requires a body")
+        raw_targets = raw.get("target_ids")
+        if raw_targets is None:
+            target_ids: tuple[str, ...] = ()
+        elif isinstance(raw_targets, list | tuple):
+            target_ids = tuple(str(item) for item in cast(Sequence[Any], raw_targets))
+        else:
+            raise ValueError("planned write target_ids must be a sequence or null")
+        raw_quote = raw.get("quote")
+        raw_scope = raw.get("scope")
         return cls(
-            action=action,  # type: ignore[arg-type]
-            kind=str(value["kind"]),  # type: ignore[arg-type]
-            body=str(value["body"]),
-            target_ids=tuple(str(item) for item in value.get("target_ids", ())),
-            quote=str(value["quote"]) if value["quote"] is not None else None,
+            action=action,
+            kind=kind,
+            body=str(raw["body"]),
+            target_ids=target_ids,
+            quote=str(raw_quote) if raw_quote is not None else None,
             # A plan stored before scopes existed has no key, and its writes hold everywhere.
-            scope=str(value["scope"]) if value.get("scope") is not None else None,
+            scope=str(raw_scope) if raw_scope is not None else None,
         )
 
 
@@ -312,7 +325,7 @@ class ConsolidationRequest:
     #: Read by ``plan_consolidation`` too, and not stored.
     scopes: tuple[str, ...] = ()
     #: Each numbered handle's existing scope, used to reject invalid cross-scope fuses up front.
-    handle_scopes: Mapping[int, str | None] = field(default_factory=dict)
+    handle_scopes: Mapping[int, str | None] = field(default_factory=dict[int, str | None])
 
 
 _CONTEXT_HEADING = (
@@ -566,6 +579,26 @@ def plan_profile_consolidation(
         scopes=(),
         handle_scopes=handle_scopes,
     )[:PASS_MUTATION_LIMIT]
+
+
+def _parse_verdict_action(raw: object) -> VerdictAction:
+    if raw == "add":
+        return "add"
+    if raw == "update":
+        return "update"
+    if raw == "fuse":
+        return "fuse"
+    raise ValueError("a planned write names add, update or fuse")
+
+
+def _parse_memory_kind(raw: object) -> MemoryKind:
+    if raw == "preference":
+        return "preference"
+    if raw == "fact":
+        return "fact"
+    if raw == "experience":
+        return "experience"
+    raise ValueError("a planned write kind must be preference, fact or experience")
 
 
 def _well_targeted(action: VerdictAction, targets: tuple[str, ...]) -> bool:

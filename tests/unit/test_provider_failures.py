@@ -118,3 +118,108 @@ def test_public_provider_rejection_message_passes_only_sanitized_verdicts() -> N
     assert (
         public_provider_rejection_message("Model provider rejected the request (HTTP 999)") is None
     )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Invalid 'input[3]': expected object",
+        "Invalid max_tokens: must be <= 8192",
+        "Invalid thinking budget_tokens: must be >= 1024",
+        "Prompt violates safety policy",
+        "Invalid context parameter supplied",
+    ],
+)
+def test_ordinary_http_400_mentioning_tokens_or_prompt_is_not_context_overflow(
+    message: str,
+) -> None:
+    from dlightrag.engine.ai.providers.base import is_provider_context_overflow
+
+    exc = _Rejection(message, status_code=400)
+    assert is_provider_context_overflow(exc) is False
+    failure = provider_failure(exc)
+    assert isinstance(failure, ProviderAttemptFailed)
+    assert failure.retryable is False
+
+
+def test_http_400_thinking_budget_rejection_classifies_as_reasoning_rejection() -> None:
+    exc = _Rejection("Invalid thinking budget_tokens: must be >= 1024", status_code=400)
+    failure = _failed_attempt(exc)
+    assert failure.detail == f"{REASONING_CONTROL_REJECTED_MESSAGE} (HTTP 400)"
+
+
+@pytest.mark.parametrize(
+    ("code", "body"),
+    [
+        ("context_length_exceeded", None),
+        ("model_context_window_exceeded", None),
+        (None, {"error": {"code": "context_length_exceeded", "message": "too big"}}),
+        (None, {"error": {"type": "request_too_large"}}),
+    ],
+)
+def test_http_400_with_explicit_overflow_code_classifies_as_context_overflow(
+    code: str | None,
+    body: dict[str, object] | None,
+) -> None:
+    from dlightrag.engine.ai.providers.base import is_provider_context_overflow
+
+    exc = _Rejection("Bad request", status_code=400)
+    if code is not None:
+        exc.code = code  # type: ignore[attr-defined]
+    if body is not None:
+        exc.body = body  # type: ignore[attr-defined]
+    assert is_provider_context_overflow(exc) is True
+    assert isinstance(provider_failure(exc), ProviderContextOverflow)
+
+
+def test_http_413_payload_too_large_keeps_loose_overflow_fallback() -> None:
+    from dlightrag.engine.ai.providers.base import is_provider_context_overflow
+
+    assert is_provider_context_overflow(_Rejection("input entity too large", status_code=413))
+    assert isinstance(
+        provider_failure(_Rejection("prompt payload too large", status_code=413)),
+        ProviderContextOverflow,
+    )
+    assert not is_provider_context_overflow(_Rejection("body rejected", status_code=413))
+
+    # HTTP 413 with terse outer message still inspects structured body text.
+    wrapped_413 = _Rejection("Error code: 413", status_code=413)
+    wrapped_413.body = {"error": {"message": "prompt payload exceeds limit"}}  # type: ignore[attr-defined]
+    assert is_provider_context_overflow(wrapped_413) is True
+    assert isinstance(provider_failure(wrapped_413), ProviderContextOverflow)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "400 invalid_request_error: input length and max_tokens exceed context limit: 195000 + 8192 > 200000",
+        "400 invalid_request_error: request exceeds the context limit",
+        "Input is too long for requested model.",
+        "400 invalid_request_error: input length and max_tokens exceed context limit (thinking budget_tokens included)",
+        "400 invalid_request_error: prompt is too long when reasoning is enabled",
+    ],
+)
+def test_anthropic_bedrock_and_thinking_mentioning_400_overflows_trigger_compaction(
+    message: str,
+) -> None:
+    from dlightrag.engine.ai.providers.base import is_provider_context_overflow
+
+    exc = _Rejection(message, status_code=400)
+    assert is_provider_context_overflow(exc) is True
+    assert isinstance(provider_failure(exc), ProviderContextOverflow)
+
+
+def test_seeded_property_ordinary_400_validation_errors_never_trigger_compaction() -> None:
+    import random
+
+    from dlightrag.engine.ai.providers.base import is_provider_context_overflow
+
+    rng = random.Random(20260410)
+    nouns = ("input", "token", "tokens", "max_tokens", "budget_tokens", "prompt", "context")
+    verbs = ("invalid", "unsupported", "missing", "malformed", "rejected", "violates policy")
+    for idx in range(100):
+        noun = rng.choice(nouns)
+        verb = rng.choice(verbs)
+        exc = _Rejection(f"400 {verb} field '{noun}[{idx}]'", status_code=400)
+        assert is_provider_context_overflow(exc) is False
+        assert isinstance(provider_failure(exc), ProviderAttemptFailed)

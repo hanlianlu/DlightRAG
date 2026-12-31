@@ -60,10 +60,9 @@ class HumanWaitModule:
         return Declared((DeclaredTool(ask_user_declaration(), EVERY_REQUEST),))
 
     def bind(self, pin: HumanWaitPin, shape: Shape, run: RunServices) -> Bound:
-        del run
         if shape.child or not pin.ask_user:
             return Bound({})
-        return Bound({ASK_USER_TOOL: ask_user_tool})
+        return Bound({ASK_USER_TOOL: lambda: ask_user_tool(protected_index=run.protected_index)})
 
 
 __all__ = ["HumanWaitModule", "HumanWaitPin"]

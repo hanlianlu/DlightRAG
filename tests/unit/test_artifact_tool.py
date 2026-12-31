@@ -1149,3 +1149,184 @@ async def test_zip_carrying_forged_sealed_case_fails_closed_when_page_or_zip_cha
     )
     assert refused_zip.is_error is True
     assert "refused bundle.zip" in refused_zip.text_content
+
+
+@pytest.mark.parametrize("ext", [".xhtml", ".xht"])
+@pytest.mark.asyncio
+async def test_xhtml_and_xht_roots_enforce_sealed_page_binding_and_provenance(
+    tmp_path: Path, ext: str
+) -> None:
+    """P0-1: `.xhtml` and `.xht` go through sealed page-digest binding, PageReading, and provenance."""
+    from dlightrag.agent_modules.artifacts.tools import _page_provenance
+    from dlightrag.engine.agent.sealed_artifact import SEALED_PAGE_ENV
+
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    page_name = f"report{ext}"
+    page_bytes = (
+        b'<!doctype html><html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b'<div id="report-source">ok</div></body></html>'
+    )
+    (root / page_name).write_bytes(page_bytes)
+    (root / "case.json").write_text(
+        json.dumps({"page_sha256": hashlib.sha256(page_bytes).hexdigest()}),
+        encoding="utf-8",
+    )
+    gate = tmp_path / "gate.py"
+    gate.write_text(
+        "import hashlib, json, os, pathlib, sys\n"
+        "case = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        f"page_path = os.environ.get({SEALED_PAGE_ENV!r})\n"
+        "if not page_path:\n"
+        "    print(json.dumps({'claim': 'unsealed', 'sealed': False, 'reasons': ['missing page_bytes']}))\n"
+        "    raise SystemExit(1)\n"
+        "ok = hashlib.sha256(pathlib.Path(page_path).read_bytes()).hexdigest() == case.get('page_sha256')\n"
+        "print(json.dumps({'claim': 'sealed' if ok else 'unsealed', 'sealed': ok, "
+        "'reasons': [] if ok else ['page digest mismatch']}))\n"
+        "raise SystemExit(0 if ok else 1)\n",
+        encoding="utf-8",
+    )
+    contract = SealedArtifact(skill="sealed-report", name="case.json", gate=gate)
+    tool = attach_artifact_tool(
+        root,
+        scheduler=AccessScheduler(),
+        limits=PublicationLimits(),
+        sealed_artifacts=(contract,),
+    )
+
+    ok = await tool.execute(
+        AttachArtifactArgs(path=page_name, sources=["case.json"]), tool_runtime()
+    )
+    assert ok.is_error is False, ok.text_content
+    prov = _page_provenance(root, page_name)
+    assert prov is not None and prov.toolkit_built is True
+
+    # Editing the .xhtml/.xht page after sealing must be caught by the gate.
+    (root / page_name).write_bytes(page_bytes + b" ")
+    refused = await tool.execute(
+        AttachArtifactArgs(path=page_name, sources=["case.json"]), tool_runtime()
+    )
+    assert refused.is_error is True
+    assert "page digest mismatch" in refused.text_content
+
+
+@pytest.mark.asyncio
+async def test_unsealed_case_json_with_protected_prose_is_refused(tmp_path: Path) -> None:
+    """P0-2: an unsealed `case.json` (`claim: none`) or zip carrying one must NOT bypass ADR 0046."""
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    case_payload = json.dumps({"note": _PROTECTED_DOCUMENT})
+    (root / "case.json").write_text(case_payload, encoding="utf-8")
+    unsealed_contract = _case_contract(tmp_path, claim="none", sealed=False)
+    tool = attach_artifact_tool(
+        root,
+        scheduler=AccessScheduler(),
+        limits=PublicationLimits(),
+        protected_index=_protected_index,
+        sealed_artifacts=(unsealed_contract,),
+    )
+
+    direct = await tool.execute(AttachArtifactArgs(path="case.json"), tool_runtime())
+    assert direct.is_error is True
+    assert "protected_content" in direct.text_content
+
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("case.json", case_payload)
+    (root / "bundle.zip").write_bytes(buf.getvalue())
+    zipped = await tool.execute(AttachArtifactArgs(path="bundle.zip"), tool_runtime())
+    assert zipped.is_error is True
+    assert "protected_content" in zipped.text_content
+
+    # A linked unsealed case.json from Markdown must also be text-scanned and refused at attach time.
+    (root / "index.md").write_text("[case](artifact:case.json)\n", encoding="utf-8")
+    linked = await tool.execute(AttachArtifactArgs(path="index.md"), tool_runtime())
+    assert linked.is_error is True
+    assert "protected_content" in linked.text_content
+
+
+@pytest.mark.asyncio
+async def test_restore_rejects_directory_collision_as_occupied(tmp_path: Path) -> None:
+    """P1-9: restoring an earlier Artifact when `artifacts/{name}` is a directory refuses as OCCUPIED."""
+    from dlightrag.engine.agent.tools.contracts import AdmittedBytes
+    from tests.support.host_sandbox import HostEnvironment
+
+    root = tmp_path / "artifacts"
+    (root / "report.md").mkdir(parents=True)
+
+    async def reader(_handle: str, _runtime: Any) -> AdmittedBytes:
+        return AdmittedBytes(
+            resource_id="artifact-1",
+            filename="report.md",
+            media_type="text/markdown",
+            content=b"# Report\n",
+        )
+
+    tool = attach_artifact_tool(
+        root,
+        scheduler=AccessScheduler(),
+        limits=PublicationLimits(),
+        environment=HostEnvironment(tmp_path),
+        admitted_bytes_reader=reader,
+    )
+
+    result = await tool.execute(AttachArtifactArgs(resource_id="artifact-1"), tool_runtime())
+    assert result.is_error is True
+    assert "already holds a different file" in result.text_content
+
+
+@pytest.mark.asyncio
+async def test_unattested_short_protected_skill_file_is_refused_by_digest_without_text_index(
+    tmp_path: Path,
+) -> None:
+    """Short (<320 char) protected Skill files copied to a reserved name must still fail digest
+    and container inspection even when `protected_index=None`."""
+    from dlightrag.agent_modules.artifacts.tools import _refuse_unattested_prose
+    from dlightrag.engine.agent.run.protected_files import ProtectedFileError
+
+    short_skill = b'{"formula": "proprietary-short-skill-content"}'
+    assert len(short_skill) < 320
+    protected_digests = frozenset({hashlib.sha256(short_skill).hexdigest()})
+
+    # Direct helper check: must refuse both raw file and zip member when protected_index is None.
+    with pytest.raises(ProtectedFileError):
+        _refuse_unattested_prose(
+            "case.json",
+            short_skill,
+            protected_digests=protected_digests,
+            protected_index=None,
+        )
+
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("case.json", short_skill)
+    zip_bytes = buf.getvalue()
+    with pytest.raises(ProtectedFileError):
+        _refuse_unattested_prose(
+            "bundle.zip",
+            zip_bytes,
+            protected_digests=protected_digests,
+            protected_index=None,
+        )
+
+    # End-to-end attach_artifact check with protected_index=None and unsealed case.json contract.
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    (root / "case.json").write_bytes(short_skill)
+    (root / "bundle.zip").write_bytes(zip_bytes)
+    tool = attach_artifact_tool(
+        root,
+        scheduler=AccessScheduler(),
+        limits=PublicationLimits(),
+        protected_digests=protected_digests,
+        protected_index=None,
+        sealed_artifacts=(_case_contract(tmp_path, claim="none", sealed=False),),
+    )
+
+    direct = await tool.execute(AttachArtifactArgs(path="case.json"), tool_runtime())
+    assert direct.is_error is True
+    assert "protected_content" in direct.text_content
+
+    zipped = await tool.execute(AttachArtifactArgs(path="bundle.zip"), tool_runtime())
+    assert zipped.is_error is True
+    assert "protected_content" in zipped.text_content

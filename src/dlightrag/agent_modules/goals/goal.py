@@ -129,7 +129,7 @@ class Goal:
         if objective is None and max_rounds is None:
             raise GoalError(
                 GOAL_INVALID_OBJECTIVE,
-                "edit needs an objective or a max_rounds; it changes nothing else",
+                "edit needs an objective or a max_goal_rounds; it changes nothing else",
             )
         text = self.objective if objective is None else _objective(objective)
         cap = self.max_rounds if max_rounds is None else _round_cap(max_rounds)
@@ -160,7 +160,7 @@ class Goal:
         if self.rounds_started >= self.max_rounds:
             raise GoalError(
                 GOAL_ROUNDS_EXHAUSTED,
-                f"all {self.max_rounds} rounds have started; raise max_rounds before resuming",
+                f"all {self.max_rounds} rounds have started; raise max_goal_rounds before resuming",
             )
         return replace(
             self, revision=self.revision + 1, phase=GoalPhase.ACTIVE, blocked_reason=None
@@ -244,6 +244,6 @@ def _objective(objective: str) -> str:
 
 
 def _round_cap(max_rounds: int) -> int:
-    if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
-        raise GoalError(GOAL_INVALID_ROUNDS, "max_rounds must be a positive integer")
+    if isinstance(max_rounds, bool) or max_rounds < 1:
+        raise GoalError(GOAL_INVALID_ROUNDS, "max_goal_rounds must be a positive integer")
     return max_rounds

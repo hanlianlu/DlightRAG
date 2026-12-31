@@ -6,12 +6,15 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import NAMESPACE_URL, uuid5
 
 from dlightrag_memory.models import (
+    MemoryKind,
     MemoryOperation,
+    MemoryOperationOutcome,
     MemoryOperationReceipt,
     MemoryOriginKind,
     MemoryRecord,
@@ -86,6 +89,33 @@ class MemoryStore(Protocol):
     async def purge_superseded(self, *, older_than: datetime) -> int: ...
 
 
+@runtime_checkable
+class ConsolidationStore(Protocol):
+    """Optional durable consolidation and fact-listing capabilities on a ``MemoryStore``."""
+
+    async def list_facts(self, *, owner_id: str, limit: int = 40) -> tuple[MemoryRecord, ...]: ...
+
+    async def consolidation_counts(self, *, owner_id: str) -> tuple[int, int]: ...
+
+    async def list_consolidation_records(
+        self, *, owner_id: str, limit: int = 1000
+    ) -> tuple[tuple[MemoryRecord, ...], frozenset[str]]: ...
+
+    async def mark_consolidated(self, *, owner_id: str, memory_ids: Collection[str]) -> int: ...
+
+    async def renew_consolidation_lease(
+        self, *, owner_id: str, holder: str, lease_seconds: float = 300.0
+    ) -> bool: ...
+
+    def consolidation_lock(
+        self,
+        *,
+        owner_id: str,
+        holder: str | None = None,
+        lease_seconds: float = 300.0,
+    ) -> AbstractAsyncContextManager[bool]: ...
+
+
 def operation_change_id(operation: MemoryOperation) -> str:
     return str(
         uuid5(
@@ -130,22 +160,22 @@ def operation_fingerprint(operation: MemoryOperation) -> str:
 def operation_receipt(
     operation: MemoryOperation,
     change_id: str,
-    outcome: str,
+    outcome: MemoryOperationOutcome,
     *,
     memory_ids: tuple[str, ...] = (),
-    kind: str | None = None,
+    kind: MemoryKind | None = None,
     body: str = "",
     supersedes_id: str | None = None,
     target_change_id: str | None = None,
     now: datetime,
 ) -> MemoryOperationReceipt:
-    receipt = MemoryOperationReceipt(
+    return MemoryOperationReceipt(
         change_id=change_id,
         action=operation.action,
-        outcome=outcome,  # type: ignore[arg-type]
+        outcome=outcome,
         memory_ids=memory_ids,
         provenance=operation.provenance,
-        kind=kind,  # type: ignore[arg-type]
+        kind=kind,
         body=body,
         supersedes_id=supersedes_id if supersedes_id is not None else operation.supersedes_id,
         target_change_id=(
@@ -154,7 +184,6 @@ def operation_receipt(
         mutation_scope=operation.mutation_scope,
         created_at=now,
     )
-    return receipt
 
 
 def default_purge_cutoff(days: int = MEMORY_SUPERSEDE_RETENTION_DAYS) -> datetime:
@@ -162,6 +191,7 @@ def default_purge_cutoff(days: int = MEMORY_SUPERSEDE_RETENTION_DAYS) -> datetim
 
 
 __all__ = [
+    "ConsolidationStore",
     "MemoryStore",
     "OperationGuard",
     "default_purge_cutoff",

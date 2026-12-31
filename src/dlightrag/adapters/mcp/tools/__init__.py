@@ -3,4 +3,7 @@
 
 
 def register() -> None:
-    from . import answer_runs, corpus_admin, retrieval  # noqa: F401
+    from . import answer_runs, corpus_admin, retrieval
+
+    # Importing each module registers its @mcp_app.tool handlers on mcp_app.
+    _ = (answer_runs, corpus_admin, retrieval)

@@ -8,14 +8,13 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import (
     AsyncGenerator,
-    AsyncIterator,
     Awaitable,
     Callable,
     Iterator,
     Mapping,
 )
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 from dlightrag.engine.ai.contracts import ApiFamily
 from dlightrag.engine.ai.messages import (
@@ -36,8 +35,10 @@ _OVERFLOW_MESSAGE_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
         r"prompt is too long",
+        r"input is too long",
         r"request_too_large",
         r"exceeds the context window",
+        r"exceeds?\s+(?:the\s+)?context\s+limit",
         r"exceeds (?:the )?(?:model'?s )?maximum context length",
         r"input token count.*exceeds the maximum",
         r"maximum prompt length is \d+",
@@ -152,19 +153,75 @@ def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or current.__context__
 
 
+#: Explicit provider error codes that always indicate a context-window overflow,
+#: even when the outer error message is terse or wrapped by a gateway.
+_OVERFLOW_ERROR_CODES = frozenset(
+    {
+        "context_length_exceeded",
+        "model_context_window_exceeded",
+        "request_too_large",
+    }
+)
+
+
+def _direct_status_code(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    return None
+
+
+def _overflow_body_texts_and_codes(exc: BaseException) -> tuple[list[str], list[str]]:
+    texts: list[str] = []
+    codes: list[str] = []
+    direct_code = getattr(exc, "code", None)
+    if isinstance(direct_code, str) and direct_code.strip():
+        codes.append(direct_code.strip().casefold())
+    body = getattr(exc, "body", None)
+    if isinstance(body, Mapping):
+        body_map = cast(Mapping[str, Any], body)
+        containers: list[Mapping[str, Any]] = [body_map]
+        nested_error = body_map.get("error")
+        if isinstance(nested_error, Mapping):
+            containers.append(cast(Mapping[str, Any], nested_error))
+        for container in containers:
+            for key in ("code", "type"):
+                value = container.get(key)
+                if isinstance(value, str) and value.strip():
+                    codes.append(value.strip().casefold())
+            msg = container.get("message")
+            if isinstance(msg, str) and msg.strip():
+                texts.append(msg)
+    return texts, codes
+
+
 def is_provider_context_overflow(exc: BaseException) -> bool:
     """Return whether one exception chain is a provider context-window rejection.
 
-    Matches both explicit API error surfaces (a ``status_code`` of 400/413
-    on the same object) and provider text in any cause, so OpenAI-compatible,
-    Anthropic, and Gemini-shaped failures classify the same way.
+    On HTTP 400 (and any unstatused error in the chain), matches only explicit
+    overflow message patterns or explicit provider overflow error codes so
+    ordinary validation 400s (e.g. invalid ``input``, ``max_tokens``, or
+    ``budget_tokens``) never trigger compaction. The looser token/prompt keyword
+    fallback applies only to HTTP 413 (Payload Too Large).
     """
     for current in _exception_chain(exc):
         message = str(current)
-        if any(pattern.search(message) for pattern in _OVERFLOW_MESSAGE_PATTERNS):
+        body_texts, codes = _overflow_body_texts_and_codes(current)
+        if any(code in _OVERFLOW_ERROR_CODES for code in codes):
             return True
-        status = getattr(current, "status_code", None)
-        if status in {400, 413} and _overflow_status_message(message):
+        if any(
+            pattern.search(text)
+            for text in (message, *body_texts)
+            for pattern in _OVERFLOW_MESSAGE_PATTERNS
+        ):
+            return True
+        if _direct_status_code(current) == 413 and any(
+            _overflow_status_message(text) for text in (message, *body_texts)
+        ):
             return True
     return False
 
@@ -245,7 +302,7 @@ def usage_mapping(usage: Any) -> dict[str, Any]:
     SDK-internal attributes never leak into usage.
     """
     if isinstance(usage, dict):
-        raw: dict[str, Any] = usage
+        raw = cast(dict[Any, Any], usage)
     else:
         base = getattr(usage, "__dict__", None)
         extra = getattr(usage, "model_extra", None)
@@ -253,8 +310,11 @@ def usage_mapping(usage: Any) -> dict[str, Any]:
             extra = None
         if not base and not extra:
             return {}
-        raw = {**(base or {}), **(extra or {})}
-    return {k: v for k, v in raw.items() if not (isinstance(k, str) and k.startswith("_"))}
+        raw = {
+            **(cast(dict[Any, Any], base) if isinstance(base, dict) else {}),
+            **(cast(dict[Any, Any], extra) if isinstance(extra, dict) else {}),
+        }
+    return {str(k): v for k, v in raw.items() if not (isinstance(k, str) and k.startswith("_"))}
 
 
 def usage_counters(usage: Any) -> dict[str, int] | None:
@@ -268,8 +328,11 @@ def usage_counters(usage: Any) -> dict[str, int] | None:
     counters). Unwrapping here is what keeps that record from being read as if it were the
     provider's counters.
     """
-    if isinstance(usage, Mapping) and isinstance(usage.get("usage_details"), Mapping):
-        return usage_to_dict(usage["usage_details"])
+    if isinstance(usage, Mapping):
+        usage_map = cast(Mapping[str, Any], usage)
+        nested = usage_map.get("usage_details")
+        if isinstance(nested, Mapping):
+            return usage_to_dict(nested)
     return usage_to_dict(usage)
 
 
@@ -512,7 +575,7 @@ def capture_served_model(holder: dict[str, Any] | None, model: object) -> None:
 
 
 @asynccontextmanager
-async def closing_stream[S](stream: S) -> AsyncIterator[S]:
+async def closing_stream[S](stream: S) -> AsyncGenerator[S]:
     """Close one SDK response stream however its consumer leaves it.
 
     The OpenAI, Anthropic and Gemini SDK streams release their HTTP response only
@@ -553,6 +616,7 @@ class CompletionOutput(str):
     usage_details: dict[str, int] | None
     cost_details: dict[str, float] | None
     stop_reason: ToolStopReason | None
+    reasoning: str
 
     def __new__(
         cls,
@@ -561,11 +625,13 @@ class CompletionOutput(str):
         usage_details: dict[str, int] | None = None,
         cost_details: dict[str, float] | None = None,
         stop_reason: ToolStopReason | None = None,
+        reasoning: str = "",
     ) -> CompletionOutput:
         value = str.__new__(cls, text)
         value.usage_details = usage_details
         value.cost_details = cost_details
         value.stop_reason = stop_reason
+        value.reasoning = reasoning
         return value
 
 
@@ -614,7 +680,6 @@ class CompletionProvider(ABC):
         self._timeout = timeout
         self._max_retries = max_retries
         self._request_headers = dict(request_headers or {})
-        self.last_reasoning: str = ""
 
     @abstractmethod
     async def complete(

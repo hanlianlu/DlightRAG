@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from dlightrag.agent_modules.goals.goal_service import GoalService
     from dlightrag.application.access.control import AccessControl
     from dlightrag.application.agent_accounts import AgentAccounts
+    from dlightrag.application.answer.capabilities import AnswerCapabilityCoordinator
+    from dlightrag.application.answer.model_runtime import AnswerModelRuntime
     from dlightrag.application.answer.service import Answers
     from dlightrag.application.connections.service import Connections
     from dlightrag.application.corpus_admin.mutations import CorpusMutationService
@@ -30,11 +32,8 @@ if TYPE_CHECKING:
     from dlightrag.application.live_browser.service import LiveBrowserService
     from dlightrag.application.memory.service import MemoryService
     from dlightrag.application.model_catalogue.service import ModelCatalogueAdmin
-    from dlightrag.application.model_connections.apply import ApplyResult, ModelsApplier
-    from dlightrag.application.model_connections.document import ModelsDocument
     from dlightrag.application.model_connections.publication import ModelBindingsAdmin
     from dlightrag.application.model_connections.registry import ModelBindingsRegistry
-    from dlightrag.application.model_connections.secret import ConnectionSecret
     from dlightrag.application.model_connections.seed import ModelSeed
     from dlightrag.application.model_connections.service import ModelConnections
     from dlightrag.application.notices.push import PushService
@@ -100,22 +99,65 @@ class RunStoreLifecycle(Protocol):
     async def initialize(self, *, validate_only: bool = False) -> None: ...
 
 
+class AsyncClosable(Protocol):
+    """A process collaborator closed asynchronously during Application shutdown."""
+
+    async def aclose(self) -> None: ...
+
+
+class WorkspacePoolLifecycle(Protocol):
+    """The workspace pool lifecycle surface used by Application startup and shutdown."""
+
+    async def acquire(self, workspace_id: str) -> Any: ...
+
+    async def aclose(self) -> None: ...
+
+
+class MemoryStoreLifecycle(Protocol):
+    """The Memory store schema startup checks owned by Application."""
+
+    async def initialize(self) -> None: ...
+
+    async def verify(self) -> None: ...
+
+
+class RunCoordinatorLifecycle(Protocol):
+    """The Run coordinator lifecycle controls owned by Application."""
+
+    async def start(self) -> None: ...
+
+    def accept_only(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
+
+class CancellationListenerLifecycle(Protocol):
+    """The Run cancellation listener lifecycle controls owned by Application."""
+
+    @property
+    def ready(self) -> asyncio.Event: ...
+
+    async def start(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
-class _ApplicationComponents:
+class ApplicationComponents:
     """Every injected collaborator one Application owns before startup."""
 
     health: ApplicationHealth
-    capabilities: Any
-    pool: Any
-    models: Any
+    capabilities: AnswerCapabilityCoordinator
+    pool: WorkspacePoolLifecycle
+    models: AnswerModelRuntime
     #: The model functions every workspace's LightRAG is handed, and the clients behind them.
-    lightrag_models: Any
+    lightrag_models: AsyncClosable
     #: The embedding clients LightRAG's workspaces and Memory lease; closed after both.
-    embedding_clients: Any
+    embedding_clients: AsyncClosable
     run_store: RunStoreLifecycle
-    web_store: Any
-    coordinator: Any
-    cancellation_listener: Any
+    web_store: RunStoreLifecycle
+    coordinator: RunCoordinatorLifecycle
+    cancellation_listener: CancellationListenerLifecycle
     validate_active_runs: Callable[[], Awaitable[None]]
     corpora: CorpusAdmin
     access_control: AccessControl
@@ -125,7 +167,7 @@ class _ApplicationComponents:
     runs: RunService
     answers: Answers
     memory: MemoryService
-    memory_store: Any
+    memory_store: MemoryStoreLifecycle
     web_conversations: WebConversationService
     agent_accounts: AgentAccounts
     #: The Session goal's durable service; the harness projects it to clients without reading
@@ -152,8 +194,6 @@ class _ApplicationComponents:
     #: What an administrator does with the Model Bindings, and the process's reading of them.
     model_bindings: ModelBindingsAdmin | None = None
     model_bindings_registry: ModelBindingsRegistry | None = None
-    #: Applies a document of Connections and Model Bindings, as `dlightrag-models apply` does.
-    model_applier: ModelsApplier | None = None
     #: The first-start seed a writer applies when it finds no Model Bindings head.
     model_seed: ModelSeed | None = None
     corpus_mutations: CorpusMutationService | None = None
@@ -192,7 +232,7 @@ class Application:
     def __init__(
         self,
         config: DlightragConfig,
-        components: _ApplicationComponents,
+        components: ApplicationComponents,
         *,
         web_enabled: bool = False,
     ) -> None:
@@ -301,19 +341,8 @@ class Application:
             raise RuntimeError("Model Bindings are unavailable")
         return service
 
-    async def apply_models(
-        self, document: ModelsDocument, secrets: Mapping[str, ConnectionSecret], *, actor: str
-    ) -> ApplyResult:
-        """Apply a document of Connections and Model Bindings in a process that serves nothing
-        (`dlightrag-models apply`)."""
-        applier = self._open().model_applier
-        if applier is None:
-            raise RuntimeError("Model configuration is unavailable")
-        async with self._model_configuration():
-            return await applier.apply(document, secrets, actor=actor)
-
     @asynccontextmanager
-    async def accepting(self) -> AsyncIterator[WebConversationService]:
+    async def accepting(self) -> AsyncGenerator[WebConversationService]:
         """The browser conversations in a process that serves nothing, an operator's script: a turn is accepted into the store
         the deployment shares, and the deployment's own worker runs it."""
         components = self._open()
@@ -322,7 +351,7 @@ class Application:
             yield components.web_conversations
 
     @asynccontextmanager
-    async def _model_configuration(self) -> AsyncIterator[None]:
+    async def _model_configuration(self) -> AsyncGenerator[None]:
         "The stored model configuration read by a process that serves nothing: only that is started, and closed again."
         components = self._open()
         catalogue, connections = components.model_catalogue, components.model_connections
@@ -335,8 +364,10 @@ class Application:
             await registry.start()
             yield
         finally:
-            await registry.aclose()
-            await catalogue.aclose()
+            try:
+                await registry.aclose()
+            finally:
+                await catalogue.aclose()
 
     @property
     def corpora(self) -> CorpusAdmin:
@@ -400,7 +431,7 @@ class Application:
             raise RuntimeError("Web Push is unavailable")
         return service
 
-    def _open(self) -> _ApplicationComponents:
+    def _open(self) -> ApplicationComponents:
         if self._closed:
             raise ApplicationClosedError()
         return self._components

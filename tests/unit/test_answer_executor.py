@@ -1018,14 +1018,20 @@ def test_a_resume_under_rotated_database_credentials_mints_the_same_handles(
     identity = new_resource_identity()
     resources = [ResourceInput(url="https://example.com/report")]
 
-    handles = [
-        _compose(config)
-        .coordinator._executors["answer"]
-        ._resources.build_resource_context(resources, resource_identity=identity)
-        .manifest()[0]
-        .resource_id
-        for config in (test_config, rotated)
-    ]
+    from dlightrag.application.answer.execution.executor import AnswerExecutor
+    from dlightrag.engine.runtime.coordinator import RunCoordinator
+
+    handles: list[str] = []
+    for config in (test_config, rotated):
+        coordinator = _compose(config).coordinator
+        assert isinstance(coordinator, RunCoordinator)
+        executor = coordinator._executors["answer"]
+        assert isinstance(executor, AnswerExecutor)
+        handles.append(
+            executor._resources.build_resource_context(resources, resource_identity=identity)
+            .manifest()[0]
+            .resource_id
+        )
 
     assert handles[0] == handles[1]
 
@@ -2864,11 +2870,15 @@ async def test_a_completed_goal_archives_its_workspace_as_a_resource(
         epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
     )
 
+    async def written_by(*, owner_id: str, session_id: str, run_id: str) -> Any:
+        del owner_id, session_id
+        return SimpleNamespace(phase=GoalPhase.COMPLETE) if run_id == "run-goal" else None
+
     await archive_completed_goal(
         session=session,
         bound=bound,
         session_id="session-1",
-        goal_service=cast(Any, SimpleNamespace(get=get)),
+        goal_service=cast(Any, SimpleNamespace(get=get, written_by=written_by)),
     )
 
     (publication,) = session.pending_publications
@@ -2910,13 +2920,17 @@ async def test_a_completed_goal_archive_leaves_out_a_skill_document_and_says_whi
         (workspace / name).write_bytes(content)
     session = run_session(run_id="run-goal")
 
+    async def written_by(*, owner_id: str, session_id: str, run_id: str) -> Any:
+        del owner_id, session_id
+        return SimpleNamespace(phase=GoalPhase.COMPLETE) if run_id == "run-goal" else None
+
     await archive_completed_goal(
         session=session,
         bound=RunAgentspace(
             epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
         ),
         session_id="session-1",
-        goal_service=cast(Any, SimpleNamespace(get=get)),
+        goal_service=cast(Any, SimpleNamespace(get=get, written_by=written_by)),
         protected_digests=frozenset({hashlib.sha256(document).hexdigest()}),
         protected_index=lambda: ProtectedTextIndex.build([("card", "gate.md", document)]),
     )
@@ -2961,13 +2975,48 @@ async def test_an_active_goal_archives_nothing(tmp_path: Any) -> None:
     (workspace / "model.py").write_text("model")
     session = run_session(run_id="run-goal")
 
+    async def written_by(*, owner_id: str, session_id: str, run_id: str) -> Any:
+        del owner_id, session_id, run_id
+        return SimpleNamespace(phase=GoalPhase.ACTIVE)
+
     await archive_completed_goal(
         session=session,
         bound=RunAgentspace(
             epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
         ),
         session_id="session-1",
-        goal_service=cast(Any, SimpleNamespace(get=get)),
+        goal_service=cast(Any, SimpleNamespace(get=get, written_by=written_by)),
+    )
+
+    assert session.pending_publications == []
+
+
+async def test_a_followup_run_after_goal_completion_does_not_rearchive(tmp_path: Any) -> None:
+    from types import SimpleNamespace
+
+    from dlightrag.agent_modules.goals.goal import GoalPhase
+    from dlightrag.engine.agent.run.agentspace import RunAgentspace
+
+    async def get(*, owner_id: str, session_id: str) -> Any:
+        del owner_id, session_id
+        return SimpleNamespace(phase=GoalPhase.COMPLETE)
+
+    async def written_by(*, owner_id: str, session_id: str, run_id: str) -> Any:
+        del owner_id, session_id, run_id
+        return None
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "model.py").write_text("model")
+    session = run_session(run_id="run-followup")
+
+    await archive_completed_goal(
+        session=session,
+        bound=RunAgentspace(
+            epoch=1, workspace=workspace, spill_dir=tmp_path / "spill", environment=MagicMock()
+        ),
+        session_id="session-1",
+        goal_service=cast(Any, SimpleNamespace(get=get, written_by=written_by)),
     )
 
     assert session.pending_publications == []

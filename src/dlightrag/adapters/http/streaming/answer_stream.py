@@ -26,7 +26,7 @@ import contextlib
 import inspect
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from fastapi import Request
 
@@ -76,6 +76,11 @@ def sse_frame(*, sequence: int, event_type: str, payload: Any) -> str:
     return f"id: {sequence}\nevent: {event_type}\ndata: {data}\n\n"
 
 
+@runtime_checkable
+class _AsyncClosable(Protocol):
+    async def aclose(self) -> Any: ...
+
+
 async def follow_frames[T](
     events: AsyncIterator[T], render: EventRenderer[T]
 ) -> AsyncGenerator[str]:
@@ -108,8 +113,9 @@ async def follow_frames[T](
             # A cancelled child is returned as a value; cancellation of this
             # enclosing subscriber still propagates instead of being swallowed.
             await asyncio.gather(pending, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            await events.aclose()  # pyright: ignore[reportAttributeAccessIssue]
+        if isinstance(events, _AsyncClosable):
+            with contextlib.suppress(Exception):
+                await events.aclose()
 
 
 __all__ = [

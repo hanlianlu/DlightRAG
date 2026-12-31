@@ -96,20 +96,113 @@ async def test_search_tool_forwards_structured_parameters_when_host_accepts_them
     assert captured[0]["ll_keywords"] == ("Q4",)
 
 
-async def test_search_tool_stays_compatible_with_one_argument_retrieve_callback() -> None:
+async def test_search_tool_never_silently_drops_structured_parameters() -> None:
     seen: list[str] = []
 
-    async def legacy_retrieve(query: str) -> RetrievalResult:
+    async def bare_retrieve(query: str) -> RetrievalResult:
         seen.append(query)
         return RetrievalResult(trace={"workspaces": ["default"]})
 
-    tool = knowledge_base_search_tool(retrieve=legacy_retrieve, evidence=EvidenceLedger(), trace={})
-    await tool.execute(
-        SearchInput(query="hello", workspaces=("default",), hl_keywords=("greeting",)),
-        recording_tool_runtime([]),
+    tool = knowledge_base_search_tool(
+        retrieve=bare_retrieve,  # type: ignore[arg-type]
+        evidence=EvidenceLedger(),
+        trace={},
     )
-
+    # Query-only calls still work cleanly.
+    plain = await tool.execute(SearchInput(query="hello"), recording_tool_runtime([]))
+    assert not plain.is_error
     assert seen == ["hello"]
+
+    # Passing structured parameters to a callback that does not accept them fails loudly instead
+    # of silently dropping the filter/workspace constraint.
+    with pytest.raises(RuntimeError, match="knowledge-base search failed"):
+        await tool.execute(
+            SearchInput(query="hello", workspaces=("default",), hl_keywords=("greeting",)),
+            recording_tool_runtime([]),
+        )
+
+
+async def test_read_corpus_passage_waits_for_in_source_order_before_reading_ledger() -> None:
+    from dataclasses import replace
+
+    from tests.support.tool_helpers import tool_runtime
+
+    ledger = EvidenceLedger()
+    ordered: list[str] = []
+
+    async def settle_earlier_search() -> None:
+        ordered.append("in_source_order")
+        ledger.add(
+            corpus_evidence(
+                {
+                    "chunks": [
+                        {
+                            "chunk_id": "chunk-10",
+                            "reference_id": "1",
+                            "file_path": "/docs/report.pdf",
+                            "full_doc_id": "doc-1",
+                            "content": "Seed chunk",
+                            "_workspace": "finance",
+                        }
+                    ],
+                    "entities": [],
+                    "relationships": [],
+                }
+            )
+        )
+
+    async def reader(**kwargs: Any) -> RetrievalResult:
+        ordered.append(f"read:{kwargs['chunk_id']}")
+        return RetrievalResult(
+            contexts={
+                "chunks": [
+                    {
+                        "chunk_id": "chunk-11",
+                        "reference_id": "1",
+                        "file_path": "/docs/report.pdf",
+                        "full_doc_id": "doc-1",
+                        "content": "Neighbor",
+                        "_workspace": "finance",
+                    }
+                ],
+                "entities": [],
+                "relationships": [],
+            }
+        )
+
+    tool = read_corpus_passage_tool(read_passage=reader, evidence=ledger, trace={})
+    runtime = replace(
+        tool_runtime(tool_name="read_corpus_passage"), _in_source_order=settle_earlier_search
+    )
+    result = await tool.execute(ReadCorpusPassageInput(citation="[1-1]", window=1), runtime)
+
+    assert not result.is_error
+    assert ordered == ["in_source_order", "read:chunk-10"]
+
+
+async def test_corpus_module_omits_read_corpus_passage_when_unsupported() -> None:
+    from dlightrag.engine.agent.run.contract import Door
+
+    module = CorpusModule(passage_reading=False)
+    admitted = await module.admit(
+        Door(
+            owner_id="u",
+            caller=None,
+            person_started=True,
+            web_search=False,
+            model_guidance="",
+            egress="open",
+        )
+    )
+    assert admitted.pin is not None
+    declared = module.declare(admitted.pin, Shape(held=frozenset({"corpus"})))
+    assert [t.declaration.name for t in declared.tools] == [
+        knowledge_base_search_declaration().name
+    ]
+
+    run = run_services(hosts=Hosts.of(CorpusHost(AsyncMock())))
+    bound = module.bind(admitted.pin, Shape(held=frozenset({"corpus"})), run)
+    assert set(bound.tools) == {"search_knowledge_base"}
 
 
 def test_read_corpus_passage_input_validation() -> None:

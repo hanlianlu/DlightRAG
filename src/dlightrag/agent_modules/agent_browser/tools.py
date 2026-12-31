@@ -855,7 +855,9 @@ class _Call:
                 # (e.g. an authenticated dashboard or popup tab). Capture the current active
                 # page observation instead so the model sees where the human left the browser.
                 substituted_snapshot = True
-                result = await self._acting(lambda p: p.snapshot(), action="snapshot")
+                result = await self._acting(
+                    lambda p: p.snapshot(), action="snapshot", apply_dialog=False
+                )
             else:
                 result = await self._act()
         except AgentBrowserError as exc:
@@ -995,11 +997,12 @@ class _Call:
         *,
         open_page: bool = False,
         headed: bool = False,
+        apply_dialog: bool = True,
     ) -> T:
         """Run ``call`` on this Session's page, with this call's verdict for its dialogs."""
 
         async def with_verdict(page: AgentPage) -> T:
-            await page.answer_dialogs(self._request.dialog)
+            await page.answer_dialogs(self._request.dialog if apply_dialog else None)
             return await call(page)
 
         return await self._host.browser.with_page(
@@ -1013,10 +1016,13 @@ class _Call:
         open_page: bool = False,
         headed: bool = False,
         action: str | None = None,
+        apply_dialog: bool = True,
     ) -> ToolResult:
         """A call that answers with the page and its snapshot."""
         return await self._reported(
-            await self._on_page(call, open_page=open_page, headed=headed),
+            await self._on_page(
+                call, open_page=open_page, headed=headed, apply_dialog=apply_dialog
+            ),
             action=action,
         )
 
@@ -1345,17 +1351,25 @@ class _Call:
                 # A command that held the workspace while this waited may have latched it.
                 if blocked := agentspace_integrity_refusal(environment):
                     return blocked
-                if environment.stat_kind(path) != "file":
+                try:
+                    if environment.stat_kind(path) != "file":
+                        return ToolResult.text(
+                            UPLOAD_NOT_FILE.format(path=escape_path(name)), is_error=True
+                        )
+                    # A file is measured before it is read, so one that is too big is never loaded.
+                    total += path.stat().st_size
+                    if total > _MAX_UPLOAD_MIB * 1024 * 1024:
+                        return ToolResult.text(
+                            UPLOAD_TOO_BIG.format(limit=_MAX_UPLOAD_MIB), is_error=True
+                        )
+                    content = environment.read_bytes(path)
+                except PathRejected as exc:
+                    return ToolResult.text(str(exc), is_error=True)
+                except OSError as exc:
                     return ToolResult.text(
-                        UPLOAD_NOT_FILE.format(path=escape_path(name)), is_error=True
+                        f"Cannot upload {escape_path(name)}: {exc.strerror or 'the file could not be read'}.",
+                        is_error=True,
                     )
-                # A file is measured before it is read, so one that is too big is never loaded.
-                total += path.stat().st_size
-                if total > _MAX_UPLOAD_MIB * 1024 * 1024:
-                    return ToolResult.text(
-                        UPLOAD_TOO_BIG.format(limit=_MAX_UPLOAD_MIB), is_error=True
-                    )
-                content = environment.read_bytes(path)
             guessed = mimetypes.guess_type(path.name)[0]
             # The bytes checked are the bytes sent, by the gate an Artifact passes (ADR 0046); the
             # index is built on first use, so it runs off the loop.
@@ -1435,7 +1449,7 @@ class _Call:
 
     async def _admit_downloads(self, events: PageEvents) -> list[str]:
         """Admit what the pages downloaded as Resources of this call, one note for each."""
-        notes = []
+        notes: list[str] = []
         for index, file in enumerate(events.downloads):
             filename = browser_download_filename(file.suggested_filename)
             media_type = browser_download_media_type(filename, file.content)

@@ -268,6 +268,7 @@ __all__ = [
     "FlagHost",
     "RunFlags",
     "UnavailableFlags",
+    "bends_text",
     "fire_goal_id",
     "fire_of_goal",
     "fire_of_round",
@@ -276,4 +277,5 @@ __all__ = [
     "flag_pinned",
     "flag_tools",
     "one_line",
+    "plain_script",
 ]

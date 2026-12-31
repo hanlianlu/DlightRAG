@@ -1401,7 +1401,7 @@ class TestAnthropicProvider:
                 model_kwargs={"thinking": {"type": "enabled", "budget_tokens": 1024}},
             )
         assert result == "answer"
-        assert cast(Any, p).last_reasoning == "let me think"
+        assert result.reasoning == "let me think"
         assert result.usage_details == {
             "input_tokens": 10,
             "output_tokens": 5,
@@ -3730,3 +3730,160 @@ def test_openrouter_explicit_cache_keeps_tool_and_tool_call_messages_wire_compat
     assert full_kwargs["extra_body"]["cache_control"] == {"type": "ephemeral"}
     assert isinstance(full_kwargs["messages"][3]["content"], str)
     assert isinstance(full_kwargs["messages"][6]["content"], str)
+
+
+@pytest.mark.asyncio
+async def test_response_stream_ignores_unknown_benign_sse_events(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """New/benign SSE event types added by providers must not abort a live Responses stream."""
+    import logging
+
+    p = get_provider("openai", api_key="test-key", api_family="response")
+    message = SimpleNamespace(
+        id="msg-1",
+        type="message",
+        status="completed",
+        role="assistant",
+        content=[SimpleNamespace(type="output_text", text="ok")],
+    )
+    response = SimpleNamespace(
+        status="completed",
+        output=[message],
+        usage=SimpleNamespace(input_tokens=2, output_tokens=1),
+    )
+    stream = _ResponseEventStream(
+        [
+            _response_event("response.keepalive"),
+            _response_event("response.output_text.delta", delta="ok"),
+            _response_event("response.future_progress.update", percent=50),
+            _response_event("response.output_item.done", output_index=0, item=message),
+            _response_event("response.completed", response=response),
+        ]
+    )
+    with (
+        caplog.at_level(logging.DEBUG, logger="dlightrag.engine.ai.providers.openai_response"),
+        patch.object(p, "_get_client") as mock_client,
+    ):
+        mock_client.return_value.responses.create = AsyncMock(return_value=stream)
+        tokens = [token async for token in p.stream([{"role": "user", "content": "hi"}], "gpt-5.4")]
+
+    assert tokens == ["ok"]
+    assert "response.keepalive" in caplog.text
+    assert "response.future_progress.update" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("events", "expect_retryable"),
+    [
+        ([], True),
+        ([_response_event("error", code="server_error", message="upstream boom")], True),
+        ([_response_event("error", code="rate_limit_exceeded", message="slow down")], True),
+        ([_response_event("error", code=None, message="stream dropped")], True),
+        (
+            [
+                _response_event(
+                    "response.failed",
+                    response=SimpleNamespace(
+                        status="failed",
+                        error=SimpleNamespace(code="server_error"),
+                        output=[],
+                        usage=None,
+                    ),
+                )
+            ],
+            True,
+        ),
+        (
+            [
+                _response_event(
+                    "response.failed",
+                    response=SimpleNamespace(
+                        status="failed",
+                        error=None,
+                        output=[],
+                        usage=None,
+                    ),
+                )
+            ],
+            True,
+        ),
+        ([_response_event("error", code="invalid_prompt", message="bad prompt")], False),
+        (
+            [
+                _response_event(
+                    "response.failed",
+                    response=SimpleNamespace(
+                        status="failed",
+                        error=SimpleNamespace(code="invalid_prompt"),
+                        output=[],
+                        usage=None,
+                    ),
+                )
+            ],
+            False,
+        ),
+    ],
+)
+async def test_response_stream_classifies_transient_vs_client_errors(
+    events: list[SimpleNamespace], expect_retryable: bool
+) -> None:
+    from dlightrag.engine.ai.providers.openai_response import ResponseUnavailableError
+    from dlightrag.engine.dependencies import (
+        ProviderUnavailableError,
+        classify_transient_dependency,
+    )
+
+    p = get_provider("openai", api_key="test-key", api_family="response")
+    stream = _ResponseEventStream(events)
+    with patch.object(p, "_get_client") as mock_client:
+        mock_client.return_value.responses.create = AsyncMock(return_value=stream)
+        with pytest.raises(ResponseStatusError) as exc_info:
+            _ = [token async for token in p.stream([{"role": "user", "content": "hi"}], "gpt-5.4")]
+
+    exc = exc_info.value
+    assert isinstance(exc, ResponseUnavailableError) is expect_retryable
+    assert isinstance(exc, ProviderUnavailableError) is expect_retryable
+    assert classify_transient_dependency(exc, component_hint="providers") == (
+        "providers" if expect_retryable else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_complete_calls_return_isolated_reasoning_without_shared_provider_state() -> (
+    None
+):
+    p = get_provider("openai", api_key="test-key")
+    assert not hasattr(p, "last_reasoning")
+
+    first_ready = asyncio.Event()
+    second_done = asyncio.Event()
+
+    async def fake_create(**kwargs: Any) -> SimpleNamespace:
+        tag = kwargs["messages"][0]["content"]
+        if tag == "first":
+            first_ready.set()
+            await second_done.wait()
+            msg = SimpleNamespace(content="ans-1", model_extra={"reasoning_content": "thought-1"})
+        else:
+            await first_ready.wait()
+            msg = SimpleNamespace(content="ans-2", model_extra={"reasoning_content": "thought-2"})
+            second_done.set()
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+            usage=None,
+        )
+
+    with patch.object(p, "_client_for") as mock_client:
+        mock_client.return_value.chat.completions.create = AsyncMock(side_effect=fake_create)
+        out1, out2 = await asyncio.gather(
+            p.complete([{"role": "user", "content": "first"}], "deepseek-reasoner"),
+            p.complete([{"role": "user", "content": "second"}], "deepseek-reasoner"),
+        )
+
+    assert out1 == "ans-1"
+    assert out1.reasoning == "thought-1"
+    assert out2 == "ans-2"
+    assert out2.reasoning == "thought-2"
+    assert not hasattr(p, "last_reasoning")

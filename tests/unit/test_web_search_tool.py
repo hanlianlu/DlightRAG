@@ -56,3 +56,46 @@ async def test_searches_that_add_nothing_say_so_after_a_streak_and_a_find_resets
     assert "added nothing new" not in await call()
     new_chunks["value"] = 0
     assert "added nothing new" not in await call()
+
+
+async def test_web_search_initializes_cost_trace_and_drops_malformed_hit_urls() -> None:
+    """P1-13: empty trace does not KeyError, and one malformed URL drops only that hit."""
+    from types import SimpleNamespace
+
+    from dlightrag.agent_modules.web_search.tools import _search_open_web, web_evidence
+    from dlightrag.engine.evidence.ledger import EvidenceLedger
+    from dlightrag.engine.evidence.model import PassageItem
+    from dlightrag.engine.web_sources.contracts import WebSearchHit
+
+    good_hit = WebSearchHit(url="https://example.org/ok", title="OK", text="Valid excerpt.")
+    bad_hit = WebSearchHit(url="https://example.org:badport/x", title="Bad", text="Bad excerpt.")
+    admission = web_evidence([bad_hit, good_hit])
+    assert len(admission.items) == 1
+    assert isinstance(admission.items[0], PassageItem)
+    assert admission.items[0].text == "Valid excerpt."
+
+    async def search(_request: Any) -> Any:
+        return SimpleNamespace(
+            hits=[bad_hit, good_hit],
+            cost_dollars=0.025,
+            provider="stub",
+            degradation=None,
+            dropped_results=0,
+        )
+
+    async def in_source_order() -> None:
+        return None
+
+    trace: dict[str, Any] = {}
+    result = await _search_open_web(
+        cast(Any, search),
+        cast(Any, SimpleNamespace()),
+        EvidenceLedger(),
+        trace,
+        None,
+        cast(Any, SimpleNamespace(in_source_order=in_source_order)),
+        browser_available=False,
+    )
+    assert not result.is_error
+    assert trace["web_search_cost_dollars"] == pytest.approx(0.025)
+    assert "added 1 new passages" in result.text_content

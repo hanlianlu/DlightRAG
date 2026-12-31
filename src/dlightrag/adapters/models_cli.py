@@ -18,10 +18,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from dlightrag._compose import _compose
+from dlightrag._compose import model_applier_session
 from dlightrag.adapters.postgres.core._pool import pg_pool
 from dlightrag.adapters.postgres.model_bindings import PGModelBindingsStore
-from dlightrag.application.application import Application
 from dlightrag.application.config.loading import get_config, load_config, set_config
 from dlightrag.application.config.sections import DlightragConfig
 from dlightrag.application.errors import ApplicationError
@@ -137,9 +136,8 @@ async def run_apply(config: DlightragConfig, *, document_text: str, keys_text: s
     secrets = parse_secrets(load_mapping(keys_text, what="the keys on standard input"))
     pg_pool.bind(config)
     try:
-        return await Application(config, _compose(config)).apply_models(
-            document, secrets, actor=ACTOR
-        )
+        async with model_applier_session(config) as applier:
+            return await applier.apply(document, secrets, actor=ACTOR)
     finally:
         await pg_pool.close()
 

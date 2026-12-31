@@ -25,14 +25,14 @@ from pydantic import AnyHttpUrl, SecretStr
 from dlightrag.application.connections.client_metadata import CLIENT_NAME, client_metadata_url
 from dlightrag.application.connections.models import ConnectionsError, OAuthResult
 from dlightrag.application.connections.policy import ConnectionPolicy, StatedHeaders
-from dlightrag.engine.network_admission import _normalize_host_patterns, _resolve_public_target
+from dlightrag.engine.network_admission import normalize_host_patterns, resolve_public_target
 
 from .personal_http import (
-    _PRIVATE_SESSION,
+    PRIVATE_SESSION,
+    AdmittedTransport,
     PersonalMcpClient,
-    _AdmittedTransport,
-    _protect_sdk_logs,
     oauth_failure_category,
+    protect_sdk_logs,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,7 +93,6 @@ class PersonalOAuthClient:
         self, *, transport_factory: Callable[[], httpx2.AsyncBaseTransport] | None = None
     ) -> None:
         self._mcp = PersonalMcpClient(transport_factory=transport_factory)
-        self._transport_factory = self._mcp._transport_factory
 
     async def refresh(
         self,
@@ -109,8 +108,8 @@ class PersonalOAuthClient:
         The host holds a fenced Grant lease and re-gates the effect afterward.
         No failed refresh may enter SDK discovery, registration or consent.
         """
-        _protect_sdk_logs()
-        token = _PRIVATE_SESSION.set(True)
+        protect_sdk_logs()
+        token = PRIVATE_SESSION.set(True)
         flow = None
         try:
             raw = json.loads(credentials.get_secret_value())
@@ -141,7 +140,8 @@ class PersonalOAuthClient:
             provider.context.oauth_metadata = metadata
             if raw.get("resource_metadata"):
                 resource = ProtectedResourceMetadata.model_validate(raw["resource_metadata"])
-                await provider._validate_resource_match(resource)
+                # OAuthClientProvider offers no public resource-match check for pre-loaded metadata.
+                await provider._validate_resource_match(resource)  # pyright: ignore[reportPrivateUsage]
                 provider.context.protected_resource_metadata = resource
             provider.context.token_expiry_time = raw["expires_at"]
             original = httpx2.Request(
@@ -152,8 +152,8 @@ class PersonalOAuthClient:
             async with (
                 asyncio.timeout(policy.discovery_timeout),
                 httpx2.AsyncClient(
-                    transport=_AdmittedTransport(
-                        endpoint, None, policy, self._transport_factory(), oauth=True
+                    transport=AdmittedTransport(
+                        endpoint, None, policy, self._mcp.create_transport(), oauth=True
                     ),
                     trust_env=False,
                     follow_redirects=False,
@@ -188,7 +188,7 @@ class PersonalOAuthClient:
         finally:
             if flow is not None:
                 await flow.aclose()
-            _PRIVATE_SESSION.reset(token)
+            PRIVATE_SESSION.reset(token)
 
     async def authorize(
         self,
@@ -226,8 +226,8 @@ class PersonalOAuthClient:
                 raise ConnectionsError("Authorization target rejected")
             target = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
             async with asyncio.timeout(policy.connect_timeout):
-                await _resolve_public_target(
-                    target, allow_private_hosts=_normalize_host_patterns(policy.allow_private_hosts)
+                await resolve_public_target(
+                    target, allow_private_hosts=normalize_host_patterns(policy.allow_private_hosts)
                 )
             redactions.append(query["state"][0])
             storage.consented_scopes = set(query.get("scope", [""])[0].split())

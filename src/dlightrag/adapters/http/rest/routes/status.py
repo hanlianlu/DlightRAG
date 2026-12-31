@@ -7,14 +7,14 @@ PostgreSQL, so an unauthenticated poll loop cannot turn it into database load.
 the database/corpus probe; this transport imports no storage implementation.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol, cast
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from dlightrag.adapters.http.application import get_application
-from dlightrag.application.config.sections import ServiceRole
+from dlightrag.application.config.sections import DlightragConfig, ServiceRole
+from dlightrag.application.errors import ApplicationClosedError
 from dlightrag.application.health import ApplicationHealth, ModelsState
 
 router = APIRouter()
@@ -106,8 +106,25 @@ class ReadinessResponse(_StatusModel):
     detail: str | None = None
 
 
+class _StatusApplication(Protocol):
+    """Narrow view of the bound Application consumed by liveness/readiness probes."""
+
+    @property
+    def config(self) -> DlightragConfig: ...
+
+    @property
+    def health(self) -> ApplicationHealth: ...
+
+
+def _status_application(request: Request) -> _StatusApplication:
+    application = getattr(request.app.state, "application", None)
+    if application is None:
+        raise ApplicationClosedError("Application is not bound to this HTTP transport")
+    return cast("_StatusApplication", application)
+
+
 def _application_health(request: Request) -> ApplicationHealth:
-    return get_application(request).health
+    return _status_application(request).health
 
 
 def _not_ready(*, service_role: ServiceRole, detail: str) -> JSONResponse:
@@ -122,7 +139,7 @@ def _not_ready(*, service_role: ServiceRole, detail: str) -> JSONResponse:
 @router.get("/health", response_model=HealthResponse, response_model_exclude_none=True)
 async def health(request: Request) -> dict[str, object]:
     """Report process liveness and the capabilities this build exposes."""
-    config = get_application(request).config
+    config = _status_application(request).config
     application_health = _application_health(request)
 
     warnings = application_health.warnings
@@ -151,7 +168,7 @@ async def health(request: Request) -> dict[str, object]:
 )
 async def readiness(request: Request) -> ReadinessResponse | JSONResponse:
     """Return whether this process can accept query traffic."""
-    config = get_application(request).config
+    config = _status_application(request).config
     detail = await _application_health(request).readiness_detail()
     if detail is not None:
         return _not_ready(service_role=config.deployment.service_role, detail=detail)

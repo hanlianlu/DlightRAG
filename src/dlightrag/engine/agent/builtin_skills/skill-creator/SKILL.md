@@ -18,7 +18,7 @@ description: Use when the user wants to make, edit or remove a personal DlightRA
 2. **起草**：生成 `SKILL.md` 和必要的附属文件。附属文件用技能内的相对路径引用，并在正文里用到它的那一步写明「先用 `read` 读 `skills/<name>/references/...` 里的 X」。每份附属文件都要判断：不读就会做错的是必读，写进 `required_reads`（见下文）；按需查阅的不声明。
 3. **确认**：把名称、`description` 原文和文件清单讲给用户，标明哪些是必读，等明确同意。没同意就不发布；用户要改就回到起草。
 4. **发布**：调用 `publish_skill(name, files)`，这是唯一的持久化通道。frontmatter 的 `name` 要与发布名一致。成功后可以立刻用 `load_skill(name)` 读回，确认 frontmatter（包括 `required_reads`）被识别、正文无误，再告诉用户：下一轮回答起可以用 `/skill:<name> 具体问题` 显式触发，也可能靠 `description` 自动触发。
-5. **迭代**：没触发就改 `description`，流程不对就改正文，用户不想要了就调 `delete_skill(name)`。删除只移除用户层，同名的全局或内置技能会重新出现。只是暂时不想用、以后可能还要，就调 `set_skill_enabled(name, false)` 停用，不要删除。
+5. **迭代**：没触发就改 `description`，流程不对就改正文，用户不想要了就调 `delete_skill(name)` 删除该个人技能（只能删除用户自己的技能，不会触及内置或运营者全局技能）。只是暂时不想用、以后可能还要，就调 `set_skill_enabled(name, false)` 停用，不要删除。
 
 ## 写好 description
 
@@ -64,7 +64,7 @@ required_reads:
 
 ## 注意事项
 
-- 同名技能的优先级是：内置 < 运营者全局 < 用户；用户的同名覆盖只对当前用户生效。
+- 技能层级的优先级是：内置 > 运营者全局 > 用户，同名属于冲突而非覆盖。个人技能不能与内置或运营者全局技能同名，`publish_skill` 会拒绝已被更高层级占用的保留名称。
 - 技能是参考文本，不是授权：其中的命令不会自动执行。
 - 不要在正文里写入用户机密（密钥、密码），技能会跨 run 持久存在。
 - 保持短小：一个技能只做一件事，想做的事太多就拆成多个技能。

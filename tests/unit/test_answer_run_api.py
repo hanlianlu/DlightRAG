@@ -1113,7 +1113,7 @@ async def test_artifact_list_does_not_invent_an_in_flight_outcome(
 
     assert response.status_code == 409
     assert response.json()["detail"] == (
-        "Answer artifacts are not available until the run has a stored result"
+        "Answer artifacts are not available until the run has succeeded"
     )
 
 
@@ -1659,3 +1659,13 @@ async def test_child_command_validates_uuid_before_storage(
             },
         )
     assert response.status_code == 422
+
+
+async def test_rest_list_runs_rejects_malformed_after_cursor(
+    client: AsyncClient, run_application: _RunApplication
+) -> None:
+    response = await client.get("/runs", params={"after": "not-a-uuid"})
+
+    assert response.status_code == 422
+    assert "after" in response.json()["detail"]
+    run_application.application.runs.list.assert_not_awaited()

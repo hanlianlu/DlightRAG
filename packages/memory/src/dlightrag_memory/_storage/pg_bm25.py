@@ -22,7 +22,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-import asyncpg
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 
 _logger = logging.getLogger(__name__)
 _INDEX_PREFIX = "idx_dlightrag_memory_records_bm25"

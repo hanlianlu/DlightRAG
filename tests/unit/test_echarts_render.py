@@ -142,3 +142,60 @@ def test_the_html_page_builds_the_same_theme_from_the_same_files() -> None:
     assert _LIGHT["roles"]["background"] in page
     assert "@background" in page  # the structure still holds references, filled in the browser
     assert page.count("<script>") == 2 and page.count("</script>") == 2
+
+
+def test_missing_option_file_fails_with_clean_single_line_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "does-not-exist.json"
+    monkeypatch.setattr(sys, "argv", ["echarts-render", str(missing), str(tmp_path / "out.png")])
+
+    with pytest.raises(SystemExit) as refused:
+        echarts_render.main()
+
+    assert str(refused.value).startswith("echarts-render: cannot read ")
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "needle"),
+    [
+        ("--width", "0", "--width must be a positive integer"),
+        ("--width", "-100", "--width must be a positive integer"),
+        ("--height", "0", "--height must be a positive integer"),
+        ("--scale", "0", "--scale must be a finite positive number"),
+        ("--scale", "-2", "--scale must be a finite positive number"),
+        ("--scale", "nan", "--scale must be a finite positive number"),
+        ("--scale", "inf", "--scale must be a finite positive number"),
+    ],
+)
+def test_non_positive_or_non_finite_dimensions_and_scale_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str, value: str, needle: str
+) -> None:
+    source = tmp_path / "option.json"
+    source.write_text(json.dumps(_bars()), encoding="utf-8")
+    monkeypatch.setattr(
+        sys, "argv", ["echarts-render", str(source), str(tmp_path / "out.png"), flag, value]
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        echarts_render.main()
+
+    assert str(refused.value).startswith(f"echarts-render: {needle}")
+
+
+def test_rasterize_enforces_subprocess_timeout_and_raises_render_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    seen_timeouts: list[object] = []
+
+    def fake_run(*args: Any, **kwargs: Any) -> Any:
+        seen_timeouts.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=120)
+
+    monkeypatch.setattr(echarts_render.subprocess, "run", fake_run)
+
+    with pytest.raises(echarts_render.RenderError, match="more than two minutes"):
+        echarts_render.rasterize("<svg></svg>", tmp_path / "out.png", 1.0)
+    assert seen_timeouts == [120]

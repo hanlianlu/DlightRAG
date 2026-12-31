@@ -587,3 +587,136 @@ async def test_a_name_outside_ascii_is_looked_up_and_asked_as_the_client_spells_
         "xn--strae-oqa.de"
     ]  # the system's resolver alone reads the name as strasse.de
     assert served.requests[0].headers["host"] == "xn--strae-oqa.de"
+
+
+async def test_download_public_http_unlinks_partial_file_on_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from dlightrag.engine.public_http import download_public_http
+
+    wrote_first_chunk = asyncio.Event()
+
+    class _CancellingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"partial-bytes"
+            wrote_first_chunk.set()
+            await asyncio.sleep(60)
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    serve_public_http(
+        monkeypatch,
+        lambda _request: httpx.Response(200, stream=_CancellingStream()),
+    )
+
+    destination = tmp_path / "partial.bin"
+    task = asyncio.create_task(
+        download_public_http("https://example.com/file.bin", destination, max_bytes=1024)
+    )
+    await wrote_first_chunk.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not destination.exists()
+
+
+async def test_fetch_public_http_falls_back_to_secondary_resolved_address_on_connect_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dlightrag.engine.network_admission import (
+        normalize_host_patterns,
+        resolve_public_target,
+    )
+
+    assert normalize_host_patterns(["EXAMPLE.COM."]) == frozenset({"example.com"})
+    ipv6 = "2606:2800:220:1:248:1893:25c8:1946"
+    ipv4 = "93.184.216.34"
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ipv6, port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ipv4, port)),
+        ],
+    )
+    target = await resolve_public_target(
+        "https://dual.example.com/doc", allow_private_hosts=frozenset()
+    )
+    assert target.addresses == (ipv6, ipv4)
+
+    attempted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempted.append(str(request.url.host))
+        if request.url.host == ipv6:
+            raise httpx.ConnectError("IPv6 unreachable")
+        return httpx.Response(200, content=b"ok-v4", headers={"content-type": "text/plain"})
+
+    serve_public_http(monkeypatch, handler)
+    fetched = await fetch_public_http("https://dual.example.com/doc", max_bytes=1024)
+    assert fetched.content == b"ok-v4"
+    assert attempted == [ipv6, ipv4]
+
+
+async def test_fetch_public_http_bounds_per_address_connect_timeout_on_multi_address_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ipv6 = "2606:2800:220:1:248:1893:25c8:1946"
+    ipv4 = "93.184.216.34"
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ipv6, port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ipv4, port)),
+        ],
+    )
+
+    seen: list[tuple[str, dict[str, float | None]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url.host), dict(request.extensions["timeout"])))
+        if request.url.host == ipv6:
+            raise httpx.ConnectTimeout("IPv6 blackholed")
+        return httpx.Response(200, content=b"ok-v4", headers={"content-type": "text/plain"})
+
+    serve_public_http(monkeypatch, handler)
+
+    # Large outer timeout (30s) caps per-address connect timeout at 5.0s while keeping read at 30s.
+    fetched = await fetch_public_http("https://dual.example.com/doc", max_bytes=1024, timeout=30.0)
+    assert fetched.content == b"ok-v4"
+    assert [host for host, _ in seen] == [ipv6, ipv4]
+    assert seen[0][1]["connect"] == pytest.approx(5.0)
+    assert seen[0][1]["read"] == pytest.approx(30.0)
+
+    # Tight outer timeout (6s) divides connect timeout across the 2 addresses (3.0s each).
+    seen.clear()
+    fetched_tight = await fetch_public_http(
+        "https://dual.example.com/doc", max_bytes=1024, timeout=6.0
+    )
+    assert fetched_tight.content == b"ok-v4"
+    assert seen[0][1]["connect"] == pytest.approx(3.0)
+    assert seen[0][1]["read"] == pytest.approx(6.0)
+
+    # Single-address target keeps the full outer timeout for connect.
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ipv4, port)),
+        ],
+    )
+    seen.clear()
+    fetched_single = await fetch_public_http(
+        "https://single.example.com/doc", max_bytes=1024, timeout=30.0
+    )
+    assert fetched_single.content == b"ok-v4"
+    assert seen[0][1]["connect"] == pytest.approx(30.0)

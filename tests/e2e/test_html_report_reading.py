@@ -1923,14 +1923,34 @@ def test_without_script_the_block_takes_no_room_and_the_tables_still_read(
 def test_a_block_that_cannot_be_read_says_why_and_the_page_stands(
     tmp_path: Path, open_report
 ) -> None:
+    broken_block = (
+        "<div data-explore>"
+        '<script type="application/json">'
+        '{"inputs": [{"id": "a", "levels": [1, 1], "start": 0}], "results": [{}]}'
+        "</script></div>"
+    )
     source, out = tmp_path / "broken.src.html", tmp_path / "broken.html"
     source.write_text(
-        '<header class="report-head"><h1>坏的</h1></header>\n<main><div data-explore>'
-        '<script type="application/json">{"inputs": [{"id": "a", "levels": [1, 1], "start": 0}], "results": [{}]}</script>'
-        "</div><p>后面的正文。</p></main>\n",
+        f'<header class="report-head"><h1>坏的</h1></header>\n<main>{broken_block}'
+        "<p>后面的正文。</p></main>\n",
         encoding="utf-8",
     )
-    assert html_report.main(["build", str(source), str(out)]) == 0
+    # Build-time validation refuses malformed [data-explore] configs up front.
+    assert html_report.main(["build", str(source), str(out)]) == 1
+
+    # Even if a corrupted block reaches the browser directly, the runtime isolates the error
+    # in place and keeps the rest of the report readable.
+    valid_source = tmp_path / "valid.src.html"
+    valid_source.write_text(
+        '<header class="report-head"><h1>坏的</h1></header>\n<main>'
+        '<div id="slot"></div><p>后面的正文。</p></main>\n',
+        encoding="utf-8",
+    )
+    assert html_report.main(["build", str(valid_source), str(out)]) == 0
+    out.write_text(
+        out.read_text(encoding="utf-8").replace('<div id="slot"></div>', broken_block),
+        encoding="utf-8",
+    )
 
     page = open_report(out, 1280)
 

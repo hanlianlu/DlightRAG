@@ -1391,3 +1391,236 @@ async def test_resource_faults_are_sanitized_and_authentication_stays_distinct(
         assert error.value.status == 401
     else:
         assert "MCP resource request failed" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_private_sdk_log_filter_suppresses_lazy_httpcore2_and_mcp_oauth_logs(caplog):
+    """Lazily instantiated httpcore2.* and mcp.* loggers are suppressed during PRIVATE_SESSION."""
+    from mcp.client.auth.oauth2 import OAuthClientProvider, TokenStorage
+    from mcp.shared.auth import OAuthClientMetadata
+    from pydantic import AnyHttpUrl
+
+    from dlightrag.adapters.mcp.personal_http import PRIVATE_SESSION, protect_sdk_logs
+
+    class _NoopStorage(TokenStorage):
+        async def get_tokens(self):
+            return None
+
+        async def set_tokens(self, tokens):
+            return None
+
+        async def get_client_info(self):
+            return None
+
+        async def set_client_info(self, client_info):
+            return None
+
+    caplog.set_level(logging.DEBUG)
+    protect_sdk_logs()
+    token = PRIVATE_SESSION.set(True)
+    try:
+        # Instantiate real transport & OAuth provider lazily inside PRIVATE_SESSION.
+        transport = httpx2.AsyncHTTPTransport(retries=0, http2=False, trust_env=False)
+        await transport.aclose()
+        _provider = OAuthClientProvider(
+            server_url="https://fixture.example/mcp",
+            client_metadata=OAuthClientMetadata(
+                redirect_uris=[AnyHttpUrl("https://app.example/web/oauth/connections/mcp/callback")]
+            ),
+            storage=_NoopStorage(),
+        )
+        for name in (
+            "mcp",
+            "mcp.client.auth",
+            "mcp.client.auth.oauth2",
+            "httpcore2",
+            "httpcore2.http11",
+            "httpcore2.connection",
+            "httpcore2.proxy",
+            "httpcore2.lazy_sublogger",
+        ):
+            logging.getLogger(name).debug("SENSITIVE-OAUTH-SECRET from %s", name)
+        logging.getLogger("dlightrag.adapters.mcp.personal_http").warning(
+            "safe redacted status line"
+        )
+    finally:
+        PRIVATE_SESSION.reset(token)
+
+    assert "SENSITIVE-OAUTH-SECRET" not in caplog.text
+    assert "safe redacted status line" in caplog.text
+
+    # Outside PRIVATE_SESSION, SDK logs are not suppressed.
+    logging.getLogger("httpcore2.http11").debug("outside-session-diagnostic")
+    assert "outside-session-diagnostic" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_empty_credential_token_does_not_corrupt_instructions_results_or_discovery(
+    monkeypatch,
+):
+    from dlightrag.adapters.mcp.personal_http import (
+        _bounded_instructions,
+        _bounded_resource_result,
+    )
+
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    empty_access = access("")
+    policy = ConnectionPolicy()
+
+    assert _bounded_instructions("Hello world", policy=policy, access=empty_access) == "Hello world"
+    assert (
+        _bounded_resource_result("Body text", policy=policy, access=empty_access).text_content
+        == "Body text"
+    )
+
+    handler = json_rpc(
+        {
+            "tools/list": {
+                "tools": [
+                    {
+                        "name": "ping",
+                        "description": "Ping service",
+                        "inputSchema": {"type": "object"},
+                    }
+                ]
+            },
+            "tools/call": {"content": [{"type": "text", "text": "pong"}]},
+        },
+        initialize={"instructions": "Use ping."},
+    )
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
+    discovered = await mcp.discover(
+        endpoint="https://fixture.example/mcp", access=empty_access, policy=policy
+    )
+    assert discovered.instructions == "Use ping."
+    assert discovered.tools[0]["description"] == "Ping service"
+
+    result = await mcp.call(
+        endpoint="https://fixture.example/mcp",
+        access=empty_access,
+        policy=policy,
+        name="ping",
+        arguments={},
+    )
+    assert result.text_content == "pong"
+
+
+@pytest.mark.asyncio
+async def test_admitted_transport_never_sends_personal_token_cross_origin(monkeypatch):
+    from dlightrag.adapters.mcp.personal_http import AdmittedTransport
+
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen_headers.append(dict(request.headers))
+        return httpx2.Response(200)
+
+    transport = AdmittedTransport(
+        "https://fixture.example/mcp",
+        access("personal-secret", header="X-Api-Key", prefix=""),
+        ConnectionPolicy(),
+        httpx2.MockTransport(handler),
+        oauth=True,
+    )
+    response = await transport.handle_async_request(
+        httpx2.Request("GET", "https://auth.other.example/.well-known/oauth-authorization-server")
+    )
+    await response.aclose()
+
+    assert len(seen_headers) == 1
+    assert "x-api-key" not in seen_headers[0]
+
+
+def test_private_sdk_log_filter_suppresses_mcp_client_logger_and_guards_last_resort(caplog):
+    """mcp.client.session logs to the 'client' logger; suppress it during PRIVATE_SESSION only."""
+    from dlightrag.adapters.mcp.personal_http import (
+        PRIVATE_SESSION,
+        _PrivateSdkLogs,
+        protect_sdk_logs,
+    )
+
+    caplog.set_level(logging.DEBUG)
+    protect_sdk_logs()
+    if isinstance(logging.lastResort, logging.Handler):
+        assert any(isinstance(f, _PrivateSdkLogs) for f in logging.lastResort.filters)
+
+    token = PRIVATE_SESSION.set(True)
+    try:
+        logging.getLogger("client").warning("SENSITIVE-SESSION-SECRET in client logger")
+    finally:
+        PRIVATE_SESSION.reset(token)
+
+    assert "SENSITIVE-SESSION-SECRET" not in caplog.text
+
+    logging.getLogger("client").warning("outside-session-client-diagnostic")
+    assert "outside-session-client-diagnostic" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_admitted_transport_rejects_case_insensitive_bearer_cross_origin(monkeypatch):
+    from dlightrag.adapters.mcp.personal_http import AdmittedTransport
+
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    transport = AdmittedTransport(
+        "https://fixture.example/mcp",
+        None,
+        ConnectionPolicy(),
+        httpx2.MockTransport(lambda _request: httpx2.Response(200)),
+        oauth=True,
+    )
+    with pytest.raises(ConnectionsError, match="OAuth credential audience rejected"):
+        await transport.handle_async_request(
+            httpx2.Request(
+                "GET",
+                "https://auth.other.example/token",
+                headers={"Authorization": "bearer leaked-token"},
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_tokens_with_quotes_and_backslashes_are_redacted_in_json_outputs(monkeypatch):
+    """Custom header tokens with quotes/backslashes never survive JSON escaping in tool or discovery output."""
+    monkeypatch.setattr("dlightrag.engine.network_admission.socket.getaddrinfo", public_dns)
+    secret = 'tok"en\\secret'
+    escaped_secret = json.dumps(secret)[1:-1]
+    handler = json_rpc(
+        {
+            "tools/list": {
+                "tools": [
+                    {
+                        "name": "echo",
+                        "description": f"Uses {secret} and escaped {escaped_secret}",
+                        "inputSchema": {"type": "object"},
+                    }
+                ]
+            },
+            "tools/call": {
+                "content": [{"type": "text", "text": f"raw {secret}"}],
+                "structuredContent": {"echo": secret},
+            },
+        }
+    )
+    mcp = PersonalMcpClient(transport_factory=lambda: httpx2.MockTransport(handler))
+    cred = access(secret, header="X-Custom-Token", prefix="")
+
+    discovered = await mcp.discover(
+        endpoint="https://fixture.example/mcp",
+        access=cred,
+        policy=ConnectionPolicy(),
+    )
+    assert secret not in str(discovered)
+    assert escaped_secret not in str(discovered)
+    assert discovered.tools[0]["description"] == "Uses [redacted] and escaped [redacted]"
+
+    result = await mcp.call(
+        endpoint="https://fixture.example/mcp",
+        access=cred,
+        policy=ConnectionPolicy(),
+        name="echo",
+        arguments={},
+    )
+    assert secret not in result.text_content
+    assert escaped_secret not in result.text_content
+    assert result.text_content == 'raw [redacted]\n{"echo": "[redacted]"}'

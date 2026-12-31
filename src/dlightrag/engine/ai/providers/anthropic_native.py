@@ -617,9 +617,7 @@ class AnthropicProvider(CompletionProvider):
         _log_input_transformations(model, getattr(response, "input_transformations", None))
         _discard_unenforced_reply(model, getattr(response, "stop_reason", None))
         content = response.content
-        self.last_reasoning = "".join(
-            b.thinking for b in content if getattr(b, "type", None) == "thinking"
-        )
+        reasoning = "".join(b.thinking for b in content if getattr(b, "type", None) == "thinking")
         text = "".join(b.text for b in content if getattr(b, "type", None) == "text")
         return CompletionOutput(
             text,
@@ -628,6 +626,7 @@ class AnthropicProvider(CompletionProvider):
                 getattr(response, "stop_reason", None),
                 has_tool_calls=False,
             ),
+            reasoning=reasoning,
         )
 
     async def complete_tool_turn(
@@ -691,7 +690,6 @@ class AnthropicProvider(CompletionProvider):
             for block in content
             if getattr(block, "type", None) == "thinking"
         )
-        self.last_reasoning = reasoning
         thinking_blocks: list[dict[str, Any]] = []
         for block in content:
             block_type = getattr(block, "type", None)
@@ -913,7 +911,6 @@ class AnthropicProvider(CompletionProvider):
             raise IncompleteStreamError("Anthropic stream ended without a terminal event")
         _discard_unenforced_reply(model, stop_reason)
         reasoning = "".join(reasoning_parts)
-        self.last_reasoning = reasoning
         usage: dict[str, int] = {}
         for raw_usage in usage_parts:
             if raw_usage is None:
@@ -989,7 +986,6 @@ class AnthropicProvider(CompletionProvider):
         _with_prompt_cache(call_kwargs)
 
         response = await self._get_client().messages.create(**call_kwargs)
-        reasoning_parts: list[str] = []
         usage_start: Any = None
         usage_delta: Any = None
         stop_reason: Any = None
@@ -1023,10 +1019,7 @@ class AnthropicProvider(CompletionProvider):
                 delta = event.delta
                 if delta.type == "text_delta":
                     yield delta.text
-                elif delta.type == "thinking_delta":
-                    reasoning_parts.append(delta.thinking)
         _log_input_transformations(model, input_transformations)
-        self.last_reasoning = "".join(reasoning_parts)
         capture_served_model(usage_holder, served)
         if usage_holder is not None:
             merged: dict[str, int] = {}

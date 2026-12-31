@@ -16,7 +16,7 @@ import asyncio
 import ssl
 from collections.abc import Mapping
 from types import ModuleType
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 import httpx2
@@ -373,9 +373,15 @@ def _is_misconfigured_endpoint(exc: BaseException) -> bool:
 
 
 def _anthropic_error_type(exc: BaseException) -> str | None:
-    body = getattr(exc, "body", None)
-    error = body.get("error") if isinstance(body, Mapping) else None
-    kind = error.get("type") if isinstance(error, Mapping) else None
+    body: Any = getattr(exc, "body", None)
+    if not isinstance(body, Mapping):
+        return None
+    body_map = cast(Mapping[Any, Any], body)
+    error: Any = body_map.get("error")
+    if not isinstance(error, Mapping):
+        return None
+    error_map = cast(Mapping[Any, Any], error)
+    kind: Any = error_map.get("type")
     return kind if isinstance(kind, str) else None
 
 

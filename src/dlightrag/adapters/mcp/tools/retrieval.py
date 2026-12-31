@@ -70,9 +70,9 @@ async def retrieve_tool(
     query_images: QueryImagesParam = Field(default_factory=list),
     idempotency_key: IdempotencyKeyParam = None,
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(RetrieveInput, locals())
-    application = await mcp_server._ensure_application()
-    resolved_workspaces = await mcp_server._resolve_authorized_query_workspaces(
+    args = mcp_server.parse_args(RetrieveInput, locals())
+    application = await mcp_server.ensure_application()
+    resolved_workspaces = await mcp_server.resolve_authorized_query_workspaces(
         application,
         workspaces=args.workspaces,
         all_workspaces=args.all_workspaces,
@@ -85,14 +85,14 @@ async def retrieve_tool(
             chunk_top_k=args.chunk_top_k,
             federated_rerank=args.federated_rerank,
             bm25_query=args.bm25_query,
-            filters=mcp_server._parse_args(MetadataFilter, args.filters, within="filters")
+            filters=mcp_server.parse_args(MetadataFilter, args.filters, within="filters")
             if args.filters
             else None,
             query_images=tuple(
                 image.model_dump(exclude_none=True) for image in args.query_images or ()
             ),
         ),
-        owner_id=mcp_server._owner_id(),
+        owner_id=mcp_server.owner_id(),
         idempotency_key=args.idempotency_key,
     )
-    return mcp_server._run_descriptor(creation.run)
+    return mcp_server.run_descriptor(creation.run)

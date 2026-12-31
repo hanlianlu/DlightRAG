@@ -1714,3 +1714,46 @@ async def test_a_copy_that_the_system_refuses_names_no_path_of_the_host(world: S
 
     assert result.is_error and result.text_content.startswith("Nothing copied:")
     assert str(world.workspace) not in result.text_content and "/private" not in result.text_content
+
+
+async def test_non_narrowed_listing_does_not_issue_spurious_second_db_query(
+    world: SimpleWorld,
+) -> None:
+    """P1-14: listing fewer conversations than `limit` stops after 1 batch without a 2nd query."""
+    world.add(title="First", age=2)
+    world.add(title="Second", age=1)
+    calls = 0
+    original = world.fake.conversations
+
+    async def counting(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return await original(**kwargs)
+
+    world.fake.conversations = counting  # type: ignore[method-assign]
+    result = await world.read(limit=5)
+    assert not result.is_error
+    assert calls == 1
+
+
+async def test_copy_timeout_surfaces_timeout_reason_instead_of_generic_write_error(
+    world: SimpleWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-14: `_published_bytes` timeout message is surfaced cleanly instead of swallowed."""
+    import asyncio
+
+    from dlightrag.agent_modules.conversations import tools as conv_tools
+
+    found, _ = with_parts(world)
+    monkeypatch.setattr(conv_tools, "ARTIFACT_READ_TIMEOUT_SECONDS", 0.02)
+
+    async def hang(**_kwargs: Any) -> bytes | None:
+        await asyncio.sleep(1.0)
+        return b"never"
+
+    world.fake.artifact_bytes = hang  # type: ignore[method-assign]
+    result = await world.copy(
+        conversation_id=found, source="published/turn-1/report.pdf", path="prev/report.pdf"
+    )
+    assert result.is_error is True
+    assert "could not be read in time" in result.text_content

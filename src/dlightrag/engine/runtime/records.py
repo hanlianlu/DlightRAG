@@ -511,7 +511,7 @@ class PendingArtifactReference:
     digest: str
     filename: str
     mime_type: str
-    transform_locator: Mapping[str, Any] = field(default_factory=dict)
+    transform_locator: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
 @dataclass(frozen=True, slots=True)

@@ -109,6 +109,7 @@ function readInput(input, at) {
     `${where}.levels must rise or fall all the way`,
   );
   check(Number.isInteger(start) && start >= 0 && start < levels.length, `${where}.start must be the place of one of its levels`);
+  check(format === undefined || isObject(format), `${where}.format must be an object`);
   const scale = (format?.scale ?? 1) * (format?.percent ? 100 : 1);
   return {
     ...input,
@@ -139,7 +140,9 @@ function readResults(results, inputs) {
 }
 
 function readChance(chance, weights) {
+  check(isObject(chance), '`chance` must be an object');
   const {of, from, to, format} = chance;
+  check(format === undefined || isObject(format), '`chance.format` must be an object');
   check(Number.isInteger(of) && of >= 0 && of < weights.length, 'chance.of must be the place of a result');
   check(weights.some((weight, at) => at !== of && weight > 0), 'chance.of holds all the weight: there is nothing to share the rest of it');
   const start = weights[of];
@@ -168,7 +171,7 @@ function checkEntry(entry, at, model) {
   const [form] = forms;
   if (form === 'rows') {
     const inputs = entry.inputs ?? [];
-    check(inputs.every((id) => model.byId[id]?.kind === 'input'), `${where}.inputs names inputs`);
+    check(Array.isArray(inputs) && inputs.every((id) => model.byId[id]?.kind === 'input'), `${where}.inputs names inputs`);
     const size = inputs.reduce((product, id) => product * model.byId[id].levels.length, 1);
     const table = (rows) => Array.isArray(rows) && rows.length === size && rows.every(Array.isArray);
     if (entry.of === undefined) {
@@ -176,22 +179,30 @@ function checkEntry(entry, at, model) {
     } else {
       check(entry.of === 'mix' || model.results[entry.of] !== undefined, `${where}.of is "mix" or the place of a result`);
       check(
-        entry.rows.length === model.results.length && entry.rows.every(table),
+        Array.isArray(entry.rows) && entry.rows.length === model.results.length && entry.rows.every(table),
         `${where}.rows needs a table of ${size} rows for each result`,
       );
     }
   } else if (form === 'solved') {
     check(model.solve !== undefined, `${where}.solved needs the block's \`solve\``);
-    check(model.charts[entry.solved] !== undefined && model.charts[entry.solved].solved === undefined, `${where}.solved is the place of another entry`);
+    check(
+      Number.isInteger(entry.solved) &&
+        isObject(model.charts[entry.solved]) &&
+        model.charts[entry.solved].solved === undefined,
+      `${where}.solved is the place of another entry`,
+    );
   } else if (form === 'contour') {
+    check(isObject(entry.contour), `${where}.contour names two inputs, \`x\` and \`y\``);
     const {x, y, target = 'compare'} = entry.contour;
     check(known(x) && known(y) && x !== y, `${where}.contour names two inputs, \`x\` and \`y\``);
     check(target === 'compare' ? isNumber(model.compare) : isNumber(target), `${where}.contour.target is a number or "compare"`);
   } else if (form === 'curve') {
+    check(isObject(entry.curve), `${where}.curve names an input as \`x\``);
     const {chance} = entry;
     check(known(entry.curve.x), `${where}.curve names an input as \`x\``);
     check(chance === undefined || (model.chance !== null && isNumber(chance)), `${where}.chance is a number, and needs the block's \`chance\``);
   } else {
+    check(isObject(entry.point), `${where}.point names an input as \`x\`, and an input or "result" as \`y\``);
     const {x, y} = entry.point;
     check(known(x) && (y === 'result' || known(y)), `${where}.point names an input as \`x\`, and an input or "result" as \`y\``);
   }
@@ -224,6 +235,15 @@ function read(config) {
   const controls = chance ? [...inputs, chance] : inputs;
   const byId = Object.fromEntries(controls.map((control) => [control.id, control]));
   check(Object.keys(byId).length === controls.length, 'two controls share an `id`');
+  check(config.charts === undefined || Array.isArray(config.charts), '`charts` must be a list');
+  check(config.settings === undefined || Array.isArray(config.settings), '`settings` must be a list');
+  check(config.format === undefined || isObject(config.format), '`format` must be an object');
+  check(
+    config.calls === undefined ||
+      (Array.isArray(config.calls) &&
+        config.calls.every((entry) => isObject(entry) && typeof entry.text === 'string' && (entry.below === undefined || isNumber(entry.below)))),
+    '`calls` must be a list of call thresholds',
+  );
   const model = {
     ...config,
     inputs,
@@ -240,6 +260,7 @@ function read(config) {
     check(Object.hasOwn(byId, model.solve) && isNumber(model.compare), '`solve` names an input, and needs `compare`');
   }
   if (model.returns !== undefined) {
+    check(isObject(model.returns), '`returns` must be an object');
     const {solve: id, name, below, above} = model.returns;
     check(byId[id]?.kind === 'input' && isNumber(model.compare), '`returns.solve` names an input, and the block needs a `compare`');
     check([name, below, above].every((word) => typeof word === 'string'), '`returns` needs a `name` and the words `below` and `above`');
@@ -247,8 +268,17 @@ function read(config) {
   model.charts.forEach((entry, at) => checkEntry(entry, at, model));
   model.settings.forEach((setting, at) => checkSetting(setting, at, model));
   if (model.bar !== undefined) {
+    check(isObject(model.bar), '`bar` must be an object');
     const {end, ticks = [], marks = []} = model.bar;
-    check(isNumber(end) && end > 0 && ticks.every(isNumber) && marks.every((mark) => isNumber(mark?.at)), '`bar` needs an `end` above zero, and numbers for its ticks and marks');
+    check(
+      isNumber(end) &&
+        end > 0 &&
+        Array.isArray(ticks) &&
+        ticks.every(isNumber) &&
+        Array.isArray(marks) &&
+        marks.every((mark) => isObject(mark) && isNumber(mark.at)),
+      '`bar` needs an `end` above zero, and numbers for its ticks and marks',
+    );
   }
   return model;
 }
@@ -372,10 +402,15 @@ function contour(model, state, {x, y, target = 'compare'}) {
   for (const py of [up.min, up.max]) {
     for (const px of rootsOf(model, {...state, [y]: py}, x, goal, along.start)) points.push([px, py]);
   }
-  points.sort((a, b) => a[0] - b[0]);
-  return points
-    .filter(([px], at) => at === 0 || px - points[at - 1][0] > 1e-9)
-    .map(([px, py]) => [tidy(levelAt(along, px)), tidy(levelAt(up, py))]);
+  points.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const unique = [];
+  for (const pt of points) {
+    const prev = unique.at(-1);
+    if (!prev || Math.abs(pt[0] - prev[0]) > 1e-9 || Math.abs(pt[1] - prev[1]) > 1e-9) {
+      unique.push(pt);
+    }
+  }
+  return unique.map(([px, py]) => [tidy(levelAt(along, px)), tidy(levelAt(up, py))]);
 }
 
 /** (level of x, result) along x, with the chance held at the entry's `chance` where it names one. */

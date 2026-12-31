@@ -722,3 +722,94 @@ async def test_this_conversation_maps_to_same_conversation_with_flag() -> None:
     assert port.created[0]["target"] == "same_conversation"
     assert port.created[0]["in_this_conversation"] is True
     assert port.created[0]["check"] == "python3 watch/case_watch.py check"
+
+
+async def test_create_and_update_schedule_refuse_protected_skill_prose() -> None:
+    from dlightrag.engine.agent.skill_protection import ProtectedTextIndex
+
+    prose = " ".join(f"scheduleprose{i}" for i in range(40))
+    index = ProtectedTextIndex.build([("skill-a", "GUIDE.md", prose.encode("utf-8"))])
+    port = FakePort()
+    port.seed(_OWNER, "mine")
+    host = ScheduleHost(
+        service=port,
+        owner_id=_OWNER,
+        run_id=_RUN,
+        workspaces=("alpha",),
+        protected_index=lambda: index,
+    )
+    tools = {tool.name: tool for tool in schedule_tools(host=host)}
+
+    for bad_args in (
+        CreateScheduleArgs(name=prose, prompt="Clean.", when=_WEEKDAYS_AT_NINE),
+        CreateScheduleArgs(name="Clean", prompt=prose, when=_WEEKDAYS_AT_NINE),
+        CreateScheduleArgs(
+            name="Clean",
+            prompt="Clean.",
+            when=_WEEKDAYS_AT_NINE,
+            target="same_conversation",
+            check=f"echo {prose}",
+        ),
+    ):
+        refused = await _call(tools["create_schedule"], bad_args)
+        assert refused.is_error is True
+        assert "reproduces a Skill document" in refused.text_content
+    assert port.created == []
+
+    for bad_update in (
+        UpdateScheduleArgs(schedule_id="mine", name=prose),
+        UpdateScheduleArgs(schedule_id="mine", prompt=prose),
+        UpdateScheduleArgs(schedule_id="mine", check=f"echo {prose}"),
+    ):
+        refused = await _call(tools["update_schedule"], bad_update)
+        assert refused.is_error is True
+        assert "reproduces a Skill document" in refused.text_content
+    assert port.updated == []
+
+    # Cross-field split across name + prompt (each under 80 chars, combined over 80 chars).
+    words = prose.split(" ")
+    name_part = " ".join(words[:4])
+    prompt_part = " ".join(words[4:9])
+    assert len(name_part) < 80 and len(prompt_part) < 80 and len(f"{name_part} {prompt_part}") >= 80
+    cross_create = await _call(
+        tools["create_schedule"],
+        CreateScheduleArgs(name=name_part, prompt=prompt_part, when=_WEEKDAYS_AT_NINE),
+    )
+    assert cross_create.is_error is True
+    assert "reproduces a Skill document" in cross_create.text_content
+
+    cross_update = await _call(
+        tools["update_schedule"],
+        UpdateScheduleArgs(schedule_id="mine", name=name_part, prompt=prompt_part),
+    )
+    assert cross_update.is_error is True
+    assert "reproduces a Skill document" in cross_update.text_content
+
+    # Mid-word cross-field split across name + prompt.
+    mid = 50
+    while prose[mid - 1] == " " or prose[mid] == " ":
+        mid += 1
+    mid_create = await _call(
+        tools["create_schedule"],
+        CreateScheduleArgs(name=prose[:mid], prompt=prose[mid : mid + 55], when=_WEEKDAYS_AT_NINE),
+    )
+    assert mid_create.is_error is True
+    assert "reproduces a Skill document" in mid_create.text_content
+    assert port.created == [] and port.updated == []
+
+
+def test_schedule_input_models_forbid_extra_fields() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        When.model_validate({"cron": "0 9 * * *", "zone": "UTC", "bogus": 1})
+    with pytest.raises(ValidationError):
+        ListSchedulesArgs.model_validate({"bogus": 1})
+    with pytest.raises(ValidationError):
+        CreateScheduleArgs.model_validate(
+            {"name": "x", "prompt": "y", "when": {"cron": "0 9 * * *", "zone": "UTC"}, "bogus": 1}
+        )
+    with pytest.raises(ValidationError):
+        UpdateScheduleArgs.model_validate({"schedule_id": "s1", "bogus": 1})
+    with pytest.raises(ValidationError):
+        DeleteScheduleArgs.model_validate({"schedule_id": "s1", "bogus": 1})

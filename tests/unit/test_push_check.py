@@ -12,6 +12,10 @@ _SOURCES = {
     "src/app/page.py": "from .service import VALUE\n",
     "src/app/far.py": "from app.page import VALUE\n",
     "src/app/skills/scripts/walk.py": "WALK = 1\n",
+    "src/app/skills/scripts/pkg/__init__.py": "",
+    "src/app/skills/scripts/pkg/alpha.py": "ALPHA = 1\n",
+    "src/app/skills/scripts/pkg/beta.py": "from .alpha import ALPHA\nBETA = ALPHA\n",
+    "src/app/skills/scripts/pkg/gamma.py": "from .beta import BETA\n",
     "tests/support/rig.py": "from app.core import VALUE\n",
     "tests/support/world.py": "from tests.support.rig import VALUE\n",
     "tests/unit/test_core.py": "import app.core\n",
@@ -20,6 +24,9 @@ _SOURCES = {
     "tests/unit/test_far.py": "import app.far\n",
     "tests/unit/test_world.py": "from tests.support import world\n",
     "tests/unit/test_walk.py": 'walk = script("walk")\n',
+    "tests/unit/test_beta.py": 'beta = script("pkg.beta")\n',
+    "tests/unit/test_gamma.py": "from pkg import gamma as gm\n",
+    "tests/unit/test_unrelated.py": 'x = "beta"\ny = "alpha"\n',
     "tests/unit/test_compose.py": 'text = read("docker-compose.yml")\n',
     "tests/integration/test_core_pg.py": "import app.core\n",
 }
@@ -35,6 +42,8 @@ _SOURCES = {
         ("tests/unit/test_far.py", {"unit/test_far"}),
         # no import reaches these: the tests that write their name
         ("src/app/skills/scripts/walk.py", {"unit/test_walk"}),
+        ("src/app/skills/scripts/pkg/beta.py", {"unit/test_beta", "unit/test_gamma"}),
+        ("src/app/skills/scripts/pkg/alpha.py", {"unit/test_beta", "unit/test_gamma"}),
         ("docker-compose.yml", {"unit/test_compose"}),
         ("docs/unnamed.md", set()),
         # what a test stands on without importing it

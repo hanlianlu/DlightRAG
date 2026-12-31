@@ -851,3 +851,24 @@ async def test_a_text_longer_than_one_result_is_read_to_the_end_in_pages_the_run
             cursor = continuation.group(1)
 
     assert seen == list(range(line_count))
+
+
+async def test_resource_admission_error_surfaces_limit_reason_distinct_from_safety_refused() -> (
+    None
+):
+    """P1-11: quota/count ResourceAdmissionError surfaces its own reason instead of safety_refused."""
+    async with ResourceRegistry(max_total_attachment_bytes=10) as registry:
+        handle = registry.register(
+            ResourceInput(
+                filename="too_big.txt",
+                declared_mime="text/plain",
+                loader=lambda: asyncio.sleep(0, result=b"0123456789ABCDEF"),
+            )
+        )
+        read, _ = tools(registry)
+        result = await call(read, resource_id=handle)
+
+    assert result.is_error is True
+    assert "safety_refused" not in result.text_content
+    assert "exceeded" in result.text_content
+    assert "no evidence admitted" in result.text_content

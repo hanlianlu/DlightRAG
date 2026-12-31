@@ -14,13 +14,15 @@ from dlightrag_memory import (
     MemoryProvenance,
     MemoryWriteRejectedError,
 )
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from dlightrag.agent_modules.profile_memory.memory import (
     MEMORY_INACTIVE,
     RECALL_TIME_NOTE,
     recall_sections,
 )
+from dlightrag.engine.agent.run.protected_files import ProtectedFileError, refuse_reproduction
+from dlightrag.engine.agent.skill_protection import MIN_MASK_CHARS, ProtectedTextIndex
 from dlightrag.engine.agent.tools.contracts import (
     AgentTool,
     ToolDeclaration,
@@ -70,6 +72,12 @@ class ForgetInput(BaseModel):
 
     _memory_id_is_an_id = field_validator("memory_id")(_is_a_memory_id)
 
+    @model_validator(mode="after")
+    def _require_selector(self) -> ForgetInput:
+        if self.memory_id is None and not self.body:
+            raise ValueError("provide memory_id or body")
+        return self
+
 
 class UndoInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -80,6 +88,12 @@ class UndoInput(BaseModel):
     body: str | None = Field(default=None, description="Exact body if the id is unknown.")
 
     _memory_id_is_an_id = field_validator("memory_id")(_is_a_memory_id)
+
+    @model_validator(mode="after")
+    def _require_selector(self) -> UndoInput:
+        if self.memory_id is None and not self.body:
+            raise ValueError("provide memory_id or body")
+        return self
 
 
 class LookupInput(BaseModel):
@@ -101,6 +115,8 @@ class MemoryHost:
     enabled: bool
     epoch: int
     capability_current: Callable[..., Awaitable[bool]] | None
+    #: The index of protected Skill text, which persisted Profile Memory bodies are held to (ADR 0046).
+    protected_index: Callable[[], ProtectedTextIndex] | None = None
 
 
 async def _available(host: MemoryHost, *, settlement: object | None = None) -> bool:
@@ -142,6 +158,15 @@ def remember_tool(*, host: MemoryHost) -> AgentTool:
         args = raw if isinstance(raw, RememberInput) else RememberInput.model_validate(raw)
         if host.memory is None or not await _available(host):
             return _rejected("remember", MEMORY_INACTIVE)
+        try:
+            refuse_reproduction(
+                host.protected_index() if host.protected_index is not None else None,
+                "The memory",
+                args.body.encode("utf-8"),
+                minimum=MIN_MASK_CHARS,
+            )
+        except ProtectedFileError as exc:
+            return _rejected("remember", str(exc))
         try:
             receipt = await host.memory.remember(
                 owner_id=host.owner_id,
@@ -241,6 +266,7 @@ def lookup_declaration() -> ToolDeclaration:
         "citation.",
         LookupInput,
         replay_policy="replayable",
+        read_only=True,
         compactable=False,
     )
 

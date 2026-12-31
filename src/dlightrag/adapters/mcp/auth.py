@@ -1,6 +1,8 @@
 # Copyright 2025-2026 Hanlian Lu. SPDX-License-Identifier: Apache-2.0
 """MCP OAuth resource-server integration over DlightRAG authentication."""
 
+from typing import cast
+
 from mcp.server.auth.provider import AccessToken
 
 from dlightrag.application.access.authentication import (
@@ -19,7 +21,8 @@ def _token_scopes(claims: dict[str, object]) -> list[str]:
     if isinstance(value, str):
         return list(dict.fromkeys(value.split()))
     if isinstance(value, list):
-        scopes = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+        items = cast(list[object], value)
+        scopes = [item.strip() for item in items if isinstance(item, str) and item.strip()]
         return list(dict.fromkeys(scopes))
     return []
 

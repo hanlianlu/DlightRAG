@@ -673,6 +673,8 @@ test('a mark’s name is its colour in the mode the chart is drawn in', () => {
   const colours = (mode) => plan(lined()).option && Core.prepare(lined(), {}, 720, {themes: Core.themes(structure, palette[mode])}).option.series.map((s) => s.color ?? s.itemStyle.color);
   assert.deepEqual(colours('light'), [palette.light.categorical[1], palette.light.categorical[4]]);
   assert.deepEqual(colours('dark'), [palette.dark.categorical[1], palette.dark.categorical[4]]);
+  assert.equal(Core.themes(structure, palette.light).categorical.marks.fifth, palette.light.categorical[7]);
+  assert.equal(Core.themes(structure, palette.dark).categorical.marks.fifth, palette.dark.categorical[7]);
 });
 
 test('what an option holds for a narrow figure is taken there and nowhere else', () => {
@@ -731,4 +733,81 @@ test('bars that lie down on a narrow figure take their reference line and their 
 test('categories an axis declares wrap as those of rows do', () => {
   const spec = chart({xAxis: {type: 'category', data: ['A long name of a step', 'Another one']}, yAxis: {}, series: [{type: 'line', data: [1, 2]}]});
   assert.equal(plan(spec, {}, 800).option.xAxis.axisLabel.overflow, 'break');
+});
+
+test('object category items are unwrapped before measuring or wrapping instead of measuring [object Object]', () => {
+  const shortObjects = [
+    {value: 'Q1', textStyle: {fontWeight: 'bold'}},
+    {value: 'Q2'},
+    {value: 'Q3'},
+    {value: 'Q4'},
+  ];
+  const barSpec = chart({
+    xAxis: {type: 'category', data: shortObjects},
+    yAxis: {type: 'value'},
+    series: [{type: 'bar', data: [1, 2, 3, 4]}],
+  });
+  // Short object categories stay vertical even on a narrow figure (would falsely flip if measured as "[object Object]").
+  assert.equal(plan(barSpec, {}, 360).horizontal, false);
+  // Long object categories on a line chart still receive wrapping.
+  const longObjects = [{value: 'A long name of a step'}, {value: 'Another step name'}];
+  const lineSpec = chart({
+    xAxis: {type: 'category', data: longObjects},
+    yAxis: {type: 'value'},
+    series: [{type: 'line', data: [1, 2]}],
+  });
+  assert.equal(plan(lineSpec, {}, 800).option.xAxis.axisLabel.overflow, 'break');
+});
+
+test('pastTheBars reserves room for default unformatted horizontal bar labels and {c} templates', () => {
+  const horiz = (label, values) =>
+    chart({
+      xAxis: {type: 'value'},
+      yAxis: {type: 'category', data: ['A', 'B']},
+      series: [{type: 'bar', label, data: values}],
+    });
+  // Default unformatted label ({show: true, position: 'right'}) reserves more room for larger formatted numbers.
+  const smallRight = plan(horiz({show: true, position: 'right'}, [5, 8]), {}, 600).option.grid.right;
+  const bigRight = plan(horiz({show: true, position: 'right'}, [5, 1284567]), {}, 600).option.grid.right;
+  assert.ok(bigRight - smallRight >= 30, `expected >=30px difference, got ${bigRight} vs ${smallRight}`);
+  // Template formatter '{c} 亿元' substitutes actual datum values rather than measuring literal '{c}'.
+  const tmplSmall = plan(horiz({show: true, position: 'right', formatter: '{c} 亿元'}, [5, 8]), {}, 600).option.grid.right;
+  const tmplBig = plan(horiz({show: true, position: 'right', formatter: '{c} 亿元'}, [5, 1284567]), {}, 600).option.grid.right;
+  assert.ok(tmplBig - tmplSmall >= 30, `expected template substitution, got ${tmplBig} vs ${tmplSmall}`);
+});
+
+test('chartHeight reserves space for tall legends and visualMap, and placePies clamps safely in tiny boxes', () => {
+  // Short Cartesian chart with visualMap + multi-row legend expands height to keep a usable plot area.
+  const manySeries = Array.from({length: 6}, (_, i) => ({
+    type: 'line',
+    name: `Very Long Series Name Number ${i + 1}`,
+    data: [i, i + 1],
+  }));
+  const cartesianSpec = chart(
+    {
+      xAxis: {type: 'category', data: ['2024', '2025']},
+      yAxis: {type: 'value'},
+      visualMap: {min: 0, max: 10},
+      series: manySeries,
+    },
+    {aspect: '4:1', minHeight: 100},
+  );
+  const cartesianPlan = plan(cartesianSpec, {}, 400);
+  const plotRoom = cartesianPlan.height - cartesianPlan.option.grid.top - cartesianPlan.option.grid.bottom;
+  assert.ok(plotRoom >= 100, `expected >=100px plot room, got ${plotRoom} (height ${cartesianPlan.height})`);
+
+  // Extreme narrow pie never exceeds the available box width or height.
+  const pieRows = ['Alpha Long Category', 'Beta Long Category', 'Gamma Long Category', 'Delta Long Category'].map(
+    (name, i) => ({name, value: i + 1}),
+  );
+  const pieSpec = chart(
+    {series: [{type: 'pie', data: pieRows}]},
+    {minHeight: 80},
+  );
+  const tinyPie = plan(pieSpec, {}, 120);
+  const [cx, cy] = tinyPie.option.series[0].center;
+  const [inner, outer] = tinyPie.option.series[0].radius;
+  assert.ok(outer > 0 && inner <= outer, `radius ${inner}, ${outer}`);
+  assert.ok(cx - outer >= 0 && cx + outer <= 120, `horizontal bounds ${cx - outer}..${cx + outer} in 120`);
+  assert.ok(cy - outer >= 0 && cy + outer <= tinyPie.height, `vertical bounds ${cy - outer}..${cy + outer} in ${tinyPie.height}`);
 });

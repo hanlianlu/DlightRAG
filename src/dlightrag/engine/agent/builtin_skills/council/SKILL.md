@@ -13,7 +13,3 @@ A recipe, not a runtime: it grants no tools or permissions. You run it with ordi
 4. Write the answer from what the children found: your recommendation, which claims you accepted or rejected and why, and the dissent that remains. Cancel children you no longer need.
 
 The user's veto, cancellation or narrowed scope ends the recipe at once. Children cannot spawn further children.
-
-| Path | Read it when |
-|---|---|
-| `references/routing-cases.md` | Only before changing the `description` above — it is the test set for that line, and a change to it ships only with a re-run |

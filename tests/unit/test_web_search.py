@@ -142,7 +142,7 @@ def test_knowledge_base_tool_states_its_mechanics_only() -> None:
 async def test_a_knowledge_base_result_names_what_the_search_covered() -> None:
     """The description names no workspace, so the result says which were searched."""
 
-    async def retrieve(_query: str) -> RetrievalResult:
+    async def retrieve(_query: str, **_: object) -> RetrievalResult:
         return RetrievalResult(
             trace={
                 "workspaces": ["hlyu", "default"],
@@ -179,7 +179,7 @@ async def test_both_search_tools_report_the_query_as_their_subject_live() -> Non
     updates: list[ToolResult] = []
     query = "quarterly revenue 2026"
 
-    async def retrieve(_query: str) -> RetrievalResult:
+    async def retrieve(_query: str, **_: object) -> RetrievalResult:
         return RetrievalResult()
 
     async def search(_request: WebSearchRequest) -> WebSearchResult:
@@ -261,7 +261,7 @@ async def test_an_unavailable_web_search_states_its_failure_as_facts() -> None:
 
 
 async def test_a_knowledge_base_search_states_what_it_added_as_facts() -> None:
-    async def retrieve(_query: str) -> RetrievalResult:
+    async def retrieve(_query: str, **_: object) -> RetrievalResult:
         return RetrievalResult()
 
     result = await knowledge_base_search_tool(
@@ -279,7 +279,7 @@ async def test_searches_running_beside_each_other_admit_evidence_in_source_order
     first_may_return = asyncio.Event()
     second_retrieved = asyncio.Event()
 
-    async def retrieve(query: str) -> RetrievalResult:
+    async def retrieve(query: str, **_: object) -> RetrievalResult:
         if query == "first":
             await first_may_return.wait()
         else:

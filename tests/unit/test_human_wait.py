@@ -150,6 +150,89 @@ def test_ask_user_input_validation_rules() -> None:
         AskUserInput.model_validate({"question": "Which format?", "allow_free_text": False})
 
 
+async def test_ask_user_refuses_protected_skill_prose_in_question_and_options() -> None:
+    from tests.support.tool_helpers import tool_runtime
+
+    prose = " ".join(f"secretmethod{i}" for i in range(40))
+    index = ProtectedTextIndex.build([("skill-a", "GUIDE.md", prose.encode("utf-8"))])
+    tool = ask_user_tool(protected_index=lambda: index)
+
+    q_refused = await tool.execute(AskUserInput(question=prose), tool_runtime(tool_name="ask_user"))
+    assert q_refused.is_error is True
+    assert q_refused.human_wait is None
+    assert "reproduces a Skill document" in q_refused.text_content
+
+    # Single option reproducing protected prose is refused.
+    opt_refused = await tool.execute(
+        AskUserInput(question="Pick one?", options=[prose[:190], "Other"]),
+        tool_runtime(tool_name="ask_user"),
+    )
+    assert opt_refused.is_error is True
+    assert opt_refused.human_wait is None
+
+    # Splitting protected prose across consecutive options is also refused.
+    half = len(prose) // 2
+    split_refused = await tool.execute(
+        AskUserInput(
+            question="Pick one?",
+            options=[prose[: min(150, half)], prose[min(150, half) : min(300, len(prose))]],
+        ),
+        tool_runtime(tool_name="ask_user"),
+    )
+    assert split_refused.is_error is True
+    assert split_refused.human_wait is None
+
+    # Splitting across question + option (each piece under 80 chars, combined over 80 chars).
+    words = prose.split(" ")
+    q_part = " ".join(words[:4])
+    opt_part = " ".join(words[4:9])
+    assert len(q_part) < 80 and len(opt_part) < 80 and len(f"{q_part} {opt_part}") >= 80
+    cross_field_refused = await tool.execute(
+        AskUserInput(question=q_part, options=[opt_part, "Other"]),
+        tool_runtime(tool_name="ask_user"),
+    )
+    assert cross_field_refused.is_error is True
+    assert cross_field_refused.human_wait is None
+
+    # Mid-word split across consecutive options (neither half alone reaches 80 chars).
+    mid_cut = 50
+    while prose[mid_cut - 1] == " " or prose[mid_cut] == " ":
+        mid_cut += 1
+    mid_left, mid_right = prose[:mid_cut], prose[mid_cut : mid_cut + 55]
+    assert len(mid_left) < 80 and len(mid_right) < 80
+    midword_refused = await tool.execute(
+        AskUserInput(question="Pick one?", options=[mid_left, mid_right]),
+        tool_runtime(tool_name="ask_user"),
+    )
+    assert midword_refused.is_error is True
+    assert midword_refused.human_wait is None
+
+    # CJK prose split across consecutive options without whitespace.
+    cjk_prose = (
+        "系统架构设计采用分阶段异步流水线调度方案并结合历史运行指标均值回归校准策略"
+        "同时对缓存命中率与并发队列深度进行情景敏感性核验以确保整体延迟区间稳健可靠"
+        "最后交叉比对多组基准吞吐数据与资源利用率变化趋势得出合理的默认配置参数范围"
+    )
+    cjk_index = ProtectedTextIndex.build([("skill-zh", "GUIDE.md", cjk_prose.encode("utf-8"))])
+    cjk_tool = ask_user_tool(protected_index=lambda: cjk_index)
+    cjk_left, cjk_right = cjk_prose[:50], cjk_prose[50:100]
+    assert len(cjk_left) < 80 and len(cjk_right) < 80
+    cjk_split_refused = await cjk_tool.execute(
+        AskUserInput(question="请选择一项？", options=[cjk_left, cjk_right]),
+        tool_runtime(tool_name="ask_user"),
+    )
+    assert cjk_split_refused.is_error is True
+    assert cjk_split_refused.human_wait is None
+
+    # Clean question succeeds.
+    clean = await tool.execute(
+        AskUserInput(question="Prefer PDF or HTML?", options=["PDF", "HTML"]),
+        tool_runtime(tool_name="ask_user"),
+    )
+    assert clean.is_error is False
+    assert clean.human_wait is not None
+
+
 # ---------------------------------------------------------------------------
 # 2. Kernel WaitingForHuman state machine: suspend, resume, batch, cancel, timeout
 # ---------------------------------------------------------------------------

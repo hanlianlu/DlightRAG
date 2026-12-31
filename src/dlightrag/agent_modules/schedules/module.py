@@ -168,6 +168,7 @@ class SchedulesModule:
                 run_id=run.facts.run_id,
                 workspaces=run.facts.workspaces,
                 independent=pin.independent,
+                protected_index=run.protected_index,
             )
             tools.update({tool.name: lambda tool=tool: tool for tool in schedule_tools(host=host)})
         if pin.flag:

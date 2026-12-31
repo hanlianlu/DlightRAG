@@ -27,14 +27,19 @@ async def source_download_response(
     except SourceDownloadNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
 
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
     if isinstance(target, LocalDownloadTarget):
         return FileResponse(
             target.path,
             media_type=target.media_type,
             filename=target.filename,
+            headers=headers,
         )
     if isinstance(target, RedirectDownloadTarget):
-        return RedirectResponse(url=target.url, status_code=302)
+        return RedirectResponse(url=target.url, status_code=302, headers=headers)
     raise TypeError("Unsupported source download target")
 
 

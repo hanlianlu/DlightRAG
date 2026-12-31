@@ -35,6 +35,7 @@ from dlightrag.engine.ai.response_policy import (
     ResponseRequestError,
     validate_response_extensions,
 )
+from dlightrag.engine.dependencies import ProviderUnavailableError, TransientDependencyError
 
 _RESPONSE_REPLAY_KEY = "response_replay"
 _RESPONSE_REPLAY_VERSION = 1
@@ -106,8 +107,91 @@ def _has_active_reasoning(reasoning: object) -> bool:
     return isinstance(effort, str) and effort.strip().casefold() not in {"", "none", "off"}
 
 
+#: In-band Responses error codes that indicate a transient upstream outage or
+#: throttling rather than a deterministic request or policy rejection.
+_TRANSIENT_RESPONSE_ERROR_CODES = frozenset(
+    {
+        "api_error",
+        "bad_gateway",
+        "deadline_exceeded",
+        "gateway_timeout",
+        "internal",
+        "internal_error",
+        "model_overloaded",
+        "overloaded",
+        "overloaded_error",
+        "provider_error",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "resource_exhausted",
+        "server_error",
+        "service_unavailable",
+        "timeout",
+        "timeout_error",
+        "too_many_requests",
+        "unavailable",
+        "upstream_error",
+        "vector_store_timeout",
+    }
+)
+_NON_RETRYABLE_RESPONSE_ERROR_CODES = frozenset(
+    {
+        "authentication_error",
+        "billing_hard_limit_reached",
+        "content_policy_violation",
+        "context_length_exceeded",
+        "empty_image_file",
+        "failed_to_download_image",
+        "image_content_policy_violation",
+        "image_file_not_found",
+        "image_file_too_large",
+        "image_parse_error",
+        "image_too_large",
+        "image_too_small",
+        "insufficient_quota",
+        "invalid_api_key",
+        "invalid_base64_image",
+        "invalid_image",
+        "invalid_image_format",
+        "invalid_image_mode",
+        "invalid_image_url",
+        "invalid_prompt",
+        "invalid_request_error",
+        "model_context_window_exceeded",
+        "model_not_found",
+        "permission_error",
+        "unsupported_image_media_type",
+    }
+)
+
+
 class ResponseStatusError(RuntimeError):
     """A Responses request ended without one valid completed model output."""
+
+
+class ResponseUnavailableError(ResponseStatusError, ProviderUnavailableError):
+    """A Responses request or stream failed in-band for a transient provider reason."""
+
+    def __init__(self, message: str) -> None:
+        TransientDependencyError.__init__(self, "providers", message)
+
+
+def _response_error(
+    message: str,
+    code: object,
+    *,
+    default_transient: bool,
+) -> ResponseStatusError:
+    normalized = str(code).strip().casefold() if isinstance(code, str) and code.strip() else None
+    suffix = f" ({code})" if code else ""
+    detail = f"{message}{suffix}"
+    if normalized in _TRANSIENT_RESPONSE_ERROR_CODES:
+        return ResponseUnavailableError(detail)
+    if normalized in _NON_RETRYABLE_RESPONSE_ERROR_CODES:
+        return ResponseStatusError(detail)
+    if default_transient and normalized is None:
+        return ResponseUnavailableError(detail)
+    return ResponseStatusError(detail)
 
 
 def _response_content(
@@ -561,8 +645,7 @@ def _terminal_status(response: Any) -> str:
     if status == "failed":
         error = getattr(response, "error", None)
         code = getattr(error, "code", None)
-        suffix = f" ({code})" if code else ""
-        raise ResponseStatusError(f"Responses request failed{suffix}")
+        raise _response_error("Responses request failed", code, default_transient=True)
     if status not in {"completed", "incomplete"}:
         raise ResponseStatusError(f"Responses request ended in unsupported status {status!r}")
     if status == "incomplete":
@@ -574,7 +657,7 @@ def _terminal_status(response: Any) -> str:
 
 def _completion_output(response: Any) -> CompletionOutput:
     status = _terminal_status(response)
-    text, _reasoning, calls, refusals = _response_parts(response)
+    text, reasoning, calls, refusals = _response_parts(response)
     if refusals:
         raise ResponseStatusError("Responses request was refused")
     if calls:
@@ -587,6 +670,7 @@ def _completion_output(response: Any) -> CompletionOutput:
         usage_details=usage_to_dict(usage),
         cost_details=_cost_details(usage),
         stop_reason="stop" if status == "completed" else "length",
+        reasoning=reasoning,
     )
 
 
@@ -819,8 +903,7 @@ class _ResponseStreamAccumulator:
         if event_type == "error":
             message = getattr(event, "message", None) or "Responses stream error"
             code = getattr(event, "code", None)
-            suffix = f" ({code})" if code else ""
-            raise ResponseStatusError(f"{message}{suffix}")
+            raise _response_error(str(message), code, default_transient=True)
         if event_type in {
             "response.completed",
             "response.incomplete",
@@ -882,7 +965,10 @@ class _ResponseStreamAccumulator:
             return None
         if event_type in self._IGNORED_EVENTS:
             return None
-        raise ResponseStatusError(f"unsupported Response stream event {event_type!r}")
+        # Providers add benign lifecycle/progress SSE events over time; ignore
+        # unrecognized event types so live streams do not abort mid-response.
+        logger.debug("Ignoring unrecognized Responses stream event %r", event_type)
+        return None
 
     def take_reasoning(self) -> str | None:
         """Return and clear the reasoning text the last accepted event added, if any."""
@@ -893,7 +979,7 @@ class _ResponseStreamAccumulator:
     def response(self) -> Any:
         """Return the one validated terminal Response, never partial event state."""
         if self._terminal is None:
-            raise ResponseStatusError("Response stream ended without a terminal event")
+            raise ResponseUnavailableError("Response stream ended without a terminal event")
         if self._validated:
             return self._terminal
         status = _terminal_status(self._terminal)
@@ -1050,7 +1136,6 @@ async def stream_response_text(
     response_format: dict[str, Any] | None,
     model_kwargs: dict[str, Any] | None,
     usage_holder: dict[str, Any] | None,
-    set_reasoning: Callable[[str], None],
     prompt_cache_key: str | None = None,
     official_openai: bool = False,
     openrouter: bool = False,
@@ -1074,8 +1159,6 @@ async def stream_response_text(
             yield delta
     response = accumulator.response()
     _completion_output(response)
-    _text, reasoning, _calls, _refusals = _response_parts(response)
-    set_reasoning(reasoning)
     usage = getattr(response, "usage", None)
     capture_stream_usage(usage_holder, usage, cost_fn=_cost_details)
     capture_served_model(usage_holder, getattr(response, "model", None))
@@ -1083,6 +1166,7 @@ async def stream_response_text(
 
 __all__ = [
     "ResponseStatusError",
+    "ResponseUnavailableError",
     "complete_response",
     "complete_response_tool_turn",
     "complete_response_tool_turn_streaming",

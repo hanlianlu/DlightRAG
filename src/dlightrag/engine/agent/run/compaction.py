@@ -13,7 +13,7 @@ import asyncio
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from dlightrag.engine.agent.run.compaction_prompt import (
     COMPACTION_SYSTEM_PROMPT,
@@ -42,7 +42,7 @@ from dlightrag.engine.agent.session.projection import (
 )
 from dlightrag.engine.agent.session.provenance import PendingCall, prompt_digests
 from dlightrag.engine.agent.session.repository import AgentSessionSnapshot
-from dlightrag.engine.agent.tool_content import ToolResourceAttachmentPart, ToolTextPart
+from dlightrag.engine.agent.tool_content import ToolTextPart
 from dlightrag.engine.ai.capacity import ContextPolicy, ModelProfile
 from dlightrag.engine.ai.reasoning import cheapest_supported_reasoning
 from dlightrag.engine.ai.tokens import estimate_messages_tokens, estimate_tokens
@@ -182,10 +182,11 @@ def _transcript(messages: Sequence[Mapping[str, Any]]) -> str:
         role = str(message.get("role", ""))
         content = message.get("content")
         if isinstance(content, list):
+            blocks = cast(list[Any], content)
             text = "\n".join(
-                str(block.get("text", ""))
-                for block in content
-                if isinstance(block, dict) and block.get("text")
+                str(cast(dict[str, Any], block).get("text", ""))
+                for block in blocks
+                if isinstance(block, dict) and cast(dict[str, Any], block).get("text")
             )
         elif isinstance(content, str):
             text = content
@@ -193,10 +194,16 @@ def _transcript(messages: Sequence[Mapping[str, Any]]) -> str:
             text = ""
         call_lines: list[str] = []
         for call in message.get("tool_calls") or ():
-            name = call.get("function", {}).get("name") if isinstance(call, Mapping) else ""
-            arguments = (
-                call.get("function", {}).get("arguments") if isinstance(call, Mapping) else ""
-            )
+            if isinstance(call, Mapping):
+                func = cast(Mapping[str, Any], call).get("function")
+                func_map: Mapping[str, Any] = (
+                    cast(Mapping[str, Any], func) if isinstance(func, Mapping) else {}
+                )
+                name: Any = func_map.get("name")
+                arguments: Any = func_map.get("arguments")
+            else:
+                name = ""
+                arguments = ""
             call_lines.append(f"call {name}({arguments})".rstrip())
         entry = text
         if call_lines:
@@ -598,14 +605,17 @@ class CompactionCoordinator:
         # Compaction).
         budget = self._context_policy.compaction_trigger(self._model_profile)
         starts = compaction_starts(target)
-        if not starts:
-            return tuple(target)
         boundaries: list[tuple[int, int]] = []
-        if starts[0] > 0:
-            boundaries.append((0, starts[0]))
-        for position, start in enumerate(starts):
-            boundary = starts[position + 1] if position + 1 < len(starts) else len(target)
-            boundaries.append((start, boundary))
+        if not starts:
+            if not target:
+                return ()
+            boundaries.append((0, len(target)))
+        else:
+            if starts[0] > 0:
+                boundaries.append((0, starts[0]))
+            for position, start in enumerate(starts):
+                boundary = starts[position + 1] if position + 1 < len(starts) else len(target)
+                boundaries.append((start, boundary))
         superseded = superseded_questions(target)
         end = 0
         accumulated_tokens = 0
@@ -642,7 +652,7 @@ def _tool_result_payload_chars(entry: ToolResultMessageEntry) -> int:
     for part in entry.result.parts:
         if isinstance(part, ToolTextPart):
             total += len(part.text)
-        elif isinstance(part, ToolResourceAttachmentPart):
+        else:
             total += _MICRO_COMPACT_ATTACHMENT_CHARS
     return total
 

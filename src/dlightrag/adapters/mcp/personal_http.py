@@ -6,10 +6,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx2
@@ -27,11 +27,17 @@ from dlightrag.application.connections.models import (
     RemoteToolError,
     UnsupportedResultError,
 )
-from dlightrag.application.connections.policy import ConnectionPolicy, StatedHeaders
+from dlightrag.application.connections.policy import (
+    MAX_RESOURCE_CURSOR_CHARS,
+    ConnectionPolicy,
+    StatedHeaders,
+    resource_cursor_problem,
+    resource_uri_problem,
+)
 from dlightrag.engine.agent.tools.contracts import ToolResult
 from dlightrag.engine.network_admission import (
-    _normalize_host_patterns,
-    _resolve_public_target,
+    normalize_host_patterns,
+    resolve_public_target,
     validate_credential_free_query,
 )
 
@@ -39,20 +45,39 @@ logger = logging.getLogger(__name__)
 
 # How many exchanges one failure line may carry: enough for discovery, consent, exchange and retry.
 _EXCHANGE_LOG_LIMIT = 12
-# One page cursor and one resource URI: the same bound discovery puts on a cursor, and a URI a
-# remote can state without turning a listing into a payload.
-_MAX_CURSOR_CHARS = 2048
-_MAX_RESOURCE_URI_CHARS = 4096
 _MAX_REMOTE_ERROR_CHARS = 2000
 
-_PRIVATE_SESSION = ContextVar("private_mcp_session", default=False)
+PRIVATE_SESSION = ContextVar("private_mcp_session", default=False)
+
+_SDK_LOGGER_PREFIXES = ("mcp.", "httpx2", "httpcore")
+_KNOWN_SDK_LOGGERS = (
+    # Used by mcp.client.session (line 78) for client protocol diagnostics.
+    "client",
+    "mcp",
+    "mcp.client",
+    "mcp.client.auth",
+    "mcp.client.auth.oauth2",
+    "mcp.client.streamable_http",
+    "httpx2",
+    "httpcore",
+    "httpcore2",
+    "httpcore2.connection",
+    "httpcore2.http11",
+    "httpcore2.proxy",
+)
+
+
+def _is_sdk_logger(name: str) -> bool:
+    return name in {"mcp", "client"} or name.startswith(_SDK_LOGGER_PREFIXES)
 
 
 class _PrivateSdkLogs(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         # SDK diagnostics may contain entire remote messages and OAuth values.
         # The owner module emits only redacted status, not SDK diagnostics.
-        return not _PRIVATE_SESSION.get()
+        if not PRIVATE_SESSION.get():
+            return True
+        return not _is_sdk_logger(record.name)
 
 
 def _unsupported_result(exc: BaseException) -> UnsupportedResultError | None:
@@ -60,7 +85,7 @@ def _unsupported_result(exc: BaseException) -> UnsupportedResultError | None:
     if isinstance(exc, UnsupportedResultError):
         return exc
     if isinstance(exc, BaseExceptionGroup):
-        for inner in exc.exceptions:
+        for inner in cast(BaseExceptionGroup[BaseException], exc).exceptions:
             if (found := _unsupported_result(inner)) is not None:
                 return found
     return None
@@ -71,19 +96,51 @@ def _remote_tool_error(exc: BaseException) -> RemoteToolError | None:
     if isinstance(exc, RemoteToolError):
         return exc
     if isinstance(exc, BaseExceptionGroup):
-        for inner in exc.exceptions:
+        for inner in cast(BaseExceptionGroup[BaseException], exc).exceptions:
             if (found := _remote_tool_error(inner)) is not None:
                 return found
     return None
 
 
+def _redact_token(text: str, access: CredentialAccess | None) -> str:
+    """Replace this Connection's secret (raw and JSON-escaped) when non-empty.
+
+    Never rewrites every character on an empty secret. Redacting JSON-escaped forms before raw
+    prevents stray backslashes when a token contains quotes or backslashes inside JSON payloads.
+    """
+    if access is None:
+        return text
+    secret = access.token.get_secret_value()
+    if not secret:
+        return text
+    for needle in dict.fromkeys(
+        (
+            json.dumps(secret)[1:-1],
+            json.dumps(secret, ensure_ascii=False)[1:-1],
+            secret,
+        )
+    ):
+        text = text.replace(needle, "[redacted]")
+    return text
+
+
+def _redact_json_value(value: Any, access: CredentialAccess | None) -> Any:
+    """Recursively redact this Connection's secret from every string in a JSON structure."""
+    if isinstance(value, str):
+        return _redact_token(value, access)
+    if isinstance(value, list):
+        return [_redact_json_value(item, access) for item in cast(list[Any], value)]
+    if isinstance(value, dict):
+        return {
+            _redact_json_value(key, access): _redact_json_value(item, access)
+            for key, item in cast(dict[Any, Any], value).items()
+        }
+    return value
+
+
 def _sanitize_remote_error(parts: Sequence[str], *, access: CredentialAccess | None) -> str:
     """Bound, redact, and strip control characters from remote ``isError`` text."""
-    text = "\n".join(parts)
-    if access is not None:
-        secret = access.token.get_secret_value()
-        if secret:
-            text = text.replace(secret, "[redacted]")
+    text = _redact_token("\n".join(parts), access)
     cleaned = "".join(
         ch
         for ch in text
@@ -101,7 +158,11 @@ def _leaf_failures(exc: BaseException) -> list[BaseException]:
     ``ExceptionGroup``: the group's own name says nothing an operator can act on.
     """
     if isinstance(exc, BaseExceptionGroup):
-        return [leaf for inner in exc.exceptions for leaf in _leaf_failures(inner)]
+        return [
+            leaf
+            for inner in cast(BaseExceptionGroup[BaseException], exc).exceptions
+            for leaf in _leaf_failures(inner)
+        ]
     return [exc]
 
 
@@ -123,12 +184,36 @@ def oauth_failure_category(exc: BaseException) -> str:
     return ", ".join(described) or type(exc).__name__
 
 
-def _protect_sdk_logs() -> None:
-    for name in tuple(logging.Logger.manager.loggerDict):
-        if name.startswith(("mcp.", "httpx2", "httpcore")):
-            logger = logging.getLogger(name)
-            if not any(isinstance(item, _PrivateSdkLogs) for item in logger.filters):
-                logger.addFilter(_PrivateSdkLogs())
+def _attach_private_log_filter(target: logging.Filterer) -> None:
+    if not any(isinstance(item, _PrivateSdkLogs) for item in target.filters):
+        target.addFilter(_PrivateSdkLogs())
+
+
+def protect_sdk_logs() -> None:
+    """Suppress SDK diagnostic records during private MCP sessions, including lazy child loggers.
+
+    Python logger filters do not run on propagated child records, and SDK loggers such as
+    ``httpcore2.http11`` and ``mcp.client.auth.oauth2`` are created lazily when transports or OAuth
+    providers initialize. Filtering root and logger handlers catches propagated children while
+    filtering SDK loggers directly covers non-propagating loggers too.
+    """
+    root = logging.getLogger()
+    for handler in tuple(root.handlers):
+        _attach_private_log_filter(handler)
+    if isinstance(logging.lastResort, logging.Handler):
+        _attach_private_log_filter(logging.lastResort)
+    sdk_names: set[str] = set(_KNOWN_SDK_LOGGERS)
+    for name, existing in list(logging.Logger.manager.loggerDict.items()):
+        if _is_sdk_logger(name):
+            sdk_names.add(name)
+        elif isinstance(existing, logging.Logger):
+            for handler in tuple(existing.handlers):
+                _attach_private_log_filter(handler)
+    for name in sdk_names:
+        sdk_logger = logging.getLogger(name)
+        _attach_private_log_filter(sdk_logger)
+        for handler in tuple(sdk_logger.handlers):
+            _attach_private_log_filter(handler)
 
 
 def _bounded_instructions(
@@ -144,17 +229,15 @@ def _bounded_instructions(
         return None
     if len(instructions.encode()) > policy.max_instruction_bytes:
         raise ConnectionsError("MCP instructions too large")
-    if access is not None:
-        return instructions.replace(access.token.get_secret_value(), "[redacted]")
-    return instructions
+    return _redact_token(instructions, access)
 
 
 def _cursor_params(cursor: str | None) -> types.PaginatedRequestParams | None:
     """One page cursor as the request's pagination, or no pagination at all."""
     if not cursor:
         return None
-    if len(cursor) > _MAX_CURSOR_CHARS:
-        raise ConnectionsError("MCP resource cursor rejected")
+    if (problem := resource_cursor_problem(cursor)) is not None:
+        raise ConnectionsError(problem, 422)
     return types.PaginatedRequestParams(cursor=cursor)
 
 
@@ -183,7 +266,7 @@ def _template_line(template: types.ResourceTemplate) -> str:
 def _render_listing(lines: list[str], *, next_cursor: str | None, empty: str) -> str:
     """A bounded page of listing lines, plus the cursor that asks the server for the next one."""
     if next_cursor is not None:
-        if not next_cursor or len(next_cursor) > _MAX_CURSOR_CHARS:
+        if not next_cursor or len(next_cursor) > MAX_RESOURCE_CURSOR_CHARS:
             raise ConnectionsError("MCP resource cursor rejected")
         lines.append(f"next cursor: {next_cursor}")
     return "\n".join(lines) if lines else empty
@@ -254,8 +337,7 @@ def _bounded_resource_result(
     content: str, *, policy: ConnectionPolicy, access: CredentialAccess | None
 ) -> ToolResult:
     """One resource result under the same token redaction and byte quota as a tool result."""
-    if access is not None:
-        content = content.replace(access.token.get_secret_value(), "[redacted]")
+    content = _redact_token(content, access)
     if len(content.encode()) > policy.max_result_bytes:
         raise ConnectionsError("MCP result quota exceeded")
     return ToolResult.text(content)
@@ -278,7 +360,7 @@ class _BoundedStream(httpx2.AsyncByteStream):
         await self._stream.aclose()
 
 
-def _exchange_suffix(transport: _AdmittedTransport | None) -> str:
+def _exchange_suffix(transport: AdmittedTransport | None) -> str:
     """What this session asked and what it was answered, for the one line a failure writes.
 
     A method, a host, a path and a status carry no query, no body and no credential, and they are
@@ -290,7 +372,7 @@ def _exchange_suffix(transport: _AdmittedTransport | None) -> str:
     return " (requests: " + "; ".join(transport.exchanges) + ")"
 
 
-class _AdmittedTransport(httpx2.AsyncBaseTransport):
+class AdmittedTransport(httpx2.AsyncBaseTransport):
     def __init__(
         self,
         endpoint: str,
@@ -358,9 +440,9 @@ class _AdmittedTransport(httpx2.AsyncBaseTransport):
             raise ConnectionsError("MCP target rejected by network policy")
         validate_credential_free_query(str(url))
         async with asyncio.timeout(self._policy.connect_timeout):
-            target = await _resolve_public_target(
+            target = await resolve_public_target(
                 str(url),
-                allow_private_hosts=_normalize_host_patterns(self._policy.allow_private_hosts),
+                allow_private_hosts=normalize_host_patterns(self._policy.allow_private_hosts),
             )
         parts = urlsplit(str(url))
         address = target.addresses[0]
@@ -384,7 +466,7 @@ class _AdmittedTransport(httpx2.AsyncBaseTransport):
         )
         if self._oauth and "authorization" in request.headers:
             authorization = request.headers["authorization"]
-            if authorization.startswith("Bearer ") and not same_origin:
+            if authorization.lower().startswith("bearer ") and not same_origin:
                 raise ConnectionsError("OAuth credential audience rejected")
             headers["authorization"] = authorization
         # What this endpoint needs stated, and then the credential in the header it named. The
@@ -393,7 +475,7 @@ class _AdmittedTransport(httpx2.AsyncBaseTransport):
         if same_origin:
             for name, value in self._endpoint_headers:
                 headers[name.lower()] = value
-        if self._token is not None:
+        if self._token is not None and same_origin:
             name = self._credential_header.lower()
             if any(stated.lower() == name for stated, _ in self._endpoint_headers):
                 raise ConnectionsError("MCP credential header collision")
@@ -438,6 +520,12 @@ class PersonalMcpClient:
             )
         )
 
+    def create_transport(self) -> httpx2.AsyncBaseTransport:
+        """Build one fresh inner HTTP transport, ensuring any newly created SDK loggers are filtered."""
+        inner = self._transport_factory()
+        protect_sdk_logs()
+        return inner
+
     async def call(
         self,
         *,
@@ -451,13 +539,13 @@ class PersonalMcpClient:
         """One fresh SDK session, no OAuth flow, discovery, resumption or replay."""
         if len(json.dumps(arguments).encode()) > policy.max_call_argument_bytes:
             raise ConnectionsError("MCP arguments exceed policy")
-        _protect_sdk_logs()
-        token = _PRIVATE_SESSION.set(True)
-        transport = _AdmittedTransport(
+        protect_sdk_logs()
+        token = PRIVATE_SESSION.set(True)
+        transport = AdmittedTransport(
             endpoint,
             access,
             policy,
-            self._transport_factory(),
+            self.create_transport(),
             foreground=True,
             endpoint_headers=endpoint_headers,
         )
@@ -504,8 +592,7 @@ class PersonalMcpClient:
                 if non_text:
                     omission_note = f"[omitted {len(non_text)} non-text content item(s)]"
                     content = f"{content}\n{omission_note}" if content else omission_note
-                if access is not None:
-                    content = content.replace(access.token.get_secret_value(), "[redacted]")
+                content = _redact_token(content, access)
                 if len(content.encode()) > policy.max_result_bytes:
                     raise ConnectionsError("MCP result quota exceeded")
                 return ToolResult.text(content)
@@ -523,7 +610,7 @@ class PersonalMcpClient:
                 raise ConnectionsError("MCP authentication failed", 401) from None
             raise ConnectionsError("MCP call failed; outcome may be unknown") from None
         finally:
-            _PRIVATE_SESSION.reset(token)
+            PRIVATE_SESSION.reset(token)
 
     @asynccontextmanager
     async def _resource_session(
@@ -533,15 +620,15 @@ class PersonalMcpClient:
         access: CredentialAccess | None,
         policy: ConnectionPolicy,
         endpoint_headers: StatedHeaders,
-    ) -> AsyncIterator[ClientSession]:
+    ) -> AsyncGenerator[ClientSession]:
         """One fresh admitted SDK session for a read, with no flow, resumption or replay."""
-        _protect_sdk_logs()
-        token = _PRIVATE_SESSION.set(True)
-        transport = _AdmittedTransport(
+        protect_sdk_logs()
+        token = PRIVATE_SESSION.set(True)
+        transport = AdmittedTransport(
             endpoint,
             access,
             policy,
-            self._transport_factory(),
+            self.create_transport(),
             foreground=True,
             endpoint_headers=endpoint_headers,
         )
@@ -571,7 +658,7 @@ class PersonalMcpClient:
                 raise ConnectionsError("MCP authentication failed", 401) from None
             raise ConnectionsError("MCP resource request failed") from None
         finally:
-            _PRIVATE_SESSION.reset(token)
+            PRIVATE_SESSION.reset(token)
 
     async def list_resources(
         self,
@@ -642,12 +729,8 @@ class PersonalMcpClient:
         uri: str,
     ) -> ToolResult:
         """Read one resource; text reaches the model, a binary is named and bounded."""
-        if (
-            not uri
-            or len(uri) > _MAX_RESOURCE_URI_CHARS
-            or any(ord(char) < 32 or ord(char) == 127 for char in uri)
-        ):
-            raise ConnectionsError("MCP resource URI rejected")
+        if (problem := resource_uri_problem(uri)) is not None:
+            raise ConnectionsError(problem, 422)
         async with self._resource_session(
             endpoint=endpoint,
             access=access,
@@ -677,12 +760,10 @@ class PersonalMcpClient:
             policy=policy,
             endpoint_headers=endpoint_headers,
         )
-        if access is not None:
-            encoded = json.dumps(discovered.tools).replace(
-                json.dumps(access.token.get_secret_value())[1:-1], "[redacted]"
-            )
+        if access is not None and access.token.get_secret_value():
             return McpDiscovery(
-                tools=tuple(json.loads(encoded)), instructions=discovered.instructions
+                tools=tuple(_redact_json_value(tool, access) for tool in discovered.tools),
+                instructions=discovered.instructions,
             )
         return discovered
 
@@ -696,15 +777,15 @@ class PersonalMcpClient:
         endpoint_headers: StatedHeaders = (),
     ) -> McpDiscovery:
         """Settings-only SDK negotiation; foreground never uses this path."""
-        _protect_sdk_logs()
-        token = _PRIVATE_SESSION.set(True)
+        protect_sdk_logs()
+        token = PRIVATE_SESSION.set(True)
         transport = None
         try:
-            transport = _AdmittedTransport(
+            transport = AdmittedTransport(
                 endpoint,
                 access,
                 policy,
-                self._transport_factory(),
+                self.create_transport(),
                 oauth=auth is not None,
                 endpoint_headers=endpoint_headers,
             )
@@ -793,4 +874,4 @@ class PersonalMcpClient:
                 raise refusal from None
             raise ConnectionsError("MCP discovery failed") from None
         finally:
-            _PRIVATE_SESSION.reset(token)
+            PRIVATE_SESSION.reset(token)

@@ -12,7 +12,7 @@ import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
@@ -81,7 +81,14 @@ from .models import (
     StoredGrant,
     UnsupportedResultError,
 )
-from .policy import GrantKind, StatedHeaders, credential_header_problem, endpoint_headers_problem
+from .policy import (
+    GrantKind,
+    StatedHeaders,
+    credential_header_problem,
+    endpoint_headers_problem,
+    resource_cursor_problem,
+    resource_uri_problem,
+)
 from .presets import PRESETS
 
 logger = logging.getLogger(__name__)
@@ -140,6 +147,17 @@ def _failure_name(exc: BaseException) -> str:
 _MAX_REFRESH_SLEEP_SECONDS = 30.0
 # How soon a loop retries a store that failed.
 _STORE_RETRY_SECONDS = 1.0
+# Per-owner and process-wide limits on concurrent in-flight OAuth flows so one user cannot
+# exhaust authorization slots for every other user on the deployment.
+_MAX_AUTHORIZATIONS_PER_OWNER = 4
+_MAX_AUTHORIZATIONS_GLOBAL = 64
+
+
+@dataclass(frozen=True, slots=True)
+class _ActiveAuthorization:
+    owner_id: str
+    task: asyncio.Task[None]
+
 
 # The catalogue is static, so the projection is built once and shared by every read.
 _PRESET_VIEWS: tuple[PresetView, ...] = tuple(
@@ -170,8 +188,9 @@ class Connections:
     ) -> None:
         self._notices = notices
         self._oauth = oauth
-        self._authorizations: dict[str, asyncio.Task[None]] = {}
-        self._authorization_slots = asyncio.Semaphore(4)
+        self._authorizations: dict[str, _ActiveAuthorization] = {}
+        self._reserved_authorizations: dict[str, str] = {}
+        self._authorization_slots = asyncio.Semaphore(_MAX_AUTHORIZATIONS_GLOBAL)
         self._cipher = GrantCipher(cipher)
         self._store = store
         self._mcp = mcp
@@ -528,6 +547,13 @@ class Connections:
         resources = self._resources
         if resources is None:
             raise ConnectionsError("MCP resources unavailable", 503)
+        # Validate caller-supplied URI/cursor shape before gating or observing so malformed
+        # model arguments never degrade a healthy Connection.
+        if operation == "read_resource":
+            if (problem := resource_uri_problem(uri)) is not None:
+                raise ConnectionsError(problem, 422)
+        elif (problem := resource_cursor_problem(cursor)) is not None:
+            raise ConnectionsError(problem, 422)
         await claim.check_cancelled()
         dispatch: DispatchCredentials | None = None
         error = "transport"
@@ -581,7 +607,10 @@ class Connections:
             dispatch = None  # as for a tool call: a stop is no fact about the Connection
             raise
         except ConnectionsError as exc:
-            error = "authentication" if exc.status == 401 else "transport"
+            if exc.status == 422:
+                dispatch = None  # client input validation refusal is not a Connection fault
+            else:
+                error = "authentication" if exc.status == 401 else "transport"
             raise
         except Exception as exc:  # noqa: BLE001 - nothing foreign may reach the model
             # A read has no dispatch ledger and its result is model-visible: anything the
@@ -905,36 +934,59 @@ class Connections:
         """
         if self._oauth is None:
             raise ConnectionsError("OAuth callback deployment is not configured", 503)
-        if len(self._authorizations) >= 4:
+        # Count active flows and pending reservations synchronously before any await so concurrent
+        # callers for the same owner (or globally) cannot race past the cap.
+        owner_inflight = sum(
+            1 for active in self._authorizations.values() if active.owner_id == owner_id
+        ) + sum(
+            1
+            for reserved_owner in self._reserved_authorizations.values()
+            if reserved_owner == owner_id
+        )
+        total_inflight = len(self._authorizations) + len(self._reserved_authorizations)
+        if (
+            owner_inflight >= _MAX_AUTHORIZATIONS_PER_OWNER
+            or total_inflight >= _MAX_AUTHORIZATIONS_GLOBAL
+        ):
             raise ConnectionsError("Authorization quota exceeded", 429)
-        callback_url = self._policy.oauth_callback_url or callback_url
-        if problem := oauth_callback_problem(callback_url):
-            raise ConnectionsError(problem, 422)
-        revision, items = await self._store.read(owner_id)
-        item = next((item for item in items if item.connection_id == connection_id), None)
-        if item is None:
-            raise ConnectionsError("Connection not found", 404)
-        if revision != expected_revision:
-            raise ConnectionsError("Connections revision changed")
-        candidate = endpoint if endpoint is not None else item.endpoint
-        self._validate_endpoint(candidate)
-        flow = OAuthFlow(uuid.uuid4().hex, owner_id, connection_id, self._worker, candidate)
-        # Fail missing keys before any external registration or flow mutation.
-        self._cipher.encrypt(
-            SecretStr("{}"), owner_id=owner_id, connection_id=connection_id, grant_id=flow.flow_id
-        )
-        await self._store.create_oauth_flow(
-            flow=flow,
-            expected_revision=expected_revision,
-            lifetime=self._policy.oauth_timeout,
-            lease=10,
-        )
-        ready: asyncio.Future[AuthorizationStart] = asyncio.get_running_loop().create_future()
-        task = asyncio.create_task(
-            self._authorize_flow(flow, callback_url, ready, endpoint_headers=item.endpoint_headers)
-        )
-        self._authorizations[flow.flow_id] = task
-        task.add_done_callback(lambda _: self._authorizations.pop(flow.flow_id, None))
+        reservation_id = uuid.uuid4().hex
+        self._reserved_authorizations[reservation_id] = owner_id
+        try:
+            callback_url = self._policy.oauth_callback_url or callback_url
+            if problem := oauth_callback_problem(callback_url):
+                raise ConnectionsError(problem, 422)
+            revision, items = await self._store.read(owner_id)
+            item = next((item for item in items if item.connection_id == connection_id), None)
+            if item is None:
+                raise ConnectionsError("Connection not found", 404)
+            if revision != expected_revision:
+                raise ConnectionsError("Connections revision changed")
+            candidate = endpoint if endpoint is not None else item.endpoint
+            self._validate_endpoint(candidate)
+            flow = OAuthFlow(uuid.uuid4().hex, owner_id, connection_id, self._worker, candidate)
+            # Fail missing keys before any external registration or flow mutation.
+            self._cipher.encrypt(
+                SecretStr("{}"),
+                owner_id=owner_id,
+                connection_id=connection_id,
+                grant_id=flow.flow_id,
+            )
+            await self._store.create_oauth_flow(
+                flow=flow,
+                expected_revision=expected_revision,
+                lifetime=self._policy.oauth_timeout,
+                lease=10,
+            )
+            ready: asyncio.Future[AuthorizationStart] = asyncio.get_running_loop().create_future()
+            task = asyncio.create_task(
+                self._authorize_flow(
+                    flow, callback_url, ready, endpoint_headers=item.endpoint_headers
+                )
+            )
+            self._authorizations[flow.flow_id] = _ActiveAuthorization(owner_id=owner_id, task=task)
+            task.add_done_callback(lambda _: self._authorizations.pop(flow.flow_id, None))
+        finally:
+            self._reserved_authorizations.pop(reservation_id, None)
         try:
             async with asyncio.timeout(self._policy.discovery_timeout):
                 return await asyncio.shield(ready)
@@ -1483,7 +1535,10 @@ class Connections:
             await self._store.wait_refresh(sleep)
 
     async def stop_refresh(self) -> None:
-        tasks, self._tasks = [*self._tasks, *self._authorizations.values()], []
+        tasks, self._tasks = (
+            [*self._tasks, *(active.task for active in self._authorizations.values())],
+            [],
+        )
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1493,7 +1548,7 @@ class Connections:
         await self.stop_refresh()
         tasks: tuple[asyncio.Task[Any], ...] = (
             *self._calls.values(),
-            *self._authorizations.values(),
+            *(active.task for active in self._authorizations.values()),
         )
         for task in tasks:
             task.cancel()

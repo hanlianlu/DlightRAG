@@ -31,7 +31,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
@@ -57,6 +57,7 @@ from dlightrag.engine.agent.run.protected_files import (
     VIDEO_MEDIA,
     ProtectedFileError,
     inspect_container,
+    refuse_digest,
     refuse_reproduction,
 )
 from dlightrag.engine.agent.run.published_artifacts import PublicationLimits, artifact_resource_id
@@ -135,7 +136,7 @@ _MEDIA_BY_EXTENSION: dict[str, tuple[str, PresentationCapability]] = {
 # Content identification for video containers. The instance carries a model, so
 # it is built once per process and only when a video Artifact is actually
 # validated.
-_MEDIA_IDENTIFIER: Any = None
+_media_identifier: Any = None
 _MEDIA_IDENTIFIER_LOCK = threading.Lock()
 #: The media types whose text links other Artifacts into a closure.
 _LINKING_MEDIA = frozenset({"text/markdown", "text/html"})
@@ -169,16 +170,16 @@ def _identify_media_type(content: bytes) -> str:
     rather than a publication issue. Recorded in
     ``docs/adr/0016-one-run-resource-read-surface.md``.
     """
-    global _MEDIA_IDENTIFIER
+    global _media_identifier
     with _MEDIA_IDENTIFIER_LOCK:
-        if _MEDIA_IDENTIFIER is None:
+        if _media_identifier is None:
             from dlightrag.engine.documents.converters import disable_model_telemetry
 
             disable_model_telemetry()
             import magika
 
-            _MEDIA_IDENTIFIER = magika.Magika()
-    identified = _MEDIA_IDENTIFIER.identify_bytes(content).output.mime_type
+            _media_identifier = magika.Magika()
+    identified = _media_identifier.identify_bytes(content).output.mime_type
     return str(identified)
 
 
@@ -199,6 +200,18 @@ class ArtifactIssue:
         return value
 
 
+def _empty_str_map() -> dict[str, str]:
+    return {}
+
+
+def _empty_sources_map() -> dict[str, Sequence[SourceReference]]:
+    return {}
+
+
+def _empty_declared_sources_map() -> dict[str, tuple[DeclaredSource, ...]]:
+    return {}
+
+
 @dataclass(frozen=True, slots=True)
 class ArtifactAttachment:
     """One durable root attachment authorized for terminal publication."""
@@ -215,7 +228,7 @@ class ArtifactAttachment:
     #: The digest of every file of the closure the attach check accepted, by Artifact-root-relative
     #: path: the root, what it links to and its sources. An attachment read back from its durable
     #: row has none; the Run's events hold them (``validate_publication``'s ``accepted``).
-    files: Mapping[str, str] = field(default_factory=dict)
+    files: Mapping[str, str] = field(default_factory=_empty_str_map)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +247,7 @@ class StagedArtifact:
     width: int | None = None
     height: int | None = None
     content: bytes = b""
-    artifact_bindings: Mapping[str, str] = field(default_factory=dict)
+    artifact_bindings: Mapping[str, str] = field(default_factory=_empty_str_map)
 
     def descriptor(self, *, label: str = "") -> dict[str, object]:
         value: dict[str, object] = {
@@ -257,15 +270,19 @@ class StagedArtifact:
 @dataclass(frozen=True, slots=True)
 class PublicationPlan:
     answer: str
-    artifact_bindings: Mapping[str, str] = field(default_factory=dict)
+    artifact_bindings: Mapping[str, str] = field(default_factory=_empty_str_map)
     artifacts: tuple[StagedArtifact, ...] = ()
     descriptors: tuple[Mapping[str, object], ...] = ()
     issues: tuple[ArtifactIssue, ...] = ()
-    artifact_sources: Mapping[str, Sequence[SourceReference]] = field(default_factory=dict)
+    artifact_sources: Mapping[str, Sequence[SourceReference]] = field(
+        default_factory=_empty_sources_map
+    )
     #: What each attached root was built from, by the root's resource id: the declared source's
     #: path and its resource id. Recorded on the published product, so reopening it returns the
     #: files that produce it again rather than only the bytes it received (ADR 0038).
-    sources_by_root: Mapping[str, tuple[DeclaredSource, ...]] = field(default_factory=dict)
+    sources_by_root: Mapping[str, tuple[DeclaredSource, ...]] = field(
+        default_factory=_empty_declared_sources_map
+    )
     #: Sources that could not be published. The delivery never mentions a source, so these are
     #: no issue of the Answer's: its Artifacts and outcome are what they are without them.
     withheld: tuple[ArtifactIssue, ...] = ()
@@ -331,7 +348,7 @@ def prepare_artifact_attachment(
     limits: PublicationLimits | None = None,
     protected_digests: Collection[str] = frozenset(),
     protected_index: Callable[[], ProtectedTextIndex] | None = None,
-    protected_text_exempt_names: Collection[str] = (),
+    protected_text_exempt_digests: Collection[str] = (),
 ) -> ArtifactAttachment:
     """Validate one model-selected root and the files it declares, and bind its closure's digests.
 
@@ -341,11 +358,11 @@ def prepare_artifact_attachment(
 
     ``protected_index`` is asked for the process's content fingerprints only when a file is
     actually read: a caller that never publishes never builds the index.
-    ``protected_text_exempt_names`` names built-in Skills' declared sealed artifacts. Those files
-    are machine-required delivery data, not reader-facing prose: the exact-byte digest gate still
-    protects them, but a reference passage the engine or verifier wrote into the case does not
-    refuse the sealed artifact's own publication. Every other file, source and container member is
-    still text-scanned.
+    ``protected_text_exempt_digests`` holds the SHA-256 hex digests of bytes that already passed
+    a built-in Skill's sealed gate (``verdict.sealed is True``). Only those exact attested bytes
+    — directly or as a direct member of a ``.zip`` archive — skip reader-prose scanning; the
+    exact-byte digest gate still protects them, and every unattested file, non-zip container
+    (``.tar``, ``.docx``, ``.xlsx``, ``.pptx``), and nested archive member stays text-scanned.
     """
     limits = limits or PublicationLimits()
     try:
@@ -369,10 +386,11 @@ def prepare_artifact_attachment(
         limits=limits,
         protected_digests=protected_digests,
         protected_index=protected_index,
-        protected_text_exempt_names=protected_text_exempt_names,
+        protected_text_exempt_digests=protected_text_exempt_digests,
     )
     normalized_sources: list[str] = []
     accepted = {relative: staged.source_digest}
+    total_bytes = staged.size_bytes
     for source in sources:
         try:
             normalized = _normalize_reference(source, parent=None)
@@ -405,14 +423,15 @@ def prepare_artifact_attachment(
             limits=limits,
             protected_digests=protected_digests,
             protected_index=protected_index,
-            protected_text_exempt_names=protected_text_exempt_names,
+            protected_text_exempt_digests=protected_text_exempt_digests,
         )
-        if staged.size_bytes + staged_source.size_bytes > limits.max_total_bytes:
+        if total_bytes + staged_source.size_bytes > limits.max_total_bytes:
             raise ArtifactValidationError(
                 "answer_too_large",
                 f"{staged.filename} and the {len(normalized_sources) + 1} file(s) declared with "
                 f"it exceed the {limits.max_total_bytes}-byte publication budget.",
             )
+        total_bytes += staged_source.size_bytes
         normalized_sources.append(normalized)
         accepted[normalized] = staged_source.source_digest
     _bind_closure(
@@ -492,36 +511,25 @@ def _declared_media(relative: str) -> tuple[str, PresentationCapability]:
     return _MEDIA_BY_EXTENSION.get(suffix, ("application/octet-stream", "download"))
 
 
-def validate_publication(
-    artifacts_root: Path,
-    *,
-    answer: str,
-    attachments: Sequence[ArtifactAttachment] = (),
-    accepted: Mapping[str, str] | None = None,
-    limits: PublicationLimits | None = None,
-    evidence: Sequence[EvidenceItem] = (),
-    protected_digests: Collection[str] = frozenset(),
-    protected_index: Callable[[], ProtectedTextIndex] | None = None,
-    protected_text_exempt_names: Collection[str] = (),
-) -> PublicationPlan:
-    """Authorize roots, validate their closure, and bind actual document references.
+def is_html_path(relative: str) -> bool:
+    """Whether ``relative`` names an HTML Artifact under this module's single extension table."""
+    return _declared_media(relative)[1] == "html"
 
-    Each document keeps its own target-to-resource map and original source. Links
-    place structured attachments or their dependencies; they cannot authorize an
-    unattached root. Invalid targets bind to an unavailable descriptor in place.
 
-    ``accepted`` is the digest the Run's attach checks accepted for each file, by resource id,
-    beside what ``attachments`` carry; a file of the closure whose bytes are not those is refused.
+@dataclass(slots=True)
+class _NormalizedAttachments:
+    roots: list[str]
+    attached: dict[str, ArtifactAttachment]
+    declared_sources: dict[str, tuple[str, ...]]
+    withheld: list[ArtifactIssue]
+    invalid_references: dict[tuple[str | None, str], tuple[str, ArtifactIssue]]
+    bound: dict[str, str]
 
-    ``protected_digests`` names the Skill documents no Run may publish, so a root and
-    every dependency it pulls in are refused the same way (ADR 0046). ``protected_index``
-    adds the content gate beside it: a text deliverable that reproduces a protected
-    document's own words is refused even though its bytes are the Run's own.
-    ``protected_text_exempt_names`` is the same machine-artifact exemption
-    ``prepare_artifact_attachment`` applies: the declared sealed artifact and a member of a
-    container carrying that name are data, not reader prose; everything else stays scanned.
-    """
-    limits = limits or PublicationLimits()
+
+def _normalize_attachments(
+    attachments: Sequence[ArtifactAttachment],
+    accepted: Mapping[str, str] | None,
+) -> _NormalizedAttachments:
     roots: list[str] = []
     attached: dict[str, ArtifactAttachment] = {}
     declared_sources: dict[str, tuple[str, ...]] = {}
@@ -575,8 +583,22 @@ def validate_publication(
     bound.update(
         {artifact_resource_id(path): item.content_digest for path, item in attached.items()}
     )
+    return _NormalizedAttachments(
+        roots=roots,
+        attached=attached,
+        declared_sources=declared_sources,
+        withheld=withheld,
+        invalid_references=invalid_references,
+        bound=bound,
+    )
 
-    paths_by_id = {artifact_resource_id(path): path for path in roots}
+
+def _ensure_root_affordances(
+    answer: str,
+    roots: Sequence[str],
+    attached: Mapping[str, ArtifactAttachment],
+    paths_by_id: Mapping[str, str],
+) -> str:
     placed: set[str] = set()
     for reference in markdown_references(answer):
         if classify_target(reference.target, image=reference.image) != "artifact":
@@ -586,84 +608,119 @@ def validate_publication(
         except ValueError:
             continue
     omitted = [attached[path] for path in roots if path not in placed]
-    if omitted:
-        answer = _append_artifact_affordances(answer, omitted)
+    return _append_artifact_affordances(answer, omitted) if omitted else answer
 
-    try:
-        files = _inventory(artifacts_root, limits=limits)
-    except PublicationScanError as exc:
-        issue = ArtifactIssue("unsafe_file", _safe_issue_text(str(exc)))
-        bindings: dict[str, str] = {}
-        descriptors: list[Mapping[str, object]] = []
-        for reference in markdown_references(answer):
-            if (
-                classify_target(reference.target, image=reference.image)
-                not in {"artifact", "unsupported"}
-                or reference.target in bindings
-            ):
-                continue
-            resource_id = _invalid_reference_id(reference.target, parent=None)
-            bindings[reference.target] = resource_id
-            descriptors.append(_unavailable_descriptor(resource_id, reference.label, issue))
-        return PublicationPlan(
-            answer=answer,
-            artifact_bindings=bindings,
-            descriptors=tuple(descriptors),
-            issues=(issue,),
-            withheld=tuple(withheld),
-            refused=frozenset(bound),
-        )
 
-    paths_by_id.update({artifact_resource_id(path): path for path in files})
-    labels = {path: attachment.label for path, attachment in attached.items()}
-    reference_paths: dict[str | None, dict[str, str]] = {}
+def _plan_scan_failure(
+    answer: str,
+    exc: PublicationScanError,
+    *,
+    withheld: Sequence[ArtifactIssue],
+    bound: Mapping[str, str],
+) -> PublicationPlan:
+    issue = ArtifactIssue("unsafe_file", _safe_issue_text(str(exc)))
+    bindings: dict[str, str] = {}
+    descriptors: list[Mapping[str, object]] = []
+    for reference in markdown_references(answer):
+        if (
+            classify_target(reference.target, image=reference.image)
+            not in {"artifact", "unsupported"}
+            or reference.target in bindings
+        ):
+            continue
+        resource_id = _invalid_reference_id(reference.target, parent=None)
+        bindings[reference.target] = resource_id
+        descriptors.append(_unavailable_descriptor(resource_id, reference.label, issue))
+    return PublicationPlan(
+        answer=answer,
+        artifact_bindings=bindings,
+        descriptors=tuple(descriptors),
+        issues=(issue,),
+        withheld=tuple(withheld),
+        refused=frozenset(bound),
+    )
 
-    referenced: set[str] = set(roots)
 
-    def collect_references(text: str, *, parent: str | None, html: bool = False) -> list[str]:
-        references = _references(text, html=html)
-        children: list[str] = []
-        targets = reference_paths.setdefault(parent, {})
-        for reference in references:
-            kind = classify_target(reference.target, image=reference.image)
-            if kind == "unsupported" and not html:
-                invalid_references.setdefault(
-                    (parent, reference.target),
-                    (
-                        reference.label,
-                        ArtifactIssue(
-                            "invalid_reference",
-                            f"Link {reference.target!r} cannot be opened by the user. "
-                            "Use an external HTTP(S) link, or call attach_artifact for the "
-                            "completed file and use its returned artifact: URI.",
-                        ),
+def _collect_references(
+    text: str,
+    *,
+    parent: str | None,
+    html: bool,
+    paths_by_id: Mapping[str, str],
+    reference_paths: dict[str | None, dict[str, str]],
+    labels: dict[str, str],
+    referenced: set[str],
+    invalid_references: dict[tuple[str | None, str], tuple[str, ArtifactIssue]],
+) -> list[str]:
+    children: list[str] = []
+    targets = reference_paths.setdefault(parent, {})
+    for reference in _references(text, html=html):
+        kind = classify_target(reference.target, image=reference.image)
+        if kind == "unsupported" and not html:
+            invalid_references.setdefault(
+                (parent, reference.target),
+                (
+                    reference.label,
+                    ArtifactIssue(
+                        "invalid_reference",
+                        f"Link {reference.target!r} cannot be opened by the user. "
+                        "Use an external HTTP(S) link, or call attach_artifact for the "
+                        "completed file and use its returned artifact: URI.",
                     ),
-                )
-                continue
-            if kind != "artifact":
-                continue
-            try:
-                relative = _reference_path(reference.target, parent=parent, paths_by_id=paths_by_id)
-            except ValueError:
-                invalid_references.setdefault(
-                    (parent, reference.target),
-                    (
-                        reference.label,
-                        ArtifactIssue(
-                            "invalid_reference",
-                            "An Artifact reference is not a safe relative path.",
-                        ),
+                ),
+            )
+            continue
+        if kind != "artifact":
+            continue
+        try:
+            relative = _reference_path(reference.target, parent=parent, paths_by_id=paths_by_id)
+        except ValueError:
+            invalid_references.setdefault(
+                (parent, reference.target),
+                (
+                    reference.label,
+                    ArtifactIssue(
+                        "invalid_reference",
+                        "An Artifact reference is not a safe relative path.",
                     ),
-                )
-                continue
-            targets[reference.target] = relative
-            labels.setdefault(relative, reference.label)
-            if relative not in children:
-                children.append(relative)
-        referenced.update(children)
-        return children
+                ),
+            )
+            continue
+        targets[reference.target] = relative
+        labels.setdefault(relative, reference.label)
+        if relative not in children:
+            children.append(relative)
+    referenced.update(children)
+    return children
 
-    collect_references(answer, parent=None)
+
+@dataclass(slots=True)
+class _DiscoveredClosure:
+    candidates: dict[str, StagedArtifact]
+    graph: dict[str, list[str]]
+    issues_by_path: dict[str, ArtifactIssue]
+    artifact_sources: dict[str, list[SourceReference]]
+
+
+def _discover_closure(
+    artifacts_root: Path,
+    *,
+    roots: Sequence[str],
+    files: Mapping[str, Path],
+    declared_sources: Mapping[str, tuple[str, ...]],
+    bound: Mapping[str, str],
+    limits: PublicationLimits,
+    evidence: Sequence[EvidenceItem],
+    protected_digests: Collection[str],
+    protected_index: Callable[[], ProtectedTextIndex] | None,
+    protected_text_exempt_digests: Collection[str],
+    protected_text_exempt_names: Collection[str],
+    paths_by_id: Mapping[str, str],
+    reference_paths: dict[str | None, dict[str, str]],
+    labels: dict[str, str],
+    referenced: set[str],
+    invalid_references: dict[tuple[str | None, str], tuple[str, ArtifactIssue]],
+) -> _DiscoveredClosure:
     discovery: deque[str] = deque(roots)
     candidates: dict[str, StagedArtifact] = {}
     graph: dict[str, list[str]] = {}
@@ -678,6 +735,7 @@ def validate_publication(
                 "missing_file", f"Referenced Artifact {Path(relative).name or 'file'} is missing."
             )
             continue
+        expected_digest = bound.get(artifact_resource_id(relative))
         try:
             staged = _validate_file(
                 relative,
@@ -685,12 +743,14 @@ def validate_publication(
                 limits=limits,
                 protected_digests=protected_digests,
                 protected_index=protected_index,
-                protected_text_exempt_names=protected_text_exempt_names,
+                protected_text_exempt_digests=protected_text_exempt_digests,
+                bound_digest=expected_digest,
+                bound_exempt_names=protected_text_exempt_names,
             )
         except ArtifactValidationError as exc:
             issues_by_path[relative] = ArtifactIssue(exc.kind, exc.description)
             continue
-        if bound.get(staged.resource_id) != staged.source_digest:
+        if expected_digest != staged.source_digest:
             issues_by_path[relative] = ArtifactIssue(
                 "stale_attachment",
                 f"Artifact {staged.filename} changed after it was attached; "
@@ -721,10 +781,15 @@ def validate_publication(
         candidates[relative] = staged
         children: list[str] = []
         if staged.media_type in _LINKING_MEDIA:
-            children = collect_references(
+            children = _collect_references(
                 staged.content.decode("utf-8"),
                 parent=relative,
                 html=staged.media_type == "text/html",
+                paths_by_id=paths_by_id,
+                reference_paths=reference_paths,
+                labels=labels,
+                referenced=referenced,
+                invalid_references=invalid_references,
             )
         # The files this root was built from enter its closure as if it had linked them: a
         # workbook or a Word file cannot link, so the author declares them instead. They are
@@ -735,12 +800,26 @@ def validate_publication(
         if children:
             graph[relative] = children
             discovery.extend(children)
-
     for relative in _cycle_nodes(graph):
         issues_by_path[relative] = ArtifactIssue(
             "reference_cycle", "Artifact references must not contain a cycle."
         )
+    return _DiscoveredClosure(
+        candidates=candidates,
+        graph=graph,
+        issues_by_path=issues_by_path,
+        artifact_sources=artifact_sources,
+    )
 
+
+def _admit_closure(
+    roots: Sequence[str],
+    *,
+    candidates: Mapping[str, StagedArtifact],
+    graph: Mapping[str, Sequence[str]],
+    issues_by_path: dict[str, ArtifactIssue],
+    limits: PublicationLimits,
+) -> dict[str, StagedArtifact]:
     admitted: dict[str, StagedArtifact] = {}
     pending = deque(roots)
     total = 0
@@ -765,10 +844,118 @@ def validate_publication(
         admitted[relative] = staged
         total += staged.size_bytes
         pending.extend(graph.get(relative, ()))
+    return admitted
 
+
+def validate_publication(
+    artifacts_root: Path,
+    *,
+    answer: str,
+    attachments: Sequence[ArtifactAttachment] = (),
+    accepted: Mapping[str, str] | None = None,
+    limits: PublicationLimits | None = None,
+    evidence: Sequence[EvidenceItem] = (),
+    protected_digests: Collection[str] = frozenset(),
+    protected_index: Callable[[], ProtectedTextIndex] | None = None,
+    protected_text_exempt_digests: Collection[str] = (),
+    protected_text_exempt_names: Collection[str] = (),
+) -> PublicationPlan:
+    """Authorize roots, validate their closure, and bind actual document references.
+
+    Each document keeps its own target-to-resource map and original source. Links
+    place structured attachments or their dependencies; they cannot authorize an
+    unattached root. Invalid targets bind to an unavailable descriptor in place.
+
+    ``accepted`` is the digest the Run's attach checks accepted for each file, by resource id,
+    beside what ``attachments`` carry; a file of the closure whose bytes are not those is refused.
+
+    ``protected_digests`` names the Skill documents no Run may publish, so a root and
+    every dependency it pulls in are refused the same way (ADR 0046). ``protected_index``
+    adds the content gate beside it: a text deliverable that reproduces a protected
+    document's own words is refused even though its bytes are the Run's own.
+    ``protected_text_exempt_digests`` names the exact SHA-256 digests of attested sealed
+    artifacts; ``protected_text_exempt_names`` is honored only for files already attested and
+    bound in ``accepted`` (direct file or direct ``.zip`` member, never ``.tar``/Office/nested
+    containers).
+    """
+    limits = limits or PublicationLimits()
+    norm = _normalize_attachments(attachments, accepted)
+    paths_by_id = {artifact_resource_id(path): path for path in norm.roots}
+    answer = _ensure_root_affordances(answer, norm.roots, norm.attached, paths_by_id)
+    try:
+        files = _inventory(artifacts_root, limits=limits)
+    except PublicationScanError as exc:
+        return _plan_scan_failure(answer, exc, withheld=norm.withheld, bound=norm.bound)
+
+    paths_by_id.update({artifact_resource_id(path): path for path in files})
+    labels = {path: attachment.label for path, attachment in norm.attached.items()}
+    reference_paths: dict[str | None, dict[str, str]] = {}
+    referenced: set[str] = set(norm.roots)
+    _collect_references(
+        answer,
+        parent=None,
+        html=False,
+        paths_by_id=paths_by_id,
+        reference_paths=reference_paths,
+        labels=labels,
+        referenced=referenced,
+        invalid_references=norm.invalid_references,
+    )
+    discovered = _discover_closure(
+        artifacts_root,
+        roots=norm.roots,
+        files=files,
+        declared_sources=norm.declared_sources,
+        bound=norm.bound,
+        limits=limits,
+        evidence=evidence,
+        protected_digests=protected_digests,
+        protected_index=protected_index,
+        protected_text_exempt_digests=protected_text_exempt_digests,
+        protected_text_exempt_names=protected_text_exempt_names,
+        paths_by_id=paths_by_id,
+        reference_paths=reference_paths,
+        labels=labels,
+        referenced=referenced,
+        invalid_references=norm.invalid_references,
+    )
+    admitted = _admit_closure(
+        norm.roots,
+        candidates=discovered.candidates,
+        graph=discovered.graph,
+        issues_by_path=discovered.issues_by_path,
+        limits=limits,
+    )
+    return _assemble_plan(
+        answer=answer,
+        admitted=admitted,
+        issues_by_path=discovered.issues_by_path,
+        artifact_sources=discovered.artifact_sources,
+        declared_sources=norm.declared_sources,
+        withheld=norm.withheld,
+        invalid_references=norm.invalid_references,
+        reference_paths=reference_paths,
+        referenced=referenced,
+        labels=labels,
+    )
+
+
+def _assemble_plan(
+    *,
+    answer: str,
+    admitted: Mapping[str, StagedArtifact],
+    issues_by_path: dict[str, ArtifactIssue],
+    artifact_sources: Mapping[str, Sequence[SourceReference]],
+    declared_sources: Mapping[str, tuple[str, ...]],
+    withheld: list[ArtifactIssue],
+    invalid_references: Mapping[tuple[str | None, str], tuple[str, ArtifactIssue]],
+    reference_paths: Mapping[str | None, Mapping[str, str]],
+    referenced: set[str],
+    labels: Mapping[str, str],
+) -> PublicationPlan:
     # Every visible reference needs a disposition, including a dependency whose
     # root was rejected before the dependency could enter the admitted closure.
-    visible_scopes = {None, *admitted}
+    visible_scopes: set[str | None] = {None, *admitted}
     for parent, targets in reference_paths.items():
         if parent not in visible_scopes:
             continue
@@ -779,7 +966,7 @@ def validate_publication(
                     f"Artifact {Path(relative).name or 'file'} is not in the published attachment closure.",
                 )
 
-    invalid_references = {
+    visible_invalid = {
         key: value for key, value in invalid_references.items() if key[0] in visible_scopes
     }
     resource_ids = {relative: item.resource_id for relative, item in admitted.items()}
@@ -791,7 +978,7 @@ def validate_publication(
         for parent, targets in reference_paths.items()
         if parent in visible_scopes
     }
-    for parent, target in invalid_references:
+    for parent, target in visible_invalid:
         bindings_by_scope.setdefault(parent, {})[target] = _invalid_reference_id(
             target, parent=parent
         )
@@ -806,7 +993,7 @@ def validate_publication(
     carried_only = {
         source for sources in declared_sources.values() for source in sources
     } - referenced
-    descriptors = [
+    descriptors: list[Mapping[str, object]] = [
         item.descriptor(label=labels.get(item.relative_path, ""))
         for item in settled_artifacts
         if item.relative_path not in carried_only
@@ -827,7 +1014,7 @@ def validate_publication(
                 filename=_safe_filename(relative),
             )
         )
-    for (parent, target), (label, issue) in invalid_references.items():
+    for (parent, target), (label, issue) in visible_invalid.items():
         resource_id = bindings_by_scope[parent][target]
         issue = replace(issue, resource_id=resource_id)
         issues.append(issue)
@@ -950,12 +1137,77 @@ def _loads_externally(text: str) -> bool:
 
 
 @contextlib.contextmanager
-def _as_validation_issue() -> Iterator[None]:
+def _as_validation_issue() -> Generator[None]:
     """Say a refusal of the shared protected-file gate in this module's own vocabulary."""
     try:
         yield
     except ProtectedFileError as exc:
         raise ArtifactValidationError("protected_content", str(exc)) from exc
+
+
+def _zip_member_media_type(name: str) -> str | None:
+    suffix = PurePosixPath(name).suffix.casefold()
+    if suffix == ".pdf":
+        return "application/pdf"
+    if is_html_path(name):
+        return "text/html"
+    return OOXML_MEDIA_BY_SUFFIX.get(suffix)
+
+
+def _inspect_artifact_container(
+    content: bytes,
+    *,
+    media_type: str,
+    protected_digests: Collection[str],
+    protected_text: ProtectedTextIndex | None,
+    exempt_digests: frozenset[str],
+    bound_exempt_names: frozenset[str],
+) -> None:
+    """Inspect a container artifact, exempting ONLY attested direct ``.zip`` members.
+
+    Non-zip containers (``.tar``, ``.docx``, ``.xlsx``, ``.pptx``, compressed streams) and
+    nested archives inside a ``.zip`` never receive sealed-artifact text exemptions, because a
+    Skill's sealed gate only attests direct files or direct ``.zip`` members (ADR 0046, ADR 0080).
+    """
+    if not protected_digests and not protected_text:
+        return
+    if media_type == "application/zip" and (exempt_digests or bound_exempt_names):
+        try:
+            with zipfile.ZipFile(BytesIO(content)) as archive:
+                for entry in archive.infolist():
+                    if entry.is_dir():
+                        continue
+                    member = archive.read(entry)
+                    refuse_digest(f"Member {entry.filename}", member, protected_digests)
+                    member_digest = hashlib.sha256(member).hexdigest()
+                    member_name = PurePosixPath(entry.filename).name.casefold()
+                    is_exempt = member_digest in exempt_digests or member_name in bound_exempt_names
+                    if not is_exempt:
+                        refuse_reproduction(
+                            protected_text,
+                            f"Member {entry.filename}",
+                            member,
+                            _zip_member_media_type(entry.filename),
+                        )
+                    # Nested containers inside a zip (e.g. inner .tar or .docx) are never exempt.
+                    inspect_container(
+                        member,
+                        protected_digests,
+                        protected_text,
+                        depth=1,
+                        protected_text_exempt_names=(),
+                    )
+        except ProtectedFileError:
+            raise
+        except OSError, RuntimeError, ValueError, zipfile.BadZipFile:
+            return
+        return
+    inspect_container(
+        content,
+        protected_digests,
+        protected_text,
+        protected_text_exempt_names=(),
+    )
 
 
 def _validate_file(
@@ -965,7 +1217,9 @@ def _validate_file(
     limits: PublicationLimits,
     protected_digests: Collection[str] = frozenset(),
     protected_index: Callable[[], ProtectedTextIndex] | None = None,
-    protected_text_exempt_names: Collection[str] = (),
+    protected_text_exempt_digests: Collection[str] = (),
+    bound_digest: str | None = None,
+    bound_exempt_names: Collection[str] = (),
 ) -> StagedArtifact:
     suffix = PurePosixPath(relative).suffix.casefold()
     media_type, capability = _declared_media(relative)
@@ -998,9 +1252,19 @@ def _validate_file(
         )
     # The digest gate above reads bytes; this one reads what a text file says. Asked for only
     # once per file actually read, so a process that publishes nothing never builds the index.
-    exempt_names = {name.casefold() for name in protected_text_exempt_names}
+    # Only exact attested-sealed payload digests — or at terminal settlement a file whose bytes
+    # already passed attach-time attestation and match its bound digest — skip text scanning.
+    exempt_digests = frozenset(protected_text_exempt_digests)
+    active_bound_names: frozenset[str] = (
+        frozenset(name.casefold() for name in bound_exempt_names)
+        if bound_digest is not None and bound_digest == source_digest
+        else frozenset()
+    )
     protected_text = protected_index() if protected_index is not None else None
-    if Path(relative).name.casefold() not in exempt_names:
+    top_level_exempt = (
+        source_digest in exempt_digests or Path(relative).name.casefold() in active_bound_names
+    )
+    if not top_level_exempt:
         with _as_validation_issue():
             refuse_reproduction(
                 protected_text, f"Artifact {Path(relative).name}", content, media_type
@@ -1083,11 +1347,13 @@ def _validate_file(
         # Last, so a container that passed its own checks is still opened: a name says what a
         # file claims to be, and this rule reads what it holds.
         with _as_validation_issue():
-            inspect_container(
+            _inspect_artifact_container(
                 content,
-                protected_digests,
-                protected_text,
-                protected_text_exempt_names=exempt_names,
+                media_type=media_type,
+                protected_digests=protected_digests,
+                protected_text=protected_text,
+                exempt_digests=exempt_digests,
+                bound_exempt_names=active_bound_names,
             )
     except ArtifactValidationError:
         raise
@@ -1203,28 +1469,57 @@ def _normalize_reference(raw: str, *, parent: str | None) -> str:
 
 
 def _cycle_nodes(graph: Mapping[str, Sequence[str]]) -> set[str]:
-    visiting: set[str] = set()
-    visited: set[str] = set()
+    """Return every node that lies on at least one directed cycle using iterative Tarjan SCC."""
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    scc_stack: list[str] = []
     cyclic: set[str] = set()
 
-    def visit(node: str, stack: list[str]) -> None:
-        if node in visiting:
-            index = stack.index(node) if node in stack else 0
-            cyclic.update(stack[index:])
-            return
-        if node in visited:
-            return
-        visiting.add(node)
-        stack.append(node)
-        for child in graph.get(node, set()):
-            if child in graph:
-                visit(child, stack)
-        stack.pop()
-        visiting.remove(node)
-        visited.add(node)
+    for start in graph:
+        if start in indices:
+            continue
+        call_stack: list[tuple[str, int]] = [(start, 0)]
+        indices[start] = lowlink[start] = index_counter
+        index_counter += 1
+        scc_stack.append(start)
+        on_stack.add(start)
 
-    for node in graph:
-        visit(node, [])
+        while call_stack:
+            node, edge_index = call_stack[-1]
+            neighbors = graph.get(node, ())
+            if edge_index < len(neighbors):
+                call_stack[-1] = (node, edge_index + 1)
+                child = neighbors[edge_index]
+                if child not in graph:
+                    continue
+                if child not in indices:
+                    indices[child] = lowlink[child] = index_counter
+                    index_counter += 1
+                    scc_stack.append(child)
+                    on_stack.add(child)
+                    call_stack.append((child, 0))
+                elif child in on_stack:
+                    if indices[child] < lowlink[node]:
+                        lowlink[node] = indices[child]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[node] < lowlink[parent]:
+                        lowlink[parent] = lowlink[node]
+                if lowlink[node] == indices[node]:
+                    component: list[str] = []
+                    while True:
+                        member = scc_stack.pop()
+                        on_stack.remove(member)
+                        component.append(member)
+                        if member == node:
+                            break
+                    if len(component) > 1 or node in neighbors:
+                        cyclic.update(component)
+
     return cyclic
 
 
@@ -1297,6 +1592,7 @@ __all__ = [
     "ArtifactValidationError",
     "artifact_link",
     "is_empty_answer",
+    "is_html_path",
     "prepare_artifact_attachment",
     "run_artifact_check",
     "validate_publication",

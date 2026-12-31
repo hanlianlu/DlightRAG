@@ -33,12 +33,13 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import traceback
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Never
 
 from opentelemetry import trace
 from opentelemetry.context import Context, get_current
@@ -503,27 +504,34 @@ class _Outage:
 
     def __init__(self, channel: str) -> None:
         self._channel = channel
+        self._lock = threading.Lock()
         self._failing = False
         self._failures = 0
 
     def record(self, *, succeeded: bool) -> None:
-        if not succeeded:
-            self._failures += 1
-            if not self._failing:
-                self._failing = True
-                logger.warning(
-                    "OTLP %s export is failing; telemetry is dropped until the collector answers",
-                    self._channel,
-                )
-            return
-        if self._failing:
-            self._failing = False
+        opened = False
+        recovered_after: int | None = None
+        with self._lock:
+            if not succeeded:
+                self._failures += 1
+                if not self._failing:
+                    self._failing = True
+                    opened = True
+            elif self._failing:
+                self._failing = False
+                recovered_after = self._failures
+                self._failures = 0
+        if opened:
+            logger.warning(
+                "OTLP %s export is failing; telemetry is dropped until the collector answers",
+                self._channel,
+            )
+        elif recovered_after is not None:
             logger.info(
                 "OTLP %s export recovered after %d failed batch(es)",
                 self._channel,
-                self._failures,
+                recovered_after,
             )
-            self._failures = 0
 
 
 class _GuardedExporter(SpanExporter):
@@ -569,7 +577,7 @@ class _GuardedLogExporter(LogRecordExporter):
         self._outage.record(succeeded=result is not LogRecordExportResult.FAILURE)
         return result
 
-    def shutdown(self, timeout_millis: float = 30_000) -> None:
+    def shutdown(self, timeout_millis: float = 30_000, **_kwargs: Never) -> None:
         # The processors hand the remaining deadline down: the simple one always, the
         # batch one when the exporter's signature names it.
         self._exporter.shutdown(timeout_millis=timeout_millis)
@@ -793,7 +801,7 @@ def parse_traceparent(header: str | None) -> SpanContext | None:
 
 
 @contextmanager
-def incoming_traceparent(header: str | None) -> Iterator[SpanContext | None]:
+def incoming_traceparent(header: str | None) -> Generator[SpanContext | None]:
     """Bind a validated remote W3C ``traceparent`` for the duration of an HTTP request.
 
     Never sets a parent span (so root observations remain roots and no client header
@@ -871,7 +879,7 @@ class OtlpTelemetry:
         *,
         session_id: str | None = None,
         user_id: str | None = None,
-    ) -> Iterator[None]:
+    ) -> Generator[None]:
         """Attribute the enclosing trace; every observation in scope inherits it."""
         session_token = _session.set(session_id) if session_id else None
         user_token = _user.set(user_id) if user_id else None
@@ -894,7 +902,7 @@ class OtlpTelemetry:
         provider: str | None = None,
         tool: str | None = None,
         model_parameters: dict[str, Any] | None = None,
-    ) -> AsyncIterator[_Observation]:
+    ) -> AsyncGenerator[_Observation]:
         """Mark a DlightRAG operation as one span, nested in the open one.
 
         ``provider`` and ``tool`` are the two Required facts a call site knows at

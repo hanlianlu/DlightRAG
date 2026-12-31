@@ -376,6 +376,7 @@ def _completion(turn: AssistantTurn) -> CompletionOutput:
         turn.text,
         usage_details=turn.usage_details,
         stop_reason=turn.stop_reason,
+        reasoning=turn.reasoning,
     )
 
 
@@ -558,9 +559,7 @@ class GeminiProvider(CompletionProvider):
                     yield text
 
     def _turn(self, outcome: _Outcome) -> AssistantTurn:
-        turn = _assistant_turn(outcome)
-        self.last_reasoning = turn.reasoning
-        return turn
+        return _assistant_turn(outcome)
 
     async def complete(
         self,

@@ -320,7 +320,8 @@ class PageReading:
 
     async def _moved(self, relative: Path, kept: _Kept, numbers: str) -> str:
         """The numbers that are not as the first reading found them and that ``kept``, its message,
-        does not name, each as it was and as it is; "" where there are none or nothing to compare."""
+        does not name in its points, each as it was and as it is; "" where there are none or
+        nothing to compare."""
         try:
             content = await self._content(self.environment.resolve(relative.as_posix()))
             first, _, before = (content or "").partition("\n")
@@ -329,11 +330,12 @@ class PageReading:
         except Exception:  # without the first numbers the readers' points still stand
             logger.warning("The numbers of the first reading could not be read", exc_info=True)
             return ""
+        points_text = _points_text(kept.text)
         was, now = _stated(before), _stated(numbers)
         return "\n".join(
             f"- `{name}`\n  was: {was.get(name, _ABSENT)}\n  now: {now.get(name, _ABSENT)}"
             for name in {**was, **now}
-            if was.get(name) != now.get(name) and name not in kept.text
+            if was.get(name) != now.get(name) and not _names_identifier(points_text, name)
         )
 
     async def _keep_numbers(
@@ -389,6 +391,46 @@ def _all_printed(printed: Mapping[Reader[Path], str | Exception]) -> str | None:
     are compared only between two whole sets."""
     texts = [text for text in printed.values() if isinstance(text, str)]
     return "\n\n".join(texts) if texts and len(texts) == len(printed) else None
+
+
+def _points_text(kept_text: str) -> str:
+    """Only the readers' point blocks from ``artifacts/reading.md``, excluding fixed boilerplate and ``retold``."""
+    _STOP_MARKERS = (
+        "These numbers moved since the first reading",
+        "The argument as they retell it:",
+        "Look each point up before you mend it",
+        "They also named these, in words that do not stand on the page as they quote them.",
+        "Note: no answer came back from ",
+    )
+    sections: list[str] = []
+    in_points = False
+    for line in kept_text.splitlines():
+        if line.startswith("What stopped them (") and line.endswith("):"):
+            in_points = True
+            continue
+        if line.startswith(
+            "They also named these, in words that do not stand on the page as they quote them."
+        ):
+            in_points = True
+            continue
+        if any(line.startswith(marker) for marker in _STOP_MARKERS):
+            in_points = False
+            continue
+        if in_points:
+            sections.append(line)
+    return "\n".join(sections)
+
+
+def _names_identifier(text: str, name: str) -> bool:
+    """Whether ``text`` names ``name`` as a whole typed identifier, never as a word or prefix substring."""
+    if not text or not name:
+        return False
+    left_w = r"[A-Za-z0-9_]" if name[0].isascii() else r"\w"
+    right_w = r"[A-Za-z0-9_]" if name[-1].isascii() else r"\w"
+    pattern = (
+        rf"(?<!{left_w})(?<!(?:{left_w}|\])[.\-/]){re.escape(name)}(?!{right_w})(?![.\-/]{right_w})"
+    )
+    return re.search(pattern, text) is not None
 
 
 def _stated(text: str) -> dict[str, str]:

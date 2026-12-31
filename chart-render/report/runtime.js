@@ -339,7 +339,12 @@ function readSlicers() {
     node.before(bar);
     bar.append(node);
     let next = bar.nextElementSibling;
-    while (next && next.classList.contains('slicer') && next.classList.contains('slicer-ready')) {
+    while (
+      next &&
+      next.classList.contains('slicer') &&
+      next.classList.contains('slicer-ready') &&
+      next.getAttribute('data-type') !== 'slider'
+    ) {
       const following = next.nextElementSibling;
       bar.append(next);
       next = following;
@@ -1041,7 +1046,11 @@ let whatIfs = 0;
  * is told it has come to, after the stop's own word.
  */
 function steppedSlider(labelText, stops, base, baseLabel, moved) {
+  if (!Array.isArray(stops) || stops.length < 2) {
+    throw new Error('a stepped slider needs at least two stops');
+  }
   const last = stops.length - 1;
+  const start = Math.min(last, Math.max(0, Number.isInteger(base) ? base : 0));
   whatIfs += 1;
   const labelId = `whatif-${whatIfs}-label`;
   const node = el('div', {class: 'slicer slicer-ready whatif', 'data-type': 'slider'});
@@ -1050,10 +1059,10 @@ function steppedSlider(labelText, stops, base, baseLabel, moved) {
   const shown = el('span', {class: 'slicer-value', 'aria-hidden': 'true'});
   const input = el('input', {type: 'range', class: 'slicer-range', 'aria-labelledby': labelId, min: '0', max: String(last), step: '1'});
   const baseMark = el('span', {class: 'whatif-base', text: baseLabel});
-  baseMark.style.setProperty('--at', String(base / last));
+  baseMark.style.setProperty('--at', String(start / last));
   // A tick under the track for each stop the grid has, so the slider reads as the steps it moves in; the base's is longer.
   const ticks = stops.map((stop, index) => {
-    const tick = el('i', {class: index === base ? 'whatif-tick whatif-tick-base' : 'whatif-tick'});
+    const tick = el('i', {class: index === start ? 'whatif-tick whatif-tick-base' : 'whatif-tick'});
     tick.style.setProperty('--at', String(index / last));
     return tick;
   });
@@ -1067,16 +1076,16 @@ function steppedSlider(labelText, stops, base, baseLabel, moved) {
     const at = Number(input.value);
     input.style.setProperty('--ratio', String(at / last));
     shown.textContent = stops[at];
-    reset.classList.toggle('on', at !== base);
+    reset.classList.toggle('on', at !== start);
   };
   const changed = () => {
     show();
     moved();
   };
-  input.value = String(base);
+  input.value = String(start);
   input.addEventListener('input', changed);
   reset.addEventListener('click', () => {
-    input.value = String(base);
+    input.value = String(start);
     changed();
   });
   node.append(el('div', {class: 'slicer-head'}, [label, reset, shown]), input, ends);
@@ -1164,18 +1173,51 @@ function setSeriesData(id, name, data) {
  * words and the rows, so nothing is computed here.
  */
 function buildScenario(block) {
-  const data = parseJson(block.querySelector('script[type="application/json"]')?.textContent, null);
-  if (!data) return;
-  const readout = whatIfReadout(data.names);
-  const sliders = data.inputs.map((input) => steppedSlider(input.label, input.stops, input.base, data.base_label, () => read()));
-  const combination = (places) => places.reduce((index, at) => index * data.inputs[at].stops.length + sliders[at].at(), 0);
-  function read() {
-    const words = readout.show(data.readout[combination([...sliders.keys()])]);
-    for (const slider of sliders) slider.say(words);
-    for (const line of data.charts ?? []) setSeriesData(line.chart, line.series, line.rows[combination(line.inputs)]);
+  try {
+    const data = parseJson(block.querySelector('script[type="application/json"]')?.textContent, null);
+    if (!isEntry(data)) throw new Error('the JSON block is missing or is not valid');
+    if (!Array.isArray(data.names) || !data.names.length) throw new Error('`names` must list at least one readout');
+    if (!Array.isArray(data.inputs) || !data.inputs.length) throw new Error('`inputs` must list at least one input');
+    for (const input of data.inputs) {
+      if (!isEntry(input) || !Array.isArray(input.stops) || input.stops.length < 2) {
+        throw new Error('each scenario input needs at least two `stops`');
+      }
+    }
+    const total = data.inputs.reduce((product, input) => product * input.stops.length, 1);
+    if (!Array.isArray(data.readout) || data.readout.length < total) {
+      throw new Error(`\`readout\` needs ${total} entries, one per combination of stops`);
+    }
+    const chartLines = data.charts ?? [];
+    if (!Array.isArray(chartLines)) throw new Error('`charts` must be a list');
+    for (const line of chartLines) {
+      if (
+        !isEntry(line) ||
+        !Array.isArray(line.inputs) ||
+        !line.inputs.every((at) => Number.isInteger(at) && at >= 0 && at < data.inputs.length)
+      ) {
+        throw new Error('each scenario chart entry must name valid input indices');
+      }
+      const lineTotal = line.inputs.reduce((product, at) => product * data.inputs[at].stops.length, 1);
+      if (!Array.isArray(line.rows) || line.rows.length < lineTotal) {
+        throw new Error(`scenario chart "${line.chart ?? '?'}" needs ${lineTotal} rows`);
+      }
+    }
+    const readout = whatIfReadout(data.names);
+    const sliders = data.inputs.map((input) =>
+      steppedSlider(input.label ?? '', input.stops, input.base, data.base_label ?? '', () => read()),
+    );
+    const combination = (places) => places.reduce((index, at) => index * data.inputs[at].stops.length + sliders[at].at(), 0);
+    function read() {
+      const figures = data.readout[combination([...sliders.keys()])];
+      const words = readout.show(Array.isArray(figures) ? figures : []);
+      for (const slider of sliders) slider.say(words);
+      for (const line of chartLines) setSeriesData(line.chart, line.series, line.rows[combination(line.inputs)]);
+    }
+    block.append(...sliders.map((slider) => slider.node), readout.node);
+    read();
+  } catch (error) {
+    block.append(el('div', {class: 'chart-error', role: 'alert', text: `${text.broken}: ${error?.message ?? error}`}));
   }
-  block.append(...sliders.map((slider) => slider.node), readout.node);
-  read();
 }
 
 // ---- explore: the reader's numbers, and what they come to -------------------------------------
@@ -1294,8 +1336,9 @@ function exploreHandle(record, entry, model, read, moveTo) {
   const place = () => {
     const here = found();
     const pixel = here && here.instance.convertToPixel({seriesIndex: here.index}, here.datum);
-    handle.hidden = !pixel;
-    if (!pixel) return;
+    const valid = Array.isArray(pixel);
+    handle.hidden = !valid;
+    if (!valid) return;
     handle.style.left = `${record.body.offsetLeft + pixel[0]}px`;
     handle.style.top = `${record.body.offsetTop + pixel[1]}px`;
   };
@@ -1306,7 +1349,7 @@ function exploreHandle(record, entry, model, read, moveTo) {
     if (!here) return;
     const box = record.body.getBoundingClientRect();
     const point = here.instance.convertFromPixel({seriesIndex: here.index}, [event.clientX - box.left, event.clientY - box.top]);
-    if (!point) return;
+    if (!Array.isArray(point)) return;
     const next = {...read()};
     next[x] = Explore.positionOf(model.byId[x], point[0]);
     if (y !== 'result') next[y] = Explore.positionOf(model.byId[y], point[1]);
@@ -1334,9 +1377,13 @@ function exploreHandle(record, entry, model, read, moveTo) {
     const pixelAt = (position) => {
       const level = Explore.levelAt(control, position);
       const datum = axis === 0 ? [level, here.datum[1]] : [here.datum[0], level];
-      return here.instance.convertToPixel({seriesIndex: here.index}, datum)[axis];
+      const pixel = here.instance.convertToPixel({seriesIndex: here.index}, datum);
+      return Array.isArray(pixel) ? pixel[axis] : null;
     };
-    const toward = Math.sign(pixelAt(control.max) - pixelAt(control.min)) || 1;
+    const pMax = pixelAt(control.max);
+    const pMin = pixelAt(control.min);
+    if (pMax === null || pMin === null) return;
+    const toward = Math.sign(pMax - pMin) || 1;
     const step = ((control.max - control.min) / 100) * direction * toward;
     moveTo({...state, [id]: Math.min(control.max, Math.max(control.min, state[id] + step))});
   });

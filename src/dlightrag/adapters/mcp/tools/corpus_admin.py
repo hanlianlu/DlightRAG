@@ -51,7 +51,7 @@ logger = logging.getLogger(__name__)
 
 async def _accepted_corpus_mutation(operation: Awaitable[RunCreation]) -> dict[str, Any]:
     creation = await operation
-    return mcp_server._run_descriptor(creation.run)
+    return mcp_server.run_descriptor(creation.run)
 
 
 @mcp_app.tool(
@@ -67,11 +67,11 @@ async def _accepted_corpus_mutation(operation: Awaitable[RunCreation]) -> dict[s
     annotations=ToolAnnotations(read_only_hint=True),
 )
 async def list_workspaces_tool() -> dict[str, Any]:
-    application = await mcp_server._ensure_application()
+    application = await mcp_server.ensure_application()
     page = await application.corpora.list_workspace_records_page(
         page=WorkspaceCatalogPageRequest(),
     )
-    records = await mcp_server._filter_workspace_records(list(page.items), application=application)
+    records = await mcp_server.filter_workspace_records(list(page.items), application=application)
     return {
         "workspaces": [row["workspace"] for row in records],
         "records": records,
@@ -94,7 +94,7 @@ async def list_workspaces_tool() -> dict[str, Any]:
     annotations=ToolAnnotations(read_only_hint=True),
 )
 async def get_capabilities_tool() -> dict[str, Any]:
-    application = await mcp_server._ensure_application()
+    application = await mcp_server.ensure_application()
     capabilities = await application.answers.runs.capabilities()
     # A ceiling that cannot be read offers nothing, as it does in the browser: this still
     # answers, and a submission is refused until an administrator replaces the document.
@@ -134,10 +134,10 @@ async def create_workspace_tool(
         Field(default=None, description="Optional user-facing display name."),
     ] = None,
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(CreateWorkspaceInput, locals())
-    application = await mcp_server._ensure_application()
-    normalized_workspace, normalized_display_name = mcp_server._normalize_workspace_argument(args)
-    await mcp_server._enforce_access(
+    args = mcp_server.parse_args(CreateWorkspaceInput, locals())
+    application = await mcp_server.ensure_application()
+    normalized_workspace, normalized_display_name = mcp_server.normalize_workspace_argument(args)
+    await mcp_server.enforce_access(
         AccessAction.WORKSPACE_CREATE,
         normalized_workspace,
         application=application,
@@ -146,7 +146,7 @@ async def create_workspace_tool(
     await application.corpora.create_workspace(
         normalized_workspace,
         display_name=normalized_display_name,
-        created_by=mcp_server._owner_id(),
+        created_by=mcp_server.owner_id(),
     )
     return {
         "workspace": normalized_workspace,
@@ -299,10 +299,10 @@ async def ingest_tool(
         Field(default=None, max_length=255, description="Stable caller replay key."),
     ] = None,
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(IngestInput, locals())
-    application = await mcp_server._ensure_application()
-    workspace_name = mcp_server._workspace_id(application, args.workspace)
-    await mcp_server._enforce_access(
+    args = mcp_server.parse_args(IngestInput, locals())
+    application = await mcp_server.ensure_application()
+    workspace_name = mcp_server.workspace_id(application, args.workspace)
+    await mcp_server.enforce_access(
         AccessAction.WORKSPACE_INGEST,
         workspace_name,
         application=application,
@@ -326,7 +326,7 @@ async def ingest_tool(
         application.corpus_mutations.create_ingest(
             workspace=workspace_name,
             spec=ingest_spec,
-            submitted_by=mcp_server._owner_id(),
+            submitted_by=mcp_server.owner_id(),
             idempotency_key=args.idempotency_key,
         )
     )
@@ -358,10 +358,10 @@ async def list_files_tool(
         Field(default=None, min_length=1, max_length=1024, description="Opaque next cursor."),
     ] = None,
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(ListFilesInput, locals())
-    application = await mcp_server._ensure_application()
-    workspace_name = mcp_server._workspace_id(application, args.workspace)
-    await mcp_server._enforce_access(
+    args = mcp_server.parse_args(ListFilesInput, locals())
+    application = await mcp_server.ensure_application()
+    workspace_name = mcp_server.workspace_id(application, args.workspace)
+    await mcp_server.enforce_access(
         AccessAction.WORKSPACE_LIST_FILES,
         workspace_name,
         application=application,
@@ -421,10 +421,10 @@ async def retry_files_tool(
         Field(default=None, max_length=255, description="Stable caller replay key."),
     ] = None,
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(RetryFilesInput, locals())
-    application = await mcp_server._ensure_application()
-    workspace_name = mcp_server._workspace_id(application, args.workspace)
-    await mcp_server._enforce_access(
+    args = mcp_server.parse_args(RetryFilesInput, locals())
+    application = await mcp_server.ensure_application()
+    workspace_name = mcp_server.workspace_id(application, args.workspace)
+    await mcp_server.enforce_access(
         AccessAction.WORKSPACE_INGEST,
         workspace_name,
         application=application,
@@ -432,7 +432,7 @@ async def retry_files_tool(
     return await _accepted_corpus_mutation(
         application.corpus_mutations.create_retry(
             workspace=workspace_name,
-            submitted_by=mcp_server._owner_id(),
+            submitted_by=mcp_server.owner_id(),
             document_ids=args.document_ids or (),
             selector=args.selector,
             idempotency_key=args.idempotency_key,
@@ -470,10 +470,10 @@ async def delete_files_tool(
         Field(default=None, max_length=255, description="Stable caller replay key."),
     ] = None,
 ) -> dict[str, Any]:
-    args = mcp_server._parse_args(DeleteFilesInput, locals())
-    application = await mcp_server._ensure_application()
-    workspace_name = mcp_server._workspace_id(application, args.workspace)
-    await mcp_server._enforce_access(
+    args = mcp_server.parse_args(DeleteFilesInput, locals())
+    application = await mcp_server.ensure_application()
+    workspace_name = mcp_server.workspace_id(application, args.workspace)
+    await mcp_server.enforce_access(
         AccessAction.WORKSPACE_DELETE_FILES,
         workspace_name,
         application=application,
@@ -481,7 +481,7 @@ async def delete_files_tool(
     return await _accepted_corpus_mutation(
         application.corpus_mutations.create_delete(
             workspace=workspace_name,
-            submitted_by=mcp_server._owner_id(),
+            submitted_by=mcp_server.owner_id(),
             filenames=args.filenames or (),
             file_paths=args.file_paths or (),
             document_ids=args.document_ids or (),

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Collection, Sequence
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -33,7 +33,7 @@ from dlightrag_memory.policy import (
 )
 from dlightrag_memory.ports import SearchCandidate
 from dlightrag_memory.recall import recall_recency
-from dlightrag_memory.store import MemoryStore, OperationGuard
+from dlightrag_memory.store import ConsolidationStore, MemoryStore, OperationGuard
 
 # A lookup pages past what recall already shows for at most this many pages.
 _LOOKUP_RECENT_PAGES = 5
@@ -307,9 +307,8 @@ class Memory:
 
     async def facts(self, *, owner_id: str, limit: int = 40) -> tuple[MemoryRecord, ...]:
         """Newest active ``fact`` records for ``owner_id``."""
-        list_facts = getattr(self._store, "list_facts", None)
-        if list_facts is not None:
-            return await list_facts(owner_id=owner_id, limit=limit)
+        if isinstance(self._store, ConsolidationStore):
+            return await self._store.list_facts(owner_id=owner_id, limit=limit)
         cap = max(1, min(int(limit), 100))
         found: list[MemoryRecord] = []
         cursor: tuple[datetime, str] | None = None
@@ -322,9 +321,8 @@ class Memory:
 
     async def consolidation_counts(self, *, owner_id: str) -> tuple[int, int]:
         """Return ``(active_count, unconsolidated_count)`` for durable profile consolidation."""
-        counts_fn = getattr(self._store, "consolidation_counts", None)
-        if counts_fn is not None:
-            return await counts_fn(owner_id=owner_id)
+        if isinstance(self._store, ConsolidationStore):
+            return await self._store.consolidation_counts(owner_id=owner_id)
         active = await self.count_active(owner_id=owner_id)
         return active, active
 
@@ -332,9 +330,8 @@ class Memory:
         self, *, owner_id: str, limit: int = 1000
     ) -> tuple[tuple[MemoryRecord, ...], frozenset[str]]:
         """Return active records ordered unconsolidated-first, plus the unconsolidated ids."""
-        list_fn = getattr(self._store, "list_consolidation_records", None)
-        if list_fn is not None:
-            return await list_fn(owner_id=owner_id, limit=limit)
+        if isinstance(self._store, ConsolidationStore):
+            return await self._store.list_consolidation_records(owner_id=owner_id, limit=limit)
         records: list[MemoryRecord] = []
         cursor: tuple[datetime, str] | None = None
         while len(records) < limit:
@@ -348,19 +345,27 @@ class Memory:
 
     async def mark_consolidated(self, *, owner_id: str, memory_ids: Collection[str]) -> int:
         """Stamp ``consolidated_at`` on the given active records so they are not recounted."""
-        mark_fn = getattr(self._store, "mark_consolidated", None)
-        if mark_fn is None or not memory_ids:
+        if not memory_ids:
             return 0
-        return await mark_fn(owner_id=owner_id, memory_ids=memory_ids)
+        if not isinstance(self._store, ConsolidationStore):
+            raise NotImplementedError(
+                f"{type(self._store).__name__} does not support durable consolidation tracking"
+            )
+        return await self._store.mark_consolidated(owner_id=owner_id, memory_ids=memory_ids)
 
     async def renew_consolidation_lease(
         self, *, owner_id: str, holder: str, lease_seconds: float = 300.0
     ) -> bool:
         """Extend a live cross-process consolidation lease owned by ``holder``."""
-        renew_fn = getattr(self._store, "renew_consolidation_lease", None)
-        if renew_fn is None:
-            return True
-        return bool(await renew_fn(owner_id=owner_id, holder=holder, lease_seconds=lease_seconds))
+        if not isinstance(self._store, ConsolidationStore):
+            raise NotImplementedError(
+                f"{type(self._store).__name__} does not support cross-process consolidation leases"
+            )
+        return bool(
+            await self._store.renew_consolidation_lease(
+                owner_id=owner_id, holder=holder, lease_seconds=lease_seconds
+            )
+        )
 
     @asynccontextmanager
     async def consolidation_lock(
@@ -369,19 +374,15 @@ class Memory:
         owner_id: str,
         holder: str | None = None,
         lease_seconds: float = 300.0,
-    ) -> AsyncIterator[bool]:
+    ) -> AsyncGenerator[bool]:
         """Acquire a cross-process non-blocking lease for one owner's profile consolidation."""
-        lock_fn = getattr(self._store, "consolidation_lock", None)
-        if lock_fn is None:
-            yield True
-            return
-        if holder is not None or lease_seconds != 300.0:
-            async with lock_fn(
-                owner_id=owner_id, holder=holder, lease_seconds=lease_seconds
-            ) as acquired:
-                yield bool(acquired)
-            return
-        async with lock_fn(owner_id=owner_id) as acquired:
+        if not isinstance(self._store, ConsolidationStore):
+            raise NotImplementedError(
+                f"{type(self._store).__name__} does not support cross-process consolidation locks"
+            )
+        async with self._store.consolidation_lock(
+            owner_id=owner_id, holder=holder, lease_seconds=lease_seconds
+        ) as acquired:
             yield bool(acquired)
 
     async def session_records(

@@ -360,8 +360,8 @@ async def test_a_completion_is_one_stateless_interaction_with_its_thinking_contr
         await model.aclose()
 
     assert result.stop_reason == "stop"
+    assert result.reasoning == "Page 2 holds the table."
     assert result == "Revenue by quarter."
-    assert model._provider.last_reasoning == "Page 2 holds the table."
     (request,) = gemini.requests
     assert str(request.url) == _URL
     assert request.headers["x-goog-api-key"] == "test-key"

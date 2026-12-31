@@ -1398,3 +1398,65 @@ def test_the_real_skill_library_reaches_the_publication_gate(tmp_path: Path) -> 
                 root, path=name, protected_digests=catalog.protected_digests()
             )
         assert raised.value.kind == "protected_content"
+
+
+def test_prepare_artifact_attachment_enforces_cumulative_sources_byte_budget(
+    tmp_path: Path,
+) -> None:
+    """P1-6: root + multiple sources whose pairwise sums fit but cumulative total exceeds budget is refused."""
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    (root / "report.md").write_bytes(b"a" * 40)
+    (root / "s1.txt").write_bytes(b"b" * 40)
+    (root / "s2.txt").write_bytes(b"c" * 40)
+
+    # Budget 100: root+s1 = 80 <= 100 and root+s2 = 80 <= 100, but root+s1+s2 = 120 > 100.
+    with pytest.raises(ArtifactValidationError) as raised:
+        prepare_artifact_attachment(
+            root,
+            path="report.md",
+            sources=["s1.txt", "s2.txt"],
+            limits=PublicationLimits(max_total_bytes=100),
+        )
+    assert raised.value.kind == "answer_too_large"
+
+
+def test_cycle_nodes_tarjan_handles_chordal_and_random_seeded_graphs() -> None:
+    """P1-8: Tarjan SCC marks every node on any directed cycle, including overlapping/chordal cycles."""
+    import random
+    from collections import deque
+
+    from dlightrag.agent_modules.artifacts.publication import _cycle_nodes
+
+    def oracle(graph: dict[str, list[str]]) -> set[str]:
+        in_cycle: set[str] = set()
+        for start in graph:
+            seen: set[str] = set()
+            q = deque(graph.get(start, ()))
+            while q:
+                cur = q.popleft()
+                if cur == start:
+                    in_cycle.add(start)
+                    break
+                if cur in seen or cur not in graph:
+                    continue
+                seen.add(cur)
+                q.extend(graph.get(cur, ()))
+        return in_cycle
+
+    # Explicit chordal / overlapping cycle regression: A->B->D->A plus chord A->C->B.
+    chordal = {"A": ["B", "C"], "B": ["D"], "C": ["B"], "D": ["A"], "E": ["A"]}
+    assert _cycle_nodes(chordal) == {"A", "B", "C", "D"} == oracle(chordal)
+
+    # Self-loop + tail + disconnected DAG.
+    mixed = {"X": ["X"], "Y": ["X"], "P": ["Q"], "Q": ["R"], "R": []}
+    assert _cycle_nodes(mixed) == {"X"} == oracle(mixed)
+
+    # Seeded property loop across 200 random directed graphs of varying sizes and densities.
+    rng = random.Random(20260415)
+    for _ in range(200):
+        n = rng.randint(1, 14)
+        nodes = [f"n{i}" for i in range(n)]
+        density = rng.uniform(0.05, 0.45)
+        graph = {u: [v for v in nodes if rng.random() < density] for u in nodes}
+        assert _cycle_nodes(graph) == oracle(graph), graph

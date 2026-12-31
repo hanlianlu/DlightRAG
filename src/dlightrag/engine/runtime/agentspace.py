@@ -306,13 +306,14 @@ class AgentspaceHeadReader(Protocol):
 _MAX_SPILL_PAGE_LIMIT = 1_000
 
 
-def _validate_spill_page_limit(limit: int) -> None:
+def validate_spill_page_limit(limit: int) -> None:
     if limit < 1 or limit > _MAX_SPILL_PAGE_LIMIT:
         raise ValueError(f"spill page limit must be between 1 and {_MAX_SPILL_PAGE_LIMIT}")
 
 
 __all__ = [
     "CommittedSpillRecord",
+    "validate_spill_page_limit",
     "HandoffCommit",
     "HandoffConflict",
     "HandoffLeaseLost",

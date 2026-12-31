@@ -226,10 +226,14 @@ def test_the_production_registry_is_the_one_the_tests_hold_the_tools_to(
     """One order for the door, the executor and the tests: the Child sentence and the tools
     follow it, and a Module placed where the tests do not expect it would change both."""
     from dlightrag._compose import _compose
+    from dlightrag.application.answer.execution.executor import AnswerExecutor
+    from dlightrag.engine.runtime.coordinator import RunCoordinator
 
     components = _compose(test_config)
     production = components.answers.runs._modules  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(components.coordinator, RunCoordinator)
     executor = components.coordinator._executors["answer"]  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(executor, AnswerExecutor)
 
     assert executor._modules is production  # pyright: ignore[reportPrivateUsage]
     keys = [module.key for module in production]

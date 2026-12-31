@@ -2621,7 +2621,9 @@ async def test_the_goal_bar_routes_apply_the_reader_content_gate(
     assert MASK_PLACEHOLDER in read_body["blocked_reason"]
 
     written = await conversation_client.post(
-        f"/web/api/conversations/{_CID}/goal", json={"action": "resume"}
+        f"/web/api/conversations/{_CID}/goal",
+        json={"action": "resume"},
+        headers={"X-CSRF-Token": conversation_client.cookies["dlightrag_web_csrf"]},
     )
     assert written.status_code == 200
     written_body = written.json()
@@ -2643,7 +2645,9 @@ async def test_the_goal_bar_routes_show_an_administrator_the_whole_text(
 
     read = await conversation_client.get(f"/web/api/conversations/{_CID}/goal")
     written = await conversation_client.post(
-        f"/web/api/conversations/{_CID}/goal", json={"action": "resume"}
+        f"/web/api/conversations/{_CID}/goal",
+        json={"action": "resume"},
+        headers={"X-CSRF-Token": conversation_client.cookies["dlightrag_web_csrf"]},
     )
 
     for response in (read, written):

@@ -228,3 +228,133 @@ async def test_verify_bearer_token_async_offloads_jwks_off_event_loop(
     assert user.user_id == "bob"
     assert seen_threads and seen_threads[0] != loop_thread
     assert ticks == 5
+
+
+@pytest.mark.asyncio
+async def test_mcp_request_scope_middleware_fails_closed_without_access_token(
+    test_config: DlightragConfig,
+) -> None:
+    from mcp import MCPError
+    from mcp.types import INVALID_REQUEST
+
+    # Even when config transport is "stdio", HTTP requests outside run_stdio() must fail closed.
+    set_config(
+        test_config.model_copy(
+            update={
+                "interfaces": test_config.interfaces.model_copy(
+                    update={
+                        "mcp": test_config.interfaces.mcp.model_copy(update={"transport": "stdio"})
+                    }
+                ),
+                "access": test_config.access.model_copy(
+                    update={"auth_mode": "jwt", "jwt_verification_key": "test-key"}
+                ),
+            }
+        )
+    )
+    called = False
+
+    async def next_handler(_ctx: Any) -> None:
+        nonlocal called
+        called = True
+
+    with pytest.raises(MCPError) as exc_info:
+        await DlightRAGRequestScopeMiddleware()(object(), next_handler)  # type: ignore[arg-type]
+
+    assert exc_info.value.code == INVALID_REQUEST
+    assert "Authentication required" in exc_info.value.message
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_mcp_stdio_transport_allows_fallback_scope_under_jwt_auth(
+    monkeypatch: pytest.MonkeyPatch,
+    test_config: DlightragConfig,
+) -> None:
+    set_config(
+        test_config.model_copy(
+            update={
+                "interfaces": test_config.interfaces.model_copy(
+                    update={
+                        "mcp": test_config.interfaces.mcp.model_copy(update={"transport": "stdio"})
+                    }
+                ),
+                "access": test_config.access.model_copy(
+                    update={"auth_mode": "jwt", "jwt_verification_key": "test-key"}
+                ),
+            }
+        )
+    )
+    observed: list[tuple[bool, str]] = []
+
+    async def fake_run_stdio_async() -> None:
+        async def next_handler(_ctx: Any) -> None:
+            observed.append((mcp_server._STDIO_TRANSPORT.get(), current_request_scope().user_id))
+
+        await DlightRAGRequestScopeMiddleware()(object(), next_handler)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(mcp_server.mcp_app, "run_stdio_async", fake_run_stdio_async)
+    assert mcp_server._STDIO_TRANSPORT.get() is False
+    await mcp_server.run_stdio()
+    assert observed == [(True, current_request_scope().user_id)]
+    assert mcp_server._STDIO_TRANSPORT.get() is False
+
+    # Flag resets even when run_stdio_async raises.
+    async def failing_run_stdio_async() -> None:
+        assert mcp_server._STDIO_TRANSPORT.get() is True
+        raise RuntimeError("stdio closed")
+
+    monkeypatch.setattr(mcp_server.mcp_app, "run_stdio_async", failing_run_stdio_async)
+    with pytest.raises(RuntimeError, match="stdio closed"):
+        await mcp_server.run_stdio()
+    assert mcp_server._STDIO_TRANSPORT.get() is False
+
+
+@pytest.mark.asyncio
+async def test_create_mcp_http_app_refreshes_auth_from_late_set_config(
+    test_config: DlightragConfig,
+) -> None:
+    from httpx import ASGITransport, AsyncClient
+
+    signing_secret = "late-config-mcp-jwt-secret-32-bytes!!"
+    jwt_cfg = test_config.model_copy(
+        update={
+            "interfaces": test_config.interfaces.model_copy(
+                update={
+                    "mcp": test_config.interfaces.mcp.model_copy(
+                        update={
+                            "transport": "streamable-http",
+                            "allowed_hosts": ("testserver", "localhost:*", "127.0.0.1:*"),
+                            "allowed_origins": ("http://testserver",),
+                        }
+                    )
+                }
+            ),
+            "access": test_config.access.model_copy(
+                update={
+                    "auth_mode": "jwt",
+                    "jwt_verification_key": signing_secret,
+                    "jwt_algorithm": "HS256",
+                }
+            ),
+        }
+    )
+    set_config(jwt_cfg)
+    http_app = mcp_server.create_mcp_http_app()
+
+    assert mcp_server.mcp_app.settings.auth is not None
+    async with AsyncClient(
+        transport=ASGITransport(app=http_app),
+        base_url="http://testserver",
+    ) as client:
+        unauth = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+    assert unauth.status_code == 401
+
+    # Reset back to auth_mode="none" so subsequent tests do not inherit jwt auth on mcp_app.
+    set_config(test_config)
+    mcp_server.create_mcp_http_app()
+    assert mcp_server.mcp_app.settings.auth is None

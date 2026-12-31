@@ -910,6 +910,7 @@ async def answer_artifact_presentation(
         owner_id=owner_id_from_user(user),
         run_id=run_id,
         records_pruned=turn.run.events_trimmed_at is not None,
+        cache=application.attestation_cache,
     )
     sources = project_artifact_sources(
         turn.run.result,

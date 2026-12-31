@@ -245,3 +245,34 @@ async def test_download_rejects_invalid_source_options(test_config, locator, sto
     }
     with pytest.raises(SourceDownloadInvalidError):
         await _service(test_config, metadata).prepare("doc-report")
+
+
+async def test_source_download_http_response_sets_private_no_store_and_nosniff(
+    tmp_path: Path,
+) -> None:
+    from dlightrag.adapters.http.source_download import source_download_response
+    from dlightrag.application.corpus_admin.errors import (
+        LocalDownloadTarget as AppLocalDownloadTarget,
+    )
+    from dlightrag.application.corpus_admin.errors import (
+        RedirectDownloadTarget as AppRedirectDownloadTarget,
+    )
+
+    local_file = tmp_path / "memo.pdf"
+    local_file.write_bytes(b"%PDF-1.4")
+    corpora = AsyncMock()
+    corpora.prepare_source_download.return_value = AppLocalDownloadTarget(
+        path=local_file, media_type="application/pdf", filename="memo.pdf"
+    )
+    local_resp = await source_download_response(corpora, workspace="default", document_id="doc-1")
+    assert local_resp.headers["cache-control"] == "private, no-store"
+    assert local_resp.headers["x-content-type-options"] == "nosniff"
+
+    corpora.prepare_source_download.return_value = AppRedirectDownloadTarget(
+        url="https://bucket.example/memo.pdf?sig=x"
+    )
+    redirect_resp = await source_download_response(
+        corpora, workspace="default", document_id="doc-2"
+    )
+    assert redirect_resp.headers["cache-control"] == "private, no-store"
+    assert redirect_resp.headers["x-content-type-options"] == "nosniff"

@@ -26,10 +26,10 @@ from dlightrag.engine.runtime.agentspace import (
     SessionNoteRecord,
     SessionNotesLimits,
     SessionNotesPromotion,
-    _validate_spill_page_limit,
     note_digest,
     select_promotable_session_notes,
     validate_note_path,
+    validate_spill_page_limit,
 )
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
 
@@ -414,7 +414,7 @@ class PGAgentspaceStore:
     async def load_spills_page(
         self, *, after_resource_id: str | None, limit: int
     ) -> tuple[CommittedSpillRecord, ...]:
-        _validate_spill_page_limit(limit)
+        validate_spill_page_limit(limit)
         async with self._connection() as conn:
             if after_resource_id is None:
                 rows = await conn.fetch(
@@ -449,7 +449,7 @@ class PGAgentspaceStore:
         )
 
     async def load_recent_spills(self, *, limit: int) -> tuple[CommittedSpillRecord, ...]:
-        _validate_spill_page_limit(limit)
+        validate_spill_page_limit(limit)
         async with self._connection() as conn:
             rows = await conn.fetch(
                 "SELECT resource_id, content_digest, size_bytes, session_id::text,"

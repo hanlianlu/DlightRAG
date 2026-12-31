@@ -371,7 +371,8 @@ async def test_a_lazily_held_upload_spends_the_allowance_only_in_source_order() 
     assert adopted.is_error is False
     assert len(lineage.recorded) == 1
     assert uploaded.is_error is True
-    assert "safety_refused" in uploaded.text_content
+    assert "safety_refused" not in uploaded.text_content
+    assert "exceeded" in uploaded.text_content
 
 
 async def test_reading_a_document_the_earlier_run_never_converted_refuses(monkeypatch) -> None:

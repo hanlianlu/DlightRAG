@@ -10,8 +10,9 @@ is a plugin the caller passes in.
 
 import re
 from collections.abc import Callable, Sequence
+from typing import Any
 
-from linkify_it import LinkifyIt
+from linkify_it import LinkifyIt  # pyright: ignore[reportMissingTypeStubs]
 from markdown_it import MarkdownIt
 from markdown_it.rules_inline import StateInline
 
@@ -114,11 +115,11 @@ class _AddressBoundary:
     core pass (ADR 0016).
     """
 
-    def __init__(self, reference: LinkifyIt) -> None:
-        self._reference = reference
+    def __init__(self, reference: Any) -> None:
+        self._reference: Any = reference
 
     def validate(self, text: str, pos: int) -> int:
-        length = self._reference.test_schema_at(text, "http:", pos)
+        length = int(self._reference.test_schema_at(text, "http:", pos))
         return _bounded_address(text, pos, length) if length else 0
 
 
@@ -146,7 +147,7 @@ def _configure_autolinking(md: MarkdownIt) -> None:
     accepted edge: `blob:https://example.com/x` links its http(s) part
     (ADR 0016).
     """
-    linkify = md.linkify
+    linkify: Any = md.linkify
     if linkify is None:
         raise RuntimeError("the gfm-like preset must provide a linkify instance")
     linkify.set({"fuzzy_link": False, "fuzzy_email": False})

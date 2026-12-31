@@ -130,3 +130,45 @@ async def test_lookup_tool_description_names_written_at_utc() -> None:
     assert "written_at_utc" in (lookup.description or "")
     assert "quote" in (lookup.description or "")
     assert "scope" in (lookup.description or "")
+
+
+def test_mcp_idempotency_key_stays_within_255_chars_and_collision_free() -> None:
+    import random
+    import string
+
+    from dlightrag_memory.mcp_server import _mcp_idempotency_key
+    from dlightrag_memory.models import MemoryOperation
+    from dlightrag_memory.policy import evaluate_memory_operation
+
+    # Boundary: a valid 255-char MCP key plus a long subject stays <= 255 chars and passes policy.
+    max_key = _mcp_idempotency_key("subject-" + "s" * 50, "k" * 255)
+    assert len(max_key) <= 255
+    evaluate_memory_operation(
+        MemoryOperation(
+            owner_id="subject-" + "s" * 50,
+            idempotency_key=max_key,
+            action="remember",
+            provenance=MemoryProvenance(origin_kind="mcp", origin_id="k" * 255),
+            kind="fact",
+            body="Lives in Berlin.",
+        )
+    )
+
+    # Short keys keep their verbatim prefix for backwards compatibility.
+    assert _mcp_idempotency_key("alice", "req-1") == "mcp:alice:req-1"
+
+    # Deterministic property loop across random subjects and keys of length 1..255.
+    rng = random.Random(20260410)
+    alphabet = string.ascii_letters + string.digits + ":_-"
+    seen: dict[str, tuple[str, str]] = {}
+    for _ in range(200):
+        subject = "".join(rng.choices(alphabet, k=rng.randint(1, 64)))
+        key = "".join(rng.choices(alphabet, k=rng.randint(1, 255)))
+        scoped = _mcp_idempotency_key(subject, key)
+        assert 1 <= len(scoped) <= 255
+        if scoped in seen:
+            assert seen[scoped] == (subject, key)
+        else:
+            seen[scoped] = (subject, key)
+    # Length-prefixing prevents (s1="a:b", k1="c"...) colliding with (s2="a", k2="b:c"...).
+    assert _mcp_idempotency_key("a:b", "x" * 254) != _mcp_idempotency_key("a", "b:" + "x" * 254)

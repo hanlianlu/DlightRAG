@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, cast
 
 from starlette.requests import HTTPConnection
 
 from dlightrag.application.errors import ApplicationClosedError
 
+if TYPE_CHECKING:
+    from dlightrag.application.application import Application
 
-def get_application(connection: HTTPConnection) -> Any:
+
+def get_application(connection: HTTPConnection) -> Application:
     """Return the lifespan-bound Application; never compose a fallback service.
 
     The connection is a request or a WebSocket: both are bound to the same ASGI app, and
@@ -19,7 +22,7 @@ def get_application(connection: HTTPConnection) -> Any:
     application = getattr(connection.app.state, "application", None)
     if application is None:
         raise ApplicationClosedError("Application is not bound to this HTTP transport")
-    return application
+    return cast("Application", application)
 
 
 __all__ = ["get_application"]

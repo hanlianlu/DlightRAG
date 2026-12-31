@@ -29,13 +29,13 @@ from dlightrag.application.access.principal import (
     owner_id_from_user,
 )
 from dlightrag.application.answer.results import project_answer_result
-from dlightrag.application.provenance import TOOL_EVENT_TYPES
+from dlightrag.application.provenance import TOOL_EVENT_TYPES, attest_projected_artifacts
 from dlightrag.application.retrieval.service import (
     RetrieveProjection,
     RetrieveResponse,
     retrieval_response_payload,
 )
-from dlightrag.application.runs import RunEvent, RunView
+from dlightrag.application.runs import RunEvent, RunView, validate_run_cursor
 from dlightrag.engine.agent.skill_protection import ReaderView, mask_reader_strings
 from dlightrag.engine.evidence.citations.sources import SourceDownloadLinkBuilder
 
@@ -93,7 +93,7 @@ async def run_status_payload(
             )
         elif record.run_kind == "answer":
             if record.status == "succeeded":
-                result = project_answer_result(
+                projected = project_answer_result(
                     record.result,
                     source_link_builder=SourceDownloadLinkBuilder(),
                     downloadable_workspaces=downloadable,
@@ -101,6 +101,15 @@ async def run_status_payload(
                     run_id=record.run_id,
                     artifact_url_prefix="/answer",
                     reader=await request_reader(request, user),
+                )
+                result = await attest_projected_artifacts(
+                    projected,
+                    runs=application.runs,
+                    config=application.config,
+                    owner_id=record.access_scope_id,
+                    run_id=record.run_id,
+                    records_pruned=record.events_trimmed_at is not None,
+                    cache=application.attestation_cache,
                 )
             else:
                 usage = record.result.get("usage")
@@ -131,6 +140,7 @@ async def list_runs(
     limit: int = 50,
     workspace: str | None = None,
 ) -> dict[str, Any]:
+    cursor = validate_run_cursor(after)
     owner = owner_id_from_user(user)
     if workspace is not None:
         from dlightrag.application.corpus_admin.service import workspace_id_for_name
@@ -139,7 +149,7 @@ async def list_runs(
         await enforce_access(request, user, AccessAction.WORKSPACE_LIST_FILES, workspace=owner)
     rows = await get_application(request).runs.list(
         owner_id=owner,
-        after_run_id=after,
+        after_run_id=cursor,
         limit=min(max(limit, 1), 100),
     )
     if workspace is not None:

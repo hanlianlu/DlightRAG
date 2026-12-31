@@ -624,6 +624,7 @@
                 "description": "Run a bash command in the workspace. Every call is a new shell that starts in the workspace root: a cd or a variable lasts only for that call. Output streams live and stays bounded; a timed-out or failing command still returns its partial output, as an error. Never leave symlinks, FIFOs, sockets, device files, or quota overflow behind: the workspace latches until external cleanup. Each Run's workspace is the Session's workspace: the files earlier Runs of this conversation left are already there, `notes/` is its memory, and `tmp/` is scratch that is not carried to the next Run. Knowledge-base documents are never files in it; a Resource becomes one only when materialize copies its resource_id. The network reaches only the domains the operator allows. What a command fetches itself is not evidence you can cite and carries none of the request headers the operator declares for a domain; cite a source with read_resource. The image includes Python with packages such as numpy, Pillow, openpyxl, python-docx, httpx, and commands such as node, rg, fd, markitdown, uv. For a Python library it lacks, run `uv run --with <package> python ...`, or `uv pip install --target <directory in the workspace> <package>` and set PYTHONPATH; it stays in this Session's workspace, never in the image, and the install needs the network to reach pypi.org and files.pythonhosted.org.",
                 "name": "bash",
                 "parameters": {
+                  "additionalProperties": false,
                   "properties": {
                     "command": {
                       "description": "Bash command to run.",
@@ -749,6 +750,7 @@
                 "description": "Create or overwrite a UTF-8 workspace file. It replaces the whole file; the success line reports the UTF-8 byte size.",
                 "name": "write",
                 "parameters": {
+                  "additionalProperties": false,
                   "properties": {
                     "content": {
                       "description": "Full UTF-8 file contents.",
@@ -2025,6 +2027,7 @@
                 "description": "Run a bash command in the workspace. Every call is a new shell that starts in the workspace root: a cd or a variable lasts only for that call. Output streams live and stays bounded; a timed-out or failing command still returns its partial output, as an error. Never leave symlinks, FIFOs, sockets, device files, or quota overflow behind: the workspace latches until external cleanup. Each Run's workspace is the Session's workspace: the files earlier Runs of this conversation left are already there, `notes/` is its memory, and `tmp/` is scratch that is not carried to the next Run. Knowledge-base documents are never files in it; a Resource becomes one only when materialize copies its resource_id. The network reaches only the domains the operator allows. What a command fetches itself is not evidence you can cite and carries none of the request headers the operator declares for a domain; cite a source with read_resource. The image includes Python with packages such as numpy, Pillow, openpyxl, python-docx, httpx, and commands such as node, rg, fd, markitdown, uv. For a Python library it lacks, run `uv run --with <package> python ...`, or `uv pip install --target <directory in the workspace> <package>` and set PYTHONPATH; it stays in this Session's workspace, never in the image, and the install needs the network to reach pypi.org and files.pythonhosted.org.",
                 "name": "bash",
                 "parameters": {
+                  "additionalProperties": false,
                   "properties": {
                     "command": {
                       "description": "Bash command to run.",
@@ -2150,6 +2153,7 @@
                 "description": "Create or overwrite a UTF-8 workspace file. It replaces the whole file; the success line reports the UTF-8 byte size.",
                 "name": "write",
                 "parameters": {
+                  "additionalProperties": false,
                   "properties": {
                     "content": {
                       "description": "Full UTF-8 file contents.",
@@ -3451,6 +3455,7 @@
                 "description": "Run a bash command in the workspace. Every call is a new shell that starts in the workspace root: a cd or a variable lasts only for that call. Output streams live and stays bounded; a timed-out or failing command still returns its partial output, as an error. Never leave symlinks, FIFOs, sockets, device files, or quota overflow behind: the workspace latches until external cleanup. Each Run's workspace is the Session's workspace: the files earlier Runs of this conversation left are already there, `notes/` is its memory, and `tmp/` is scratch that is not carried to the next Run. Knowledge-base documents are never files in it; a Resource becomes one only when materialize copies its resource_id. The network reaches only the domains the operator allows. What a command fetches itself is not evidence you can cite and carries none of the request headers the operator declares for a domain; cite a source with read_resource. The image includes Python with packages such as numpy, Pillow, openpyxl, python-docx, httpx, and commands such as node, rg, fd, markitdown, uv. For a Python library it lacks, run `uv run --with <package> python ...`, or `uv pip install --target <directory in the workspace> <package>` and set PYTHONPATH; it stays in this Session's workspace, never in the image, and the install needs the network to reach pypi.org and files.pythonhosted.org.",
                 "name": "bash",
                 "parameters": {
+                  "additionalProperties": false,
                   "properties": {
                     "command": {
                       "description": "Bash command to run.",
@@ -3576,6 +3581,7 @@
                 "description": "Create or overwrite a UTF-8 workspace file. It replaces the whole file; the success line reports the UTF-8 byte size.",
                 "name": "write",
                 "parameters": {
+                  "additionalProperties": false,
                   "properties": {
                     "content": {
                       "description": "Full UTF-8 file contents.",
@@ -4312,7 +4318,7 @@
           "compactions": [
             {
               "accounted_after": 4002,
-              "accounted_before": 17798,
+              "accounted_before": 17813,
               "covered_through_sequence": 3,
               "durable_handles": 1,
               "first_retained_sequence": 4,

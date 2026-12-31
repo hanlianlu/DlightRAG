@@ -1240,15 +1240,18 @@ async def test_web_observes_and_controls_a_child(client: AsyncClient, applicatio
         consumed_at=None,
     )
 
+    from dlightrag.adapters.http.browser.auth import CSRF_HEADER, WEB_CSRF_COOKIE
+
     observed = await client.get(f"/web/api/answer/{RUN_ID}/children/child-1")
+    csrf = {CSRF_HEADER: client.cookies[WEB_CSRF_COOKIE]}
     steered = await client.post(
         f"/web/api/answer/{RUN_ID}/children/child-1/control",
-        headers={"Idempotency-Key": "web-steer-1"},
+        headers={"Idempotency-Key": "web-steer-1", **csrf},
         json={"action": "steer", "content": "focus"},
     )
     replied = await client.post(
         f"/web/api/answer/{RUN_ID}/child-guidance/req-1/reply",
-        headers={"Idempotency-Key": "web-reply-1"},
+        headers={"Idempotency-Key": "web-reply-1", **csrf},
         json={"content": "use the report"},
     )
 

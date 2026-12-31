@@ -7,7 +7,7 @@ import asyncio
 import json
 import logging
 import random
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -100,12 +100,12 @@ class DeepSeekWebSource:
         except httpx.HTTPError as exc:
             raise WebSourceUnavailable(self.name, operation, "unreachable") from exc
         try:
-            decoded = json.loads(raw)
+            decoded: Any = json.loads(raw)
         except (UnicodeError, ValueError) as exc:
             raise WebSourceUnavailable(self.name, operation, "invalid_response") from exc
         if not isinstance(decoded, dict):
             raise WebSourceUnavailable(self.name, operation, "invalid_response")
-        return decoded
+        return cast(dict[str, Any], decoded)
 
     async def _post_bytes(self, endpoint: str, payload: dict[str, Any], *, operation: str) -> bytes:
         """One body, asked for twice at most: a 429 is answered with a wait and one more try."""
@@ -205,10 +205,11 @@ def _read_search_result(payload: dict[str, Any], request: WebSearchRequest) -> W
     results = payload["results"]
     hits: list[WebSearchHit] = []
     dropped = 0
-    for item in results or ():
-        if not isinstance(item, dict):
+    for raw_item in results or ():
+        if not isinstance(raw_item, dict):
             dropped += 1
             continue
+        item = cast(dict[str, Any], raw_item)
         url = _text_or_none(item.get("url"))
         if url is None:
             dropped += 1

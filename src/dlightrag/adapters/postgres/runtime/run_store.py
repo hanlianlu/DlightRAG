@@ -925,7 +925,11 @@ class PGRunStore(
     ) -> tuple[RunRecord, ...]:
         owner = _require_owner(owner_id)
         cap = max(1, min(int(limit), 100))
-        after = parse_run_id(after_run_id) if after_run_id else None
+        after = None
+        if after_run_id:
+            after = parse_run_id(after_run_id)
+            if after is None:
+                raise ValueError("after_run_id must be a valid run id")
         if newest_first and after is not None:
             raise ValueError("newest_first lists cannot be paged with after_run_id")
 

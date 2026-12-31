@@ -32,11 +32,12 @@ from dlightrag_memory.models import (
     MemoryRunChangeAction,
     MemoryStatus,
 )
-from dlightrag_memory.store import MemoryStore
+from dlightrag_memory.store import ConsolidationStore, MemoryStore
 
 __all__ = [
     "MEMORY_KINDS",
     "STANDING_KINDS",
+    "ConsolidationStore",
     "Memory",
     "MemoryKind",
     "MemoryOperation",

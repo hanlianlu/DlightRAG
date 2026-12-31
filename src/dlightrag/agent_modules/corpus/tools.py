@@ -9,11 +9,10 @@ model reads back, so a passage reaches the model once, where it arrived.
 
 from __future__ import annotations
 
-import inspect
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -33,8 +32,35 @@ from dlightrag.engine.rag.retrieval.results import (
     RetrievalResult,
 )
 
-KnowledgeRetrieval = Callable[..., Awaitable[RetrievalResult]]
-PassageReader = Callable[..., Awaitable[RetrievalResult]]
+
+class KnowledgeRetrieval(Protocol):
+    """Typed corpus retrieval contract: hosts must honor structured search arguments."""
+
+    async def __call__(
+        self,
+        query: str,
+        /,
+        *,
+        workspaces: tuple[str, ...] | None = None,
+        filters: MetadataFilter | None = None,
+        hl_keywords: tuple[str, ...] = (),
+        ll_keywords: tuple[str, ...] = (),
+    ) -> RetrievalResult: ...
+
+
+class PassageReader(Protocol):
+    """Typed corpus passage expansion contract."""
+
+    async def __call__(
+        self,
+        *,
+        chunk_id: str | None = None,
+        workspace: str | None = None,
+        full_doc_id: str | None = None,
+        chunk_order_index: int | None = None,
+        window: int = 2,
+    ) -> RetrievalResult: ...
+
 
 _CITATION_RE = re.compile(r"^\[?\s*(\d+)\s*-\s*(\d+)\s*\]?$")
 _MAX_PASSAGE_WINDOW = 10
@@ -49,7 +75,7 @@ def _normalize_string_tuple(value: Any) -> tuple[str, ...] | None:
     if isinstance(value, Sequence):
         cleaned: list[str] = []
         seen: set[str] = set()
-        for item in value:
+        for item in cast(Sequence[object], value):
             if not isinstance(item, str):
                 raise ValueError("must contain strings")
             stripped = item.strip()
@@ -233,37 +259,6 @@ def read_corpus_passage_tool(
     return read_corpus_passage_declaration().bind(execute)
 
 
-def _accepted_retrieve_kwargs(
-    retrieve: KnowledgeRetrieval,
-    args: SearchInput,
-) -> dict[str, Any]:
-    """Forward optional structured parameters only when the host callback accepts them."""
-    candidate: dict[str, Any] = {}
-    if args.workspaces is not None:
-        candidate["workspaces"] = args.workspaces
-    if args.filters is not None and not args.filters.is_empty():
-        candidate["filters"] = args.filters
-    if args.hl_keywords is not None:
-        candidate["hl_keywords"] = args.hl_keywords
-    if args.ll_keywords is not None:
-        candidate["ll_keywords"] = args.ll_keywords
-    if not candidate:
-        return {}
-    try:
-        signature = inspect.signature(retrieve)
-    except ValueError, TypeError:
-        return {}
-    parameters = signature.parameters.values()
-    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters):
-        return candidate
-    accepted_names = {
-        param.name
-        for param in parameters
-        if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    }
-    return {key: value for key, value in candidate.items() if key in accepted_names}
-
-
 async def _search_corpus(
     retrieve: KnowledgeRetrieval,
     args: SearchInput,
@@ -271,9 +266,23 @@ async def _search_corpus(
     trace: dict[str, Any],
     runtime: ToolRuntime,
 ) -> ToolResult:
-    extra_kwargs = _accepted_retrieve_kwargs(retrieve, args)
+    filters = args.filters if args.filters is not None and not args.filters.is_empty() else None
     try:
-        result = await retrieve(args.query, **extra_kwargs)
+        if (
+            args.workspaces is None
+            and filters is None
+            and args.hl_keywords is None
+            and args.ll_keywords is None
+        ):
+            result = await retrieve(args.query)
+        else:
+            result = await retrieve(
+                args.query,
+                workspaces=args.workspaces,
+                filters=filters,
+                hl_keywords=args.hl_keywords or (),
+                ll_keywords=args.ll_keywords or (),
+            )
     except ConnectionRevokedError, TransientDependencyError:
         # Typed outcomes keep their kind: a revoked Connection ends the Run, an outage defers it.
         raise
@@ -286,7 +295,7 @@ async def _search_corpus(
     await evidence.aflush_images()
     retrievals = trace.setdefault("knowledge_base_retrievals", [])
     if isinstance(retrievals, list):
-        retrievals.append({**result.trace, "query": args.query})
+        cast(list[dict[str, Any]], retrievals).append({**result.trace, "query": args.query})
     content = f"Knowledge base added {delta.new_chunks} new passages."
     if delta.dropped_rows:
         content += f" Dropped {delta.dropped_rows} unusable evidence item(s)."
@@ -389,6 +398,9 @@ async def _read_corpus_passage(
             "Corpus passage expansion is not configured for this run.",
             is_error=True,
         )
+    # Wait for earlier batch calls to settle their passages into the ledger before resolving
+    # citation markers or chunk ids against ``evidence.passages``.
+    await runtime.in_source_order()
     target = _resolve_passage_target(args, evidence)
     if isinstance(target, ToolResult):
         return target
@@ -406,13 +418,12 @@ async def _read_corpus_passage(
         return ToolResult.text(str(exc), is_error=True)
     except Exception as exc:
         raise RuntimeError("corpus passage read failed") from exc
-    await runtime.in_source_order()
     chunks = result.contexts.get("chunks") or ()
     delta = evidence.add(corpus_evidence(result.contexts))
     await evidence.aflush_images()
     reads = trace.setdefault("corpus_passage_reads", [])
     if isinstance(reads, list):
-        reads.append(
+        cast(list[dict[str, Any]], reads).append(
             {
                 **result.trace,
                 "chunk_id": target.chunk_id,
@@ -456,8 +467,11 @@ def _searched_workspaces(trace: Mapping[str, Any], chunks: Sequence[Mapping[str,
         return ""
     per_workspace = trace.get("per_workspace")
     if isinstance(per_workspace, Mapping):
-        traces: Mapping[str, Any] = per_workspace
-        counts = trace.get("per_workspace_chunk_count") or {}
+        traces: Mapping[str, Any] = cast(Mapping[str, Any], per_workspace)
+        raw_counts = trace.get("per_workspace_chunk_count")
+        counts: Mapping[str, Any] = (
+            cast(Mapping[str, Any], raw_counts) if isinstance(raw_counts, Mapping) else {}
+        )
     else:
         traces, counts = {workspaces[0]: trace}, {workspaces[0]: len(chunks)}
     parts = [

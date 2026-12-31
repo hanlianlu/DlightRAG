@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from dlightrag.adapters.http.rest.models import WorkspaceCreateRequest
 from dlightrag.adapters.http.rest.routes.workspaces import _normalize_create_body
 from dlightrag.adapters.mcp.contracts import CreateWorkspaceInput
-from dlightrag.adapters.mcp.server import _normalize_workspace_argument
+from dlightrag.adapters.mcp.server import normalize_workspace_argument
 from dlightrag.application.corpus_admin.errors import WorkspaceNameError
 from dlightrag.application.corpus_admin.service import (
     workspace_id_for_name,
@@ -52,4 +52,4 @@ def test_rest_create_refuses_a_name_whose_id_would_be_too_long() -> None:
 
 def test_mcp_create_refuses_the_same_name_as_rest() -> None:
     with pytest.raises(WorkspaceNameError):
-        _normalize_workspace_argument(CreateWorkspaceInput(workspace=_TOO_LONG_ONCE_PREFIXED))
+        normalize_workspace_argument(CreateWorkspaceInput(workspace=_TOO_LONG_ONCE_PREFIXED))

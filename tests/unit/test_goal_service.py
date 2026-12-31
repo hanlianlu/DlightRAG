@@ -121,7 +121,8 @@ async def test_a_second_goal_is_refused_while_the_first_is_unfinished() -> None:
             await _created(service)
         assert raised.value.code == GOAL_INVALID_TRANSITION
         assert "unfinished goal" in str(raised.value)
-        assert "pause, block or clear" in str(raised.value)
+        assert "only a completed goal can be replaced" in str(raised.value)
+        assert "pause, block or clear" not in str(raised.value)
 
     service, store = _service()
     goal = await _created(service, max_rounds=6)
@@ -714,3 +715,26 @@ async def test_a_goal_created_with_a_chosen_id_is_stored_under_it() -> None:
     assert created.id == "goal-chosen"
     stored = await service.get(owner_id="owner", session_id="session")
     assert stored is not None and stored.id == "goal-chosen"
+
+
+async def test_release_round_returns_none_on_stale_revision() -> None:
+    service, _ = _service()
+    goal = await _created(service, max_rounds=4)
+    started, _ = await service.admit_round(
+        owner_id=_OWNER,
+        session_id=_SESSION,
+        run_id=_RUN,
+        goal_id=goal.id,
+        revision=goal.revision,
+    )
+    # Passing an outdated revision must return None (never raise GoalError).
+    assert (
+        await service.release_round(
+            owner_id=_OWNER,
+            session_id=_SESSION,
+            run_id=_RUN,
+            goal_id=started.id,
+            revision=goal.revision,
+        )
+        is None
+    )

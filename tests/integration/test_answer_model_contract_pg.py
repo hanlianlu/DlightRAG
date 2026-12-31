@@ -39,8 +39,13 @@ async def test_incompatible_answer_does_not_block_startup_or_new_run(
     monkeypatch.setattr(
         "dlightrag.adapters.postgres.runtime.run_store.PGRunStore", lambda **kw: store
     )
+    from dlightrag.application.answer.execution.executor import AnswerExecutor
+    from dlightrag.engine.runtime.coordinator import RunCoordinator
+
     components = _compose(test_config)
+    assert isinstance(components.coordinator, RunCoordinator)
     executor = components.coordinator._executors["answer"]
+    assert isinstance(executor, AnswerExecutor)
     effects = AsyncMock(return_value=Succeeded(result={"answer": "current model result"}))
     executor._execute = effects
     bindings = StaticBindings()

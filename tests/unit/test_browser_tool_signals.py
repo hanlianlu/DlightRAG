@@ -440,3 +440,65 @@ async def test_takeover_wait_does_not_substitute_snapshot_when_scope_has_no_open
     assert result.is_error is False
     assert "https://shop.example/first" in page.visited
     assert "was not executed" not in result.text_content
+
+
+async def test_takeover_substituted_snapshot_never_applies_stale_dialog_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-4: a pre-takeover call with `dialog='accept'` must never pass 'accept' on substituted snapshot."""
+    monkeypatch.setattr(browser_tools, "_TAKEOVER_POLL_SECONDS", 0.01)
+    live = FakeLivePage()
+    page = FakePage(session=SessionState(url=URL), snapshot="- bank confirmation page")
+    tool = _tool(host(page, live=live))
+    await call(tool, action="navigate", url=URL)
+    page.verdicts.clear()
+    live.control.take()
+
+    async def release_soon() -> None:
+        await asyncio.sleep(0.03)
+        live.control.release()
+
+    releaser = asyncio.create_task(release_soon())
+    try:
+        result = await call(tool, action="click", ref="e1", dialog="accept")
+    finally:
+        await releaser
+
+    assert result.is_error is False
+    assert page.snapshots == 1
+    assert page.verdicts == [None]
+
+
+async def test_upload_catches_oserror_and_path_rejected_cleanly(tmp_path: Any) -> None:
+    """P2: `_agentspace_files` returns an error ToolResult instead of raising on OSError/PathRejected."""
+    from dlightrag.engine.agent.environment.access import AccessScheduler
+    from dlightrag.engine.agent.environment.errors import PathRejected
+    from tests.support.host_sandbox import HostEnvironment
+
+    page = FakePage(session=SessionState(url=URL), snapshot="- form")
+    env = HostEnvironment(tmp_path)
+    (tmp_path / "doc.txt").write_text("hello", encoding="utf-8")
+
+    def boom_read(_path: Any) -> bytes:
+        raise OSError(13, "Permission denied")
+
+    env.read_bytes = boom_read  # type: ignore[method-assign]
+    tool = browser_tool(
+        host(page),
+        environment=env,
+        scheduler=AccessScheduler(),
+        spill=None,
+        image_preparer=None,
+        child=False,
+    )
+    result = await call(tool, action="upload", ref="e1", files=["doc.txt"])
+    assert result.is_error is True
+    assert "Permission denied" in result.text_content
+
+    def boom_stat(_path: Any) -> str:
+        raise PathRejected("symlink rejected")
+
+    env.stat_kind = boom_stat  # type: ignore[method-assign]
+    rejected = await call(tool, action="upload", ref="e1", files=["doc.txt"])
+    assert rejected.is_error is True
+    assert "symlink rejected" in rejected.text_content

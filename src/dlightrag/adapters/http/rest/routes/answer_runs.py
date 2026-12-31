@@ -271,15 +271,13 @@ async def list_answer_artifacts(
 ) -> dict[str, Any]:
     application = get_application(request)
     owner_id = owner_id_from_user(user)
-    if await application.answers.artifacts.list(owner_id=owner_id, run_id=run_id) is None:
-        raise HTTPException(status_code=404, detail="Answer run not found")
     record = await application.runs.get(owner_id=owner_id, run_id=run_id)
-    if record is None:
+    if record is None or record.run_kind != "answer":
         raise HTTPException(status_code=404, detail="Answer run not found")
-    if record.result is None:
+    if record.status != "succeeded" or record.result is None:
         raise HTTPException(
             status_code=409,
-            detail="Answer artifacts are not available until the run has a stored result",
+            detail="Answer artifacts are not available until the run has succeeded",
         )
     projected = project_answer_result(
         record.result,
@@ -294,6 +292,7 @@ async def list_answer_artifacts(
         owner_id=owner_id,
         run_id=run_id,
         records_pruned=record.events_trimmed_at is not None,
+        cache=application.attestation_cache,
     )
     return {"artifacts": projected["artifacts"], "artifact_outcome": projected["artifact_outcome"]}
 
@@ -316,6 +315,7 @@ async def read_answer_artifact_presentation(
     descriptor = artifact_descriptor(record.result if record else None, resource_id)
     if (
         record is None
+        or record.run_kind != "answer"
         or record.status != "succeeded"
         or not artifact_presentation_available(descriptor)
     ):
@@ -354,6 +354,7 @@ async def read_answer_artifact_presentation(
         owner_id=owner_id,
         run_id=run_id,
         records_pruned=record.events_trimmed_at is not None,
+        cache=application.attestation_cache,
     )
     artifact_sources = project_artifact_sources(
         record.result or {},
@@ -394,11 +395,14 @@ async def read_answer_artifact(
     application = get_application(request)
     owner_id = owner_id_from_user(user)
     record = await application.runs.get(owner_id=owner_id, run_id=run_id)
-    descriptor = published_artifact_descriptor(record.result if record else None, resource_id)
+    descriptor = (
+        published_artifact_descriptor(record.result, resource_id)
+        if record is not None and record.run_kind == "answer"
+        else None
+    )
     if descriptor is None:
         raise HTTPException(status_code=404, detail="artifact not found")
-    # The Artifact's bytes are its publication, so a deployment that requires attestation does
-    # not serve them: the refusal names the Run, the Artifact and the vocabulary's own reason.
+    # Attestation is reported beside descriptors rather than gating byte delivery.
     header = request.headers.get("range", "").strip()
     total = await application.answers.artifacts.size(
         owner_id=owner_id,

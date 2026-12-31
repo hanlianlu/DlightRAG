@@ -22,8 +22,8 @@ from dlightrag.engine.runtime.agentspace import (
     SessionNoteRecord,
     SessionNotesLimits,
     SessionNotesPromotion,
-    _validate_spill_page_limit,
     select_promotable_session_notes,
+    validate_spill_page_limit,
 )
 from dlightrag.engine.runtime.settlements import InventoryPathRecord
 
@@ -110,7 +110,7 @@ class InMemoryWorkspaceStore:
     async def load_spills_page(
         self, *, after_resource_id: str | None, limit: int
     ) -> tuple[CommittedSpillRecord, ...]:
-        _validate_spill_page_limit(limit)
+        validate_spill_page_limit(limit)
         matching = (
             spill
             for spill in self.spills
@@ -126,7 +126,7 @@ class InMemoryWorkspaceStore:
         settlement time. The cursor-paged recovery read stays a separate method
         because it walks every spill, while this one only needs the newest few.
         """
-        _validate_spill_page_limit(limit)
+        validate_spill_page_limit(limit)
         return tuple(
             sorted(
                 self.spills,

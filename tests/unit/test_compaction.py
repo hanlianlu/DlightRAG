@@ -1213,3 +1213,43 @@ async def test_tier1_micro_compaction_caps_headroom_at_16k_and_records_trace_on_
     assert outcome.micro is True
     assert len(projection.elided_entry_ids) == 2
     assert mutating_threads == [main_thread]
+
+
+def test_fit_summary_slice_enforces_budget_when_compaction_starts_is_empty() -> None:
+    """Even with no compaction start boundaries, oversized target slices must return None."""
+    session_id = SessionId.new()
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    # A standalone AssistantMessageEntry has empty compaction_starts(target).
+    oversized = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=None,
+        content="word " * 8_000,
+        stop_reason="stop",
+        sequence=1,
+    )
+    small = AssistantMessageEntry(
+        entry_id=EntryId.new(),
+        session_id=session_id,
+        timestamp=now,
+        parent_entry_id=None,
+        content="short reply",
+        stop_reason="stop",
+        sequence=1,
+    )
+
+    async def stream_model(**_kwargs: Any):
+        yield ""
+
+    coordinator = CompactionCoordinator(
+        model_profile=ModelProfile(context_window_tokens=6_000),
+        context_policy=ContextPolicy(
+            requested_output_reserve_tokens=1_000,
+            dynamic_context_reserve_tokens=1_000,
+        ),
+        stream_model=stream_model,
+    )
+    assert coordinator._fit_summary_slice([oversized], previous_summary=None) is None
+    fitted = coordinator._fit_summary_slice([small], previous_summary=None)
+    assert fitted == (small,)

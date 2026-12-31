@@ -33,6 +33,7 @@ function profileFor(width) {
 }
 
 const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+const categoryLabel = (item) => (isObject(item) ? item.value ?? item.name ?? '' : item);
 const isCjk = (ch) => /[\u1100-\u11ff\u2e80-\ua4cf\uac00-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef]/.test(ch);
 
 /** Estimate a label's width: a CJK character is one em, a Latin one about 0.56 em. */
@@ -300,7 +301,7 @@ function expandSeries(option, rows, allRows, colors) {
     const users = jobs.filter(({job}) => job?.kind === 'cartesian' && job.axis === axis && job.keyType === 'category');
     if (!users.length) continue;
     if (Array.isArray(declared?.data)) {
-      categories[axis] = declared.data.map((item) => (isObject(item) ? item.value ?? item.name : item));
+      categories[axis] = declared.data.map(categoryLabel);
     } else {
       const seen = [];
       for (const {job} of users) for (const v of distinct(rows, job.keyField)) if (!seen.some((s) => String(s) === String(v))) seen.push(v);
@@ -454,15 +455,32 @@ const BAR_LABEL = 12;
 
 /** The room the longest figure written past the end of a lying bar takes. */
 function pastTheBars(option, size) {
-  const written = asList(option.series).flatMap((s) =>
-    asList(s.data).map((d) => ({...s.label, ...(isObject(d) ? d.label : null)}))
-  );
-  return Math.max(
-    0,
-    ...written
-      .filter((label) => label.show && label.position === 'right' && typeof label.formatter === 'string')
-      .map((label) => textWidth(label.formatter, size) + 5)
-  );
+  const yData = asList(asList(option.yAxis)[0]?.data).map(categoryLabel);
+  const widths = [0];
+  for (const s of asList(option.series)) {
+    if (!isObject(s)) continue;
+    asList(s.data).forEach((d, idx) => {
+      const label = {...s.label, ...(isObject(d) ? d.label : null)};
+      if (!label.show || (label.position !== 'right' && label.position !== 'outside')) return;
+      const raw = isObject(d) && 'value' in d ? d.value : d;
+      const val = Array.isArray(raw) ? raw[0] : raw;
+      if (val === null || val === undefined) return;
+      const formattedVal = typeof val === 'number' && Number.isFinite(val) ? val.toLocaleString('en-US') : String(val);
+      let rendered;
+      if (typeof label.formatter === 'string') {
+        rendered = label.formatter
+          .replaceAll('{c}', formattedVal)
+          .replaceAll('{a}', String(s.name ?? ''))
+          .replaceAll('{b}', String(yData[idx] ?? ''));
+      } else {
+        rendered = formattedVal;
+      }
+      const fontSize = typeof label.fontSize === 'number' && label.fontSize > 0 ? label.fontSize : size;
+      const maxLine = Math.max(0, ...String(rendered).split('\n').map((line) => textWidth(line, fontSize)));
+      widths.push(maxLine + 5);
+    });
+  }
+  return Math.max(...widths);
 }
 
 function describe(option) {
@@ -649,7 +667,12 @@ function layout(option, ctx) {
   const labelBudget = Math.max(64, Math.round(width * (horizontal ? (narrow ? 0.3 : 0.28) : 1)));
   const style = {fontSize: profile.axis};
   const declared = asList(option.xAxis)[0]?.data;
-  const across = categories?.x ?? (Array.isArray(declared) && declared.every((c) => typeof c === 'string') ? declared : null);
+  const declaredLabels = Array.isArray(declared) ? declared.map(categoryLabel) : null;
+  const across =
+    categories?.x?.map(categoryLabel) ??
+    (declaredLabels && declaredLabels.every((c) => typeof c === 'string' || typeof c === 'number')
+      ? declaredLabels.map(String)
+      : null);
   const bandWidth = across?.length ? labelBand(across.length, width - endRoom, profile) : null;
   const fixAxis = (axis, dim) => {
     if (!isObject(axis)) return axis;
@@ -697,8 +720,12 @@ function layout(option, ctx) {
  * Pixels, not percentages, so a legend that takes two rows moves the pie, not the labels over it.
  */
 function placePies(option, {width, height, top, bottom, labels}) {
-  const free = height - top - bottom;
-  const outer = Math.max(40, Math.min((width - (labels ? 112 : 16)) / 2, (free - (labels ? 44 : 16)) / 2));
+  const free = Math.max(0, height - top - bottom);
+  const padX = labels ? 112 : 16;
+  const padY = labels ? 44 : 16;
+  const maxRadius = Math.max(0, Math.min((width - padX) / 2, (free - padY) / 2));
+  const available = Math.max(0, Math.min((width - 16) / 2, (free - 16) / 2));
+  const outer = maxRadius > 0 ? maxRadius : available;
   option.series = option.series.map((s) => {
     if (s.type !== 'pie') return s;
     return {
@@ -711,7 +738,7 @@ function placePies(option, {width, height, top, bottom, labels}) {
 
 /** The height of the chart body: from the aspect on the figure's width, never below its minimum. */
 function chartHeight(spec, option, ctx) {
-  const {profile, width, horizontal, categories, reserve} = ctx;
+  const {profile, width, horizontal, categories, reserve, pieLabels} = ctx;
   const info = describe(option);
   const minHeight = Number(spec.minHeight) > 0 ? Number(spec.minHeight) : 240;
   const ratio = parseAspect(spec.aspect);
@@ -725,6 +752,10 @@ function chartHeight(spec, option, ctx) {
     const onePlace = info.series.some((s) => s.stack || s.barGap === '-100%');
     const band = (onePlace ? 1 : Math.max(series, 1)) * 14 + 22;
     height = Math.max(height, count * band + 2 * profile.gutter + reserve + 36);
+  } else if (info.circular) {
+    height = Math.max(height, reserve + (pieLabels ? 160 : 120));
+  } else if (info.cartesian && reserve > 0) {
+    height = Math.max(height, reserve + 2 * profile.gutter + 120);
   }
   return Math.round(Math.max(height, minHeight));
 }
@@ -842,7 +873,7 @@ function prepare(spec, state = {}, width = 720, env = {}) {
   let horizontal = axisType(asList(option.yAxis)[0] ?? {}, 'value') === 'category' && info.cartesian && info.onlyBars;
   let finalCategories = categories;
   if (!horizontal && info.onlyBars && spec.orient !== 'keep') {
-    const labels = categories.x ?? asList(asList(option.xAxis)[0]?.data);
+    const labels = (categories.x ?? asList(asList(option.xAxis)[0]?.data)).map(categoryLabel);
     const longest = Math.max(0, ...labels.map((c) => [...String(c)].length));
     const band = labelBand(labels.length, width, profile);
     // `narrow` lies the bars of any narrow figure down, however short their labels.
@@ -863,6 +894,7 @@ function prepare(spec, state = {}, width = 720, env = {}) {
     horizontal,
     categories: finalCategories,
     reserve: reserve.topReserve + reserve.bottomReserve,
+    pieLabels: reserve.pieLabels,
   });
   if (describe(option).circular) {
     placePies(option, {width, height, top: reserve.topReserve, bottom: reserve.bottomReserve, labels: reserve.pieLabels});
@@ -870,7 +902,7 @@ function prepare(spec, state = {}, width = 720, env = {}) {
   const drawn = clone(inkMarks(option, env.themes?.[paletteName]?.marks ?? {}));
   // A function does not survive a copy of the option, so what says the values is set on the copy.
   if (spec.tips) drawn.tooltip.formatter = (params) => tipText(spec.tips, params);
-  else if (Number.isInteger(spec.digits)) {
+  else if (Number.isInteger(spec.digits) && spec.digits >= 0 && spec.digits <= 20) {
     const places = {minimumFractionDigits: spec.digits, maximumFractionDigits: spec.digits};
     drawn.tooltip.valueFormatter = (value) => (typeof value === 'number' ? value.toLocaleString('en-US', places) : '-');
   }
@@ -907,12 +939,13 @@ function themes(structure, colors, font = structure.textStyle.fontFamily) {
   const roles = {...colors.roles, background: colors.roles.surface, gap: colors.roles.surface};
   const built = Theme.build(Theme.merge(structure, {textStyle: {fontFamily: font}}), {...colors, roles});
   // The colour of each mark a chart's option names, in this mode.
-  const [record, forecast, third, fourth, price] = colors.categorical;
+  const [record, forecast, third, fourth, price, , , fifth] = colors.categorical;
   const marks = {
     record,
     forecast,
     third,
     fourth,
+    fifth,
     price,
     muted: roles.textMuted,
     faint: roles.inactive,

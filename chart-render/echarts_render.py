@@ -13,19 +13,31 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypedDict, cast
+
+
+class _SsrRequest(TypedDict):
+    option: dict[str, Any]
+    width: int
+    height: int
+
 
 _HERE = Path(__file__).resolve().parent
 # The theme's structure: its colours are "@role" references that palette.json fills in node.
-_THEME = json.loads((_HERE / "theme.json").read_text(encoding="utf-8"))
-_PALETTE = json.loads((_HERE / "palette.json").read_text(encoding="utf-8"))["light"]
+_THEME: dict[str, Any] = cast(
+    dict[str, Any], json.loads((_HERE / "theme.json").read_text(encoding="utf-8"))
+)
+_PALETTE: dict[str, Any] = cast(
+    dict[str, Any], json.loads((_HERE / "palette.json").read_text(encoding="utf-8"))["light"]
+)
 # The palette names an option can ask for with "palette": categorical is the default.
-PALETTES = ("categorical", *_THEME["palettes"])
+PALETTES: tuple[str, ...] = ("categorical", *cast(dict[str, Any], _THEME["palettes"]))
 _FONT = "Noto Sans SC"
 # The image puts the font set here; a checkout can point the variable at its own copy.
 _FONT_DIR = os.environ.get("FONTS_DIR", "/usr/local/share/fonts/dlightrag")
@@ -50,16 +62,23 @@ _ASCII_WIDTHS = "007LLmW'55;N0500LLLLLLLLLL00NNNLzWW\\\\WQb\\0FWLg\\bWb\\WQ\\WrW
 # Vertical space the legend takes above the plot: its first row, and each row it wraps onto.
 _LEGEND_ROW = 44
 _LEGEND_WRAPPED_ROW = 34
+_SUBPROCESS_TIMEOUT_SECONDS = 120
 
 
 def _fail(message: str) -> NoReturn:
     sys.exit(f"echarts-render: {message}")
 
 
-def _as_list(value: Any) -> list[Any]:
+def _as_dict(value: object) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return cast(dict[str, Any], value)
+    return None
+
+
+def _as_list(value: object) -> list[Any]:
     """Return what ECharts takes as one object or a list of them, as a list."""
     if isinstance(value, list):
-        return value
+        return cast(list[Any], value)
     return [] if value is None else [value]
 
 
@@ -76,21 +95,27 @@ def _text_width(text: str, size: float) -> float:
 
 def _read_option(source: str) -> tuple[str, dict[str, Any]]:
     """Read the option from a file or, for ``-``, from stdin; return its text and its value."""
-    text = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
     try:
-        option = json.loads(
+        text = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        _fail(f"cannot read {source}: {error}")
+    try:
+        raw: object = json.loads(
             text, parse_constant=lambda name: _fail(f"{name} is not a JSON value; write null")
         )
     except ValueError as error:
         _fail(f"{source} is not valid JSON: {error}")
-    if not isinstance(option, dict):
+    option = _as_dict(raw)
+    if option is None:
         _fail("the option must be a JSON object")
     return text, option
 
 
 def _drawable_series(option: dict[str, Any], text: str) -> list[dict[str, Any]]:
     """Refuse an option ECharts would draw as a blank picture, and return its series."""
-    series = [s for s in _as_list(option.get("series")) if isinstance(s, dict)]
+    series = [
+        entry for item in _as_list(option.get("series")) if (entry := _as_dict(item)) is not None
+    ]
     for s in series:
         if s.get("type") not in SERIES:
             _fail(f"series type {json.dumps(s.get('type'))} cannot be drawn from JSON")
@@ -105,22 +130,34 @@ def _drawable_series(option: dict[str, Any], text: str) -> list[dict[str, Any]]:
     return series
 
 
-def _legend_rows(legend: Any, series: list[dict[str, Any]], width: int) -> int:
+def _legend_rows(legend: object, series: list[dict[str, Any]], width: int) -> int:
     """Count the rows a legend wraps onto, from the theme's item sizes and its entry names."""
-    style = _THEME["legend"]
-    names = (legend if isinstance(legend, dict) else {}).get("data") or [
-        entry.get("name", "") if isinstance(entry, dict) else ""
-        for s in series
-        for entry in (s.get("data") or [] if s.get("type") == "pie" else [s])
-    ]
+    style = cast(dict[str, Any], _THEME["legend"])
+    legend_map = _as_dict(legend)
+    explicit_data = legend_map.get("data") if legend_map is not None else None
+    names: list[Any]
+    if isinstance(explicit_data, list):
+        names = cast(list[Any], explicit_data)
+    else:
+        names = []
+        for s in series:
+            entries = _as_list(s.get("data")) if s.get("type") == "pie" else [s]
+            for entry in entries:
+                entry_map = _as_dict(entry)
+                names.append(entry_map.get("name", "") if entry_map is not None else "")
+    font_size = float(cast(dict[str, Any], style["textStyle"])["fontSize"])
+    item_width = float(style["itemWidth"])
+    item_gap = float(style["itemGap"])
+    limit = width - float(style["left"]) - float(cast(dict[str, Any], _THEME["grid"])["right"])
     rows, x = 1, 0.0
     for name in names:
-        label = str(name.get("name", "") if isinstance(name, dict) else name)
+        name_map = _as_dict(name)
+        label = str(name_map.get("name", "") if name_map is not None else name)
         # A legend entry is its symbol, a gap of 5 pixels, and the label.
-        item = style["itemWidth"] + 5 + _text_width(label, style["textStyle"]["fontSize"])
-        if x > 0 and x + item > width - style["left"] - _THEME["grid"]["right"]:
+        item = item_width + 5 + _text_width(label, font_size)
+        if x > 0 and x + item > limit:
             rows, x = rows + 1, 0.0
-        x += item + style["itemGap"]
+        x += item + item_gap
     return rows
 
 
@@ -128,35 +165,43 @@ def _lay_out(option: dict[str, Any], series: list[dict[str, Any]], width: int) -
     """Give the chart the layout defaults ECharts leaves to the caller."""
     if "legend" not in option and sum(s.get("type") != "pie" for s in series) > 1:
         option["legend"] = {}  # several series need a legend, and ECharts draws none unless asked
-    legend, grid = option.get("legend"), option.get("grid")
-    if not (isinstance(grid, list) or (grid or {}).get("top") is not None):
-        top = _THEME["grid"]["top"]
-        if legend in (None, False) or (isinstance(legend, dict) and legend.get("show") is False):
-            option["grid"] = {**(grid or {}), "top": top - _LEGEND_ROW}
+    legend: object = option.get("legend")
+    grid: object = option.get("grid")
+    grid_map = _as_dict(grid)
+    if not (isinstance(grid, list) or (grid_map is not None and grid_map.get("top") is not None)):
+        top = int(cast(dict[str, Any], _THEME["grid"])["top"])
+        legend_map = _as_dict(legend)
+        if legend in (None, False) or (legend_map is not None and legend_map.get("show") is False):
+            option["grid"] = {**(grid_map or {}), "top": top - _LEGEND_ROW}
         elif (rows := _legend_rows(legend, series, width)) > 1:
             # A legend that wraps would cover the axis name, so each extra row gets its space.
-            option["grid"] = {**(grid or {}), "top": top + (rows - 1) * _LEGEND_WRAPPED_ROW}
+            option["grid"] = {**(grid_map or {}), "top": top + (rows - 1) * _LEGEND_WRAPPED_ROW}
     if any(
-        isinstance(axis, dict) and axis.get("type") == "category"
+        (axis_map := _as_dict(axis)) is not None and axis_map.get("type") == "category"
         for axis in _as_list(option.get("yAxis"))
     ):
         for s in series:  # horizontal bars round the value end, not the top
             if s.get("type") == "bar":
-                s["itemStyle"] = {"borderRadius": [0, 4, 4, 0], **s.get("itemStyle", {})}
+                item_style = _as_dict(s.get("itemStyle")) or {}
+                s["itemStyle"] = {"borderRadius": [0, 4, 4, 0], **item_style}
 
 
 def _draw(option: dict[str, Any], width: int, height: int) -> str:
     """Draw the option as an SVG on node."""
     # A toolbox's buttons do nothing in a picture.
     picture = {key: value for key, value in option.items() if key != "toolbox"}
-    request = {"option": {**picture, "animation": False}, "width": width, "height": height}
+    request: _SsrRequest = {
+        "option": {**picture, "animation": False},
+        "width": width,
+        "height": height,
+    }
     try:
         drawn = subprocess.run(  # noqa: S603 - argv list, no shell, a fixed executable
             ["node", str(_HERE / "ssr.cjs")],  # noqa: S607 - node is on the image's PATH
             input=json.dumps(request),
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         _fail("ECharts took more than two minutes to draw this option; it is too large")
@@ -191,7 +236,10 @@ def rasterize(svg: str, out: Path, scale: float) -> str:
     command = ["resvg", *flags, "--zoom", str(scale), "--resources-dir", str(out.parent), "-", "-c"]
     try:
         png = subprocess.run(  # noqa: S603 - argv list, no shell, resvg is on the image's PATH
-            command, input=svg.encode(), capture_output=True
+            command,
+            input=svg.encode(),
+            capture_output=True,
+            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
         )
     except FileNotFoundError as error:
         # The rasteriser is absent rather than broken, and a caller that only wanted the SVG or the
@@ -200,6 +248,10 @@ def rasterize(svg: str, out: Path, scale: float) -> str:
             "resvg is not on PATH; scripts/install-chart-tools.sh installs it "
             f"({error.filename or 'resvg'})"
         ) from error
+    except subprocess.TimeoutExpired as error:
+        raise RenderError(
+            "resvg took more than two minutes to rasterize the chart; it is too large"
+        ) from error
     warnings = png.stderr.decode(errors="replace")
     # With the font in place resvg warns of nothing, and "No match for" means text was dropped.
     if png.returncode or not png.stdout.startswith(b"\x89PNG") or "No match for" in warnings:
@@ -207,7 +259,8 @@ def rasterize(svg: str, out: Path, scale: float) -> str:
             f"resvg could not rasterize the chart: {warnings.strip()[:300] or 'empty output'}"
         )
     out.write_bytes(png.stdout)
-    return "".join(dict.fromkeys(re.findall(r"No fonts with a (.)/U\+", warnings)))
+    missing_chars: list[str] = re.findall(r"No fonts with a (.)/U\+", warnings)
+    return "".join(dict.fromkeys(missing_chars))
 
 
 def _presentation_attributes(svg: str) -> str:
@@ -241,9 +294,11 @@ def _html_page(option: dict[str, Any], svg: str, width: int, height: int) -> str
     own background, since a transparent one turns black in a dark frame. It builds the same theme
     ``ssr.cjs`` does, from the same ``theme.js``, so the page and the PNG cannot differ.
     """
-    toolbox = option.get("toolbox")
-    if isinstance(toolbox, dict) and isinstance(toolbox.get("feature"), dict):
-        toolbox["feature"].pop("saveAsImage", None)  # the artifact frame cannot download
+    toolbox = _as_dict(option.get("toolbox"))
+    if toolbox is not None:
+        feature = _as_dict(toolbox.get("feature"))
+        if feature is not None:
+            feature.pop("saveAsImage", None)  # the artifact frame cannot download
 
     def inline(path: Path) -> str:
         # Library text must not end its own script element.
@@ -254,9 +309,10 @@ def _html_page(option: dict[str, Any], svg: str, width: int, height: int) -> str
     except RenderError as error:
         _fail(str(error))
     theme = inline(_HERE / "theme.js")
+    background = str(cast(dict[str, Any], _PALETTE["roles"])["background"])
     return (
         '<!doctype html><meta charset="utf-8">'
-        f"<style>html,body{{margin:0;background:{_PALETTE['roles']['background']}}}"
+        f"<style>html,body{{margin:0;background:{background}}}"
         f"#chart{{width:{width}px;max-width:100%;height:{height}px}}</style>"
         f'<div id="chart">{svg}</div>'
         f"<script>{library}</script>"
@@ -281,13 +337,27 @@ def main() -> None:
     parser.add_argument("--height", type=int, default=500, help="chart height in SVG pixels")
     parser.add_argument("--scale", type=float, default=2, help="PNG pixels per SVG pixel")
     args = parser.parse_args()
+    option_source = cast(str, args.option)
+    png_path = cast(str, args.png)
+    svg_path = cast(str | None, args.svg)
+    html_path = cast(str | None, args.html)
+    width = cast(int, args.width)
+    height = cast(int, args.height)
+    scale = cast(float, args.scale)
 
-    text, option = _read_option(args.option)
+    if width <= 0:
+        _fail(f"--width must be a positive integer, not {width}")
+    if height <= 0:
+        _fail(f"--height must be a positive integer, not {height}")
+    if not math.isfinite(scale) or scale <= 0:
+        _fail(f"--scale must be a finite positive number, not {scale}")
+
+    text, option = _read_option(option_source)
     series = _drawable_series(option, text)
-    _lay_out(option, series, args.width)
-    svg = _draw(option, args.width, args.height)
+    _lay_out(option, series, width)
+    svg = _draw(option, width, height)
     try:
-        missing = rasterize(svg, Path(args.png).resolve(), args.scale)
+        missing = rasterize(svg, Path(png_path).resolve(), scale)
     except RenderError as error:
         _fail(str(error))
     if missing:
@@ -295,12 +365,10 @@ def main() -> None:
             f"echarts-render: no font has {missing}; those characters show as boxes",
             file=sys.stderr,
         )
-    if args.svg:
-        Path(args.svg).write_text(_presentation_attributes(svg), encoding="utf-8")
-    if args.html:
-        Path(args.html).write_text(
-            _html_page(option, svg, args.width, args.height), encoding="utf-8"
-        )
+    if svg_path:
+        Path(svg_path).write_text(_presentation_attributes(svg), encoding="utf-8")
+    if html_path:
+        Path(html_path).write_text(_html_page(option, svg, width, height), encoding="utf-8")
 
 
 if __name__ == "__main__":

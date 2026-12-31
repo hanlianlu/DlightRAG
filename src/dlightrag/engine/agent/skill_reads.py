@@ -33,7 +33,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from dlightrag.engine.agent.skill_withholding import SKILLS_DIRECTORY
 
@@ -168,7 +168,8 @@ def activation_from_facts(facts: Mapping[str, Any]) -> Activation | None:
     ):
         return None
     pairs: list[tuple[str, str]] = []
-    for path, digest in required.items():
+    required_map = cast(Mapping[Any, Any], required)
+    for path, digest in required_map.items():
         if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
             return None
         pairs.append((str(path), digest))
@@ -195,9 +196,10 @@ def fact_values(payload: Mapping[str, Any]) -> dict[str, Any]:
     values = {key: value for key, value in payload.items() if key in FACT_KEYS | EVENT_FACT_KEYS}
     reported = payload.get("facts")
     if isinstance(reported, Mapping):
+        reported_map = cast(Mapping[Any, Any], reported)
         values |= {
-            key: value
-            for key, value in reported.items()
+            str(key): value
+            for key, value in reported_map.items()
             if key in READ_FACT_KEYS | ACTIVATION_FACT_KEYS
         }
     return values

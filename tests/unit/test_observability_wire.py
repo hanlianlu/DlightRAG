@@ -780,3 +780,24 @@ async def test_text_the_wire_cannot_encode_is_escaped_and_never_raises(
     ]
     json.dumps(exported, ensure_ascii=False, default=list).encode("utf-8")
     assert otlp_export.payload(span, "dlightrag.input")["a\\ud800b"] == "a\\ud800b"
+
+
+def test_outage_breaker_is_thread_safe_under_concurrent_workers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Concurrent export failures emit exactly one outage warning and exact failure count on recovery."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    outage = otlp_module._Outage("trace")
+    with caplog.at_level(logging.INFO, logger=otlp_module.logger.name):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(outage.record, succeeded=False) for _ in range(100)]
+            for future in futures:
+                future.result()
+        outage.record(succeeded=True)
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert len(warnings) == 1
+    assert len(infos) == 1
+    assert "recovered after 100 failed batch(es)" in infos[0].getMessage()

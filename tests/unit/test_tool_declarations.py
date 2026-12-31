@@ -203,6 +203,7 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
         "find",
         "read_conversation",
         "read_subagent",
+        "memory_lookup",
     }
     assert {
         "browser",
@@ -215,8 +216,6 @@ def test_only_tools_that_change_nothing_outside_their_run_are_read_only(tmp_path
         "attach_artifact",
         "memory_remember",
         "memory_undo",
-        # Recall stays sequential though it only reads (ADR 0122).
-        "memory_lookup",
         "mcp__notion__search",
     } <= {tool.name for tool in tools if not tool.read_only}
 

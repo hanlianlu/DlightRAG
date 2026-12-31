@@ -129,9 +129,16 @@ def test_a_replayed_submission_never_creates_a_second_turn(page, e2e_base_url):
             await fetch(`/web/api/conversations/${conversation}/history`)
           ).json();
           const turn = turns.turns[0];
+          const csrf = document.cookie
+            .split('; ')
+            .find((row) => row.startsWith('dlightrag_web_csrf='))
+            ?.slice('dlightrag_web_csrf='.length);
           const response = await fetch('/web/api/answer', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: {
+              'Content-Type': 'application/json',
+              ...(csrf ? {'X-CSRF-Token': decodeURIComponent(csrf)} : {}),
+            },
             body: JSON.stringify({
               query: 'What is DlightRAG?',
               workspaces: ['default'],
